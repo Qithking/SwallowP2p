@@ -1,0 +1,116 @@
+# 发布构建（tag 触发；产物命名与 release.sh download_latest 资产口径一致）
+# 资产：fabric-{tag}-{triple}.zip（三平台）+ fabric-{tag}-{triple}.exe（Windows 裸二进制）
+# 口径说明：Windows 用 mingw-w64 构建 x86_64-pc-windows-gnu（与本地交叉矩阵一致；
+# msvc 的 ml64.exe 为微软专有工具，Linux runner 无法提供）
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS 双架构（arm64 runner 原生 + Intel 交叉，同一 Xcode SDK 直接链接）
+          - os: macos-latest
+            targets: 'aarch64-apple-darwin x86_64-apple-darwin'
+            shell: sh
+          - os: ubuntu-latest
+            targets: 'x86_64-unknown-linux-gnu'
+            shell: sh
+          - os: windows-latest
+            targets: 'x86_64-pc-windows-gnu'
+            shell: pwsh
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链（含全部目标 std）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: 安装 mingw-w64 工具链（Windows gnu 目标）
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-toolchain
+          update: false
+
+      - name: 将 mingw64 加入 PATH（cc-rs 定位 x86_64-w64-mingw32-gcc）
+        if: runner.os == 'Windows'
+        run: Add-Content $env:GITHUB_PATH 'C:\msys64\mingw64\bin'
+
+      - name: 缓存 cargo 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release
+
+      # 逐 target 构建并打包（文件名含 tag 号，fabric-v0.1.0-...）
+      - name: 构建（macOS / Linux）
+        if: runner.os != 'Windows'
+        run: |
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --bin fabric --target "$target"
+          done
+
+      - name: 构建（Windows）
+        if: runner.os == 'Windows'
+        run: cargo build --release --bin fabric --target x86_64-pc-windows-gnu
+
+      - name: 打包（macOS / Linux → zip）
+        if: runner.os != 'Windows'
+        run: |
+          TAG="${{ github.ref_name }}"
+          for target in ${{ matrix.targets }}; do
+            cp "target/${target}/release/fabric" "fabric-${TAG}-${target}"
+            zip -j "fabric-${TAG}-${target}.zip" "fabric-${TAG}-${target}"
+            rm "fabric-${TAG}-${target}"
+          done
+
+      - name: 打包（Windows → 裸 exe）
+        if: runner.os == 'Windows'
+        run: |
+          $tag = '${{ github.ref_name }}'
+          Copy-Item 'target\x86_64-pc-windows-gnu\release\fabric.exe' "fabric-${tag}-x86_64-pc-windows-gnu.exe"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: fabric-${{ github.ref_name }}-${{ matrix.os }}
+          path: |
+            fabric-*.zip
+            fabric-*.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载全部构建产物
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          pattern: fabric-${{ github.ref_name }}-*
+          path: dist
+
+      - name: 创建 GitHub Release 并上传资产
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist
+          gh release create "${{ github.ref_name }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PeerFabric ${{ github.ref_name }}" \
+            --generate-notes \
+            fabric-*.zip fabric-*.exe

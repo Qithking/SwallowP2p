@@ -1,0 +1,27 @@
+# CI 检查（三平台 cargo test 全量回归；PFA §7 FR-PLAT-03 交叉矩阵的 CI 侧落实）
+# 门槛口径与本地一致：默认 feature（device/usb/serial 门控不入 CI）
+name: CI
+
+on:
+  push:
+    branches: [main, beta]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 cargo 依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 全量回归测试
+        run: cargo test --workspace
