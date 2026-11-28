@@ -1,0 +1,10 @@
+# 构建上下文只保留 crates/ cli/ Cargo.toml Cargo.lock（Dockerfile COPY . . 的最小集合）
+.git
+.target
+target
+.work
+docs
+examples
+deploy
+*.md
+.DS_Store
