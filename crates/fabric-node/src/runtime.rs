@@ -1,0 +1,1072 @@
+//! 连接域运行时（PF v1.2 第 4 章）：Swarm 事件循环 / 三级发现 / 连接状态机维护 /
+//! 入站子流会话（准入四道防线）/ echo 联调 / 优雅停机。
+//!
+//! 约束：全基座唯一 libp2p 消费面；Swarm 由本模块事件循环独占轮询（FD-4）。
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::future::Either;
+use futures::{SinkExt, StreamExt};
+use libp2p::core::muxing::StreamMuxerBox;
+use libp2p::multiaddr::Protocol;
+use libp2p::swarm::{Swarm, SwarmEvent};
+use libp2p::{identity, noise, quic, tcp, yamux, Multiaddr, StreamProtocol, Transport};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{interval, MissedTickBehavior};
+use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+use fabric_convert::prelude::*;
+
+use crate::behaviour::{protos, FabricBehaviour, FabricBehaviourEvent, BehaviourParts};
+use crate::config::NodeConfig;
+use crate::events::NodeEvent;
+use crate::{ConnState, FabricNode};
+
+/// rendezvous 租约（PF 4.1：地址租约 2h，30min 续租）
+const RENDEZVOUS_TTL_SECS: u64 = 2 * 3600;
+const RENDEZVOUS_RENEW_SECS: u64 = 30 * 60;
+/// 流量快照间隔（NFR-OBS-02：每 60s 一条）
+const SNAPSHOT_SECS: u64 = 60;
+/// 优雅停机会话 CLOSE 等待窗口（FR-SRV-03：超时 abort）
+const GRACEFUL_CLOSE_WINDOW: Duration = Duration::from_secs(3);
+/// open 信封首帧超时（防慢速攻击占住会话槽）
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pending 挂起轮询间隔（FR-GATE-04）
+const PENDING_POLL: Duration = Duration::from_millis(500);
+
+/// 运行时循环命令（Dial / Shutdown）
+pub(crate) enum Command {
+    Dial { addr: Multiaddr, resp: oneshot::Sender<Result<(), String>> },
+    Shutdown { resp: oneshot::Sender<()> },
+}
+
+/// M1 联调 echo 转换器：登记进注册表使 echo 协议可达（FR-GATE-05）。
+/// echo 非九类转换器，联调与测试专用（AC-M1-01）。
+pub struct EchoConverter;
+
+#[async_trait::async_trait]
+impl Converter for EchoConverter {
+    fn proto(&self) -> &str {
+        crate::behaviour::ECHO_PROTO
+    }
+    fn describe(&self) -> String {
+        "echo 联调协议（M1）".into()
+    }
+    /// 统一帧回显：Data 原样回显（保留 EOM，EOM 后随 CLOSE），Ping/Pong，Close 结束
+    async fn open(&self, ctx: SessionCtx, io: SessionIo) -> Result<(), FabricError> {
+        let SessionIo { mut reader, mut writer } = io;
+        while let Some(item) = reader.next().await {
+            let frame = match item {
+                Ok(f) => f,
+                Err(e) => {
+                    // 帧解码失败计协议违规（FR-SESS-04）：累计 3 次断连
+                    if ctx.report_violation(e.to_string()) {
+                        return Err(FabricError::ProtocolViolation(format!(
+                            "违规 3 次断连（FR-SESS-04 / NET-003）: {e}"
+                        )));
+                    }
+                    continue;
+                }
+            };
+            match frame.kind {
+                FrameKind::Data => {
+                    let echo = Frame::new(FrameKind::Data, frame.flags, frame.payload.clone())?;
+                    if writer.send(echo).await.is_err() {
+                        return Ok(());
+                    }
+                    if frame.is_eom() {
+                        if let Ok(f) = Frame::close("echo complete") {
+                            let _ = writer.send(f).await;
+                        }
+                        return Ok(());
+                    }
+                }
+                FrameKind::Ping => {
+                    let _ = writer.send(Frame::new(FrameKind::Ping, 0, frame.payload)?).await;
+                }
+                FrameKind::Close => {
+                    if let Ok(f) = Frame::close(frame.payload) {
+                        let _ = writer.send(f).await;
+                    }
+                    return Ok(());
+                }
+                // ACK / META：不影响 DATA 序，忽略
+                FrameKind::Ack | FrameKind::Meta => {}
+            }
+        }
+        Ok(())
+    }
+    fn abort(&self, _session_id: &str) {}
+}
+
+// ---------- Swarm 装配 ----------
+
+/// 构建双栈 Swarm（QUIC 优先 + TCP+Noise 兼容，FR-CONN-08）+ 中继回退传输 + 监听与登记点拨号
+pub(crate) fn build_swarm(
+    keypair: &identity::Keypair,
+    cfg: &NodeConfig,
+) -> Result<(Swarm<FabricBehaviour>, libp2p_stream::Control), FabricError> {
+    let peer_id = keypair.public().to_peer_id();
+    let (behaviour, relay_transport) =
+        FabricBehaviour::new(BehaviourParts { keypair: keypair.clone(), cfg: cfg.clone() });
+    let control = behaviour.stream.new_control();
+
+    // QUIC 优先（连接迁移 + 快速重连）
+    let quic_transport = quic::tokio::Transport::new(quic::Config::new(keypair));
+    // TCP + Noise + yamux 兼容传输（老 NAT / 封锁 UDP 场景）
+    let tcp_transport = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
+        .upgrade(libp2p::core::upgrade::Version::V1)
+        .authenticate(
+            noise::Config::new(keypair).map_err(|e| FabricError::Handshake(e.to_string()))?,
+        )
+        .multiplex(yamux::Config::default())
+        .timeout(Duration::from_secs(20));
+
+    // 传输组合（FD-6）：中继回退（/p2p-circuit：circuit 为原始字节流，需再升级 Noise+yamux）
+    // > QUIC > TCP；统一包装 StreamMuxerBox
+    let relay_upgraded = relay_transport
+        .upgrade(libp2p::core::upgrade::Version::V1)
+        .authenticate(
+            noise::Config::new(keypair).map_err(|e| FabricError::Handshake(e.to_string()))?,
+        )
+        .multiplex(yamux::Config::default())
+        .timeout(Duration::from_secs(20));
+    let transport = relay_upgraded
+        .or_transport(quic_transport)
+        .or_transport(tcp_transport)
+        .map(|out, _endpoint| match out {
+            // 统一包装 StreamMuxerBox（FD-6 传输可替换）
+            Either::Left(Either::Left((p, m))) => (p, StreamMuxerBox::new(m)),
+            Either::Left(Either::Right((p, m))) => (p, StreamMuxerBox::new(m)),
+            Either::Right((p, m)) => (p, StreamMuxerBox::new(m)),
+        })
+        .boxed();
+
+    let swarm_config = libp2p::swarm::Config::with_tokio_executor()
+        .with_idle_connection_timeout(Duration::from_secs(cfg.idle_timeout_secs));
+    let mut swarm = Swarm::new(transport, behaviour, peer_id, swarm_config);
+
+    // 双栈监听（端口 0 = 关闭对应传输，FR-CONN-08）
+    if cfg.quic_port > 0 {
+        let addr: Multiaddr = format!("/ip4/0.0.0.0/udp/{}/quic-v1", cfg.quic_port)
+            .parse()
+            .expect("合法 QUIC multiaddr");
+        swarm
+            .listen_on(addr)
+            .map_err(|e| FabricError::Config(format!("QUIC 监听失败: {e}")))?;
+    }
+    if cfg.tcp_port > 0 {
+        let addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", cfg.tcp_port)
+            .parse()
+            .expect("合法 TCP multiaddr");
+        swarm
+            .listen_on(addr)
+            .map_err(|e| FabricError::Config(format!("TCP 监听失败: {e}")))?;
+    }
+
+    // L2 登记点拨号（PF 4.1：跨网段首选）
+    for r in &cfg.rendezvous {
+        match parse_rendezvous_addr(r) {
+            Ok(addr) => {
+                if let Err(e) = swarm.dial(addr) {
+                    tracing::warn!(target = %r, err = %e, "rendezvous 拨号失败");
+                }
+            }
+            Err(()) => tracing::warn!(target = %r, "rendezvous 地址无法解析（支持 host:port 或 multiaddr）"),
+        }
+    }
+
+    Ok((swarm, control))
+}
+
+/// rendezvous 地址解析：multiaddr 或 host:port（IPv4 用 /ip4，域名用 /dns4）
+fn parse_rendezvous_addr(s: &str) -> Result<Multiaddr, ()> {
+    if let Ok(a) = s.parse::<Multiaddr>() {
+        return Ok(a);
+    }
+    if let Some((host, port)) = s.rsplit_once(':') {
+        let proto = if host.parse::<std::net::Ipv4Addr>().is_ok() { "ip4" } else { "dns4" };
+        return format!("/{proto}/{host}/tcp/{port}").parse::<Multiaddr>().map_err(|_| ());
+    }
+    Err(())
+}
+
+/// 从 multiaddr 提取 PeerId（须携带 /p2p/<id> 段）
+pub(crate) fn extract_peer_id(addr: &Multiaddr) -> Option<libp2p::PeerId> {
+    addr.iter().find_map(|p| match p {
+        Protocol::P2p(id) => Some(id),
+        _ => None,
+    })
+}
+
+/// 通配监听地址映射为环回地址（/ip4/0.0.0.0 → /ip4/127.0.0.1；/ip6/:: → /ip6/::1）
+fn substitute_loopback(addr: &Multiaddr) -> Multiaddr {
+    addr.iter().fold(Multiaddr::empty(), |mut out, p| {
+        let p = match p {
+            Protocol::Ip4(ip) if ip.is_unspecified() => Protocol::Ip4("127.0.0.1".parse().expect("合法 IPv4")),
+            Protocol::Ip6(ip) if ip.is_unspecified() => Protocol::Ip6("::1".parse().expect("合法 IPv6")),
+            other => other,
+        };
+        out.push(p);
+        out
+    })
+}
+
+// ---------- 事件循环 ----------
+
+pub(crate) fn spawn_loop(
+    node: Arc<FabricNode>,
+    mut swarm: Swarm<FabricBehaviour>,
+    event_tx: mpsc::Sender<NodeEvent>,
+    mut cmd_rx: mpsc::Receiver<Command>,
+) {
+    tokio::spawn(async move {
+        let mut snapshot = interval(Duration::from_secs(SNAPSHOT_SECS));
+        snapshot.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut renew = interval(Duration::from_secs(RENDEZVOUS_RENEW_SECS));
+        renew.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // Offline 重试调度（FR-CONN-07：Offline 重试 30s）
+        let mut retry_tick = interval(Duration::from_secs(1));
+        retry_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut offline_retry: HashMap<String, (Instant, Multiaddr)> = HashMap::new();
+
+        loop {
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => match cmd {
+                    None | Some(Command::Shutdown { .. }) => {
+                        if let Some(Command::Shutdown { resp }) = cmd {
+                            graceful_close(&node).await;
+                            tracing::info!("优雅停机完成（FR-SRV-03）：exit 0");
+                            let _ = resp.send(());
+                        }
+                        break;
+                    }
+                    Some(Command::Dial { addr, resp }) => {
+                        let r = swarm.dial(addr).map_err(|e| e.to_string());
+                        let _ = resp.send(r);
+                    }
+                },
+                ev = swarm.select_next_some() => {
+                    handle_swarm_event(ev, &node, &mut swarm, &event_tx, &mut offline_retry);
+                }
+                _ = retry_tick.tick() => {
+                    // Offline 重试：到期且仍未 Connected 的对端按已知地址重新拨号
+                    let now = Instant::now();
+                    let due: Vec<(String, Multiaddr)> = offline_retry
+                        .iter()
+                        .filter(|(peer, (deadline, _))| {
+                            now >= *deadline
+                                && node.peer_state(peer) != Some(ConnState::Connected)
+                        })
+                        .map(|(peer, (_, addr))| (peer.clone(), addr.clone()))
+                        .collect();
+                    for (peer, addr) in due {
+                        tracing::info!(%peer, %addr, "Offline 重试拨号（FR-CONN-07）");
+                        if swarm.dial(addr).is_ok() {
+                            offline_retry.remove(&peer);
+                        }
+                    }
+                }
+                _ = snapshot.tick() => {
+                    let st = node.state();
+                    tracing::info!(
+                        peer_id = %st.peer_id,
+                        connections_active = st.connections_active,
+                        connections_via_relay = st.connections_via_relay,
+                        sessions_active = st.sessions_active,
+                        bytes_tx = st.total_bytes_tx,
+                        bytes_rx = st.total_bytes_rx,
+                        "流量快照"
+                    );
+                }
+                _ = renew.tick() => {
+                    // rendezvous 租约续期（NFR-REL-02；地址变化重注册由 AddressChanged 承载，M2 完整化）
+                    re_register_rendezvous(&node, &mut swarm);
+                }
+            }
+        }
+    });
+}
+
+/// 对当前已连接的登记点重新注册（租约续期）
+fn re_register_rendezvous(node: &Arc<FabricNode>, swarm: &mut Swarm<FabricBehaviour>) {
+    let cfg = node.config();
+    if cfg.rendezvous.is_empty() {
+        return;
+    }
+    let ns = match libp2p::rendezvous::Namespace::new(cfg.rendezvous_namespace.clone()) {
+        Ok(ns) => ns,
+        Err(_) => return,
+    };
+    let ttl = RENDEZVOUS_TTL_SECS;
+    for r in &cfg.rendezvous {
+        if let Some(rp) = parse_rendezvous_addr(r).ok().and_then(|a| extract_peer_id(&a)) {
+            if node.peer_state(&rp.to_string()) == Some(ConnState::Connected) {
+                let _ = swarm.behaviour_mut().rendezvous.register(ns.clone(), rp, Some(ttl));
+            }
+        }
+    }
+}
+
+/// 优雅停机（FR-SRV-03）：逐活跃会话发 CLOSE，等待退出（超时窗口后 abort 由会话侧执行）
+async fn graceful_close(node: &Arc<FabricNode>) {
+    let handles = node.close_all_sessions();
+    for h in handles {
+        let _ = h.send(()).await;
+    }
+    let deadline = Instant::now() + GRACEFUL_CLOSE_WINDOW;
+    while node.sessions_active() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn handle_swarm_event(
+    ev: SwarmEvent<FabricBehaviourEvent>,
+    node: &Arc<FabricNode>,
+    swarm: &mut Swarm<FabricBehaviour>,
+    event_tx: &mpsc::Sender<NodeEvent>,
+    offline_retry: &mut HashMap<String, (Instant, Multiaddr)>,
+) {
+    match ev {
+        SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+            offline_retry.remove(&peer_id.to_string());
+            // /p2p-circuit 路径判定（中继回退事实，NFR-SEC-01 抓包口径）
+            let via_relay = match &endpoint {
+                libp2p::core::ConnectedPoint::Dialer { address, .. } => {
+                    address.iter().any(|p| matches!(p, Protocol::P2pCircuit))
+                }
+                libp2p::core::ConnectedPoint::Listener { .. } => false,
+            };
+            // 连接状态机（PF 4.3）：Handshaking → Connected（Noise + identify 完成事实）
+            node.set_conn(&peer_id.to_string(), ConnState::Connected);
+            node.conn_established(via_relay);
+            let _ = event_tx.try_send(NodeEvent::PeerConnected(PeerId::new(peer_id.to_string())));
+        }
+        SwarmEvent::ConnectionClosed { peer_id, endpoint, .. } => {
+            node.set_conn(&peer_id.to_string(), ConnState::Closed);
+            node.remove_conn(&peer_id.to_string());
+            let via_relay = match &endpoint {
+                libp2p::core::ConnectedPoint::Dialer { address, .. } => {
+                    address.iter().any(|p| matches!(p, Protocol::P2pCircuit))
+                }
+                libp2p::core::ConnectedPoint::Listener { .. } => false,
+            };
+            node.conn_closed(via_relay);
+            let _ = event_tx.try_send(NodeEvent::PeerDisconnected(PeerId::new(peer_id.to_string())));
+        }
+        SwarmEvent::NewListenAddr { address, .. } => {
+            node.add_listen_addr(address.to_string());
+            let _ = event_tx.try_send(NodeEvent::AddressChanged(vec![address.to_string()]));
+            // 登记点注册前提：自身外部可达地址（rendezvous 注册记录须携带，
+            // 且 libp2p 仅认 confirmed 地址）。0.0.0.0/:: 映射为环回地址——
+            // 联调与同机场景够用；跨机真实地址发现依赖 identify observed（PF 4.1 L1/L2）
+            let confirmed = substitute_loopback(&address);
+            swarm.add_external_address(confirmed);
+        }
+        SwarmEvent::ExpiredListenAddr { address, .. } => {
+            // 监听地址过期：从状态事实中移除（FR-CONN-07）
+            tracing::debug!(%address, "监听地址过期");
+            node.remove_listen_addr(&address.to_string());
+        }
+        SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+            if let Some(p) = peer_id {
+                node.set_conn(&p.to_string(), ConnState::Offline);
+                // Offline 重试调度（FR-CONN-07：retry_interval 30s 后按已知地址重拨）
+                let interval_secs = node.config().retry_interval_secs.max(1) as u64;
+                if let Some(addrs) = node.known_peers().get(&p.to_string()) {
+                    if let Some(addr) = addrs.first().and_then(|a| a.parse::<Multiaddr>().ok()) {
+                        offline_retry
+                            .insert(p.to_string(), (Instant::now() + Duration::from_secs(interval_secs), addr));
+                    }
+                }
+            }
+            tracing::warn!(err = %error, "拨号失败（Offline 重试间隔见 retry_interval）");
+        }
+        SwarmEvent::ListenerError { error, .. } => {
+            tracing::error!(err = %error, "监听器错误");
+        }
+        SwarmEvent::Behaviour(bev) => handle_behaviour_event(bev, node, swarm, event_tx),
+        _ => {}
+    }
+}
+
+/// 服务角色名单准入（FR-CONN-10 / AC-M2-03）：allowed_peers 已配置且名单外 → 拒绝并断连
+/// （libp2p relay/rendezvous 服务端无预接受钩子，以预留/登记达成后立即断连实现拒绝语义）
+fn enforce_service_acl(
+    node: &Arc<FabricNode>,
+    swarm: &mut Swarm<FabricBehaviour>,
+    peer: libp2p::PeerId,
+    role: &str,
+) {
+    if !node.peer_allowed(&peer.to_string()) {
+        tracing::info!(%peer, %role, "allowed_peers 名单外 PeerId 请求被拒并断连（AC-M2-03）");
+        let _ = swarm.disconnect_peer_id(peer);
+    }
+}
+
+/// 连上登记点即注册（PF 4.1）
+fn maybe_register_rendezvous(
+    node: &Arc<FabricNode>,
+    swarm: &mut Swarm<FabricBehaviour>,
+    peer_id: libp2p::PeerId,
+) {
+    let cfg = node.config();
+    if cfg.rendezvous.is_empty() {
+        return;
+    }
+    let is_rp = cfg
+        .rendezvous
+        .iter()
+        .any(|r| parse_rendezvous_addr(r).ok().and_then(|a| extract_peer_id(&a)) == Some(peer_id));
+    if !is_rp {
+        return;
+    }
+    if let (Ok(ns), Ok(ttl)) = (
+        libp2p::rendezvous::Namespace::new(cfg.rendezvous_namespace.clone()),
+        Ok::<u64, ()>(RENDEZVOUS_TTL_SECS),
+    ) {
+        if let Err(e) = swarm.behaviour_mut().rendezvous.register(ns, peer_id, Some(ttl)) {
+            tracing::warn!(%peer_id, err = %e, "rendezvous 注册失败（FR-CONN-01）");
+        }
+    }
+}
+
+fn handle_behaviour_event(
+    bev: FabricBehaviourEvent,
+    node: &Arc<FabricNode>,
+    swarm: &mut Swarm<FabricBehaviour>,
+    _event_tx: &mpsc::Sender<NodeEvent>,
+) {
+    match bev {
+        // L1 发现（FR-CONN-01）：同网段零配置
+        FabricBehaviourEvent::Mdns(libp2p::mdns::Event::Discovered(peers)) => {
+            for (peer, addr) in peers {
+                node.add_known_peer(peer.to_string(), addr.to_string());
+            }
+        }
+        FabricBehaviourEvent::Mdns(libp2p::mdns::Event::Expired(peers)) => {
+            for (peer, _) in peers {
+                node.remove_known_peer(&peer.to_string());
+            }
+        }
+        // L2 发现（FR-CONN-01）：注册成功即发现
+        FabricBehaviourEvent::Rendezvous(libp2p::rendezvous::client::Event::Registered {
+            rendezvous_node,
+            ..
+        }) => {
+            let cfg = node.config();
+            if let Ok(ns) = libp2p::rendezvous::Namespace::new(cfg.rendezvous_namespace.clone()) {
+                swarm
+                    .behaviour_mut()
+                    .rendezvous
+                    .discover(Some(ns), None, None, rendezvous_node);
+            }
+        }
+        FabricBehaviourEvent::Rendezvous(libp2p::rendezvous::client::Event::Discovered {
+            registrations,
+            ..
+        }) => {
+            for reg in registrations {
+                let peer = reg.record.peer_id().to_string();
+                for addr in reg.record.addresses() {
+                    node.add_known_peer(peer.clone(), addr.to_string());
+                }
+            }
+        }
+        FabricBehaviourEvent::Rendezvous(ev) => {
+            tracing::debug!(?ev, "rendezvous client event");
+        }
+        // relay / rendezvous 服务角色：allowed_peers 名单准入（FR-CONN-10 / AC-M2-03）
+        FabricBehaviourEvent::RelayServer(ev) => match ev {
+            libp2p::relay::Event::ReservationReqAccepted { src_peer_id, .. }
+            | libp2p::relay::Event::CircuitReqAccepted { src_peer_id, .. } => {
+                enforce_service_acl(node, swarm, src_peer_id, "relay");
+            }
+            other => tracing::debug!(?other, "relay server event"),
+        },
+        FabricBehaviourEvent::RendezvousServer(ev) => {
+            if let libp2p::rendezvous::server::Event::PeerRegistered { peer, .. } = ev {
+                enforce_service_acl(node, swarm, peer, "rendezvous");
+            } else {
+                tracing::debug!(?ev, "rendezvous server event");
+            }
+        }
+        FabricBehaviourEvent::Identify(identify_ev) => {
+            // 协议协商完成事实（PF 4.1）：/rendezvous/1.0.0 协商通过后才注册——
+            // ConnectionEstablished 时刻协议升级未完成，register 会 NoConnection
+            if let libp2p::identify::Event::Received { peer_id, info, .. } = identify_ev {
+                if info.protocols.iter().any(|p| p.to_string() == "/rendezvous/1.0.0") {
+                    maybe_register_rendezvous(node, swarm, peer_id);
+                }
+            }
+        }
+        FabricBehaviourEvent::Autonat(ev) => tracing::debug!(?ev, "autonat"),
+        FabricBehaviourEvent::Ping(ev) => {
+            tracing::debug!(peer = %ev.peer, result = ?ev.result, "ping");
+        }
+        FabricBehaviourEvent::Dcutr(ev) => tracing::debug!(?ev, "dcutr 打洞"),
+        FabricBehaviourEvent::Relay(ev) => tracing::debug!(?ev, "relay client"),
+        FabricBehaviourEvent::Kademlia(ev) => tracing::debug!(?ev, "kademlia"),
+        FabricBehaviourEvent::Stream(ev) => tracing::debug!(?ev, "stream"),
+    }
+}
+
+// ---------- 入站子流（M2：统一会话入口，echo 无 op 信封、传输类首帧 META open） ----------
+
+/// 入站子流接受循环（FR-SESS-01：协议名即转换器注册名；每协议一条 accept 流）
+pub(crate) fn spawn_accept(
+    node: Arc<FabricNode>,
+    control: libp2p_stream::Control,
+    event_tx: mpsc::Sender<NodeEvent>,
+) {
+    // echo 联调协议（无 op 信封）
+    spawn_proto_accept(
+        node.clone(),
+        control.clone(),
+        crate::behaviour::ECHO_PROTO.to_string(),
+        event_tx.clone(),
+        false,
+    );
+    // 传输类转换器（M2：/peercap/tcp|udp|uds|serial，首帧 META open）
+    for proto in node.convert.registry.protos() {
+        if proto != crate::behaviour::ECHO_PROTO {
+            spawn_proto_accept(node.clone(), control.clone(), proto.to_string(), event_tx.clone(), true);
+        }
+    }
+}
+
+fn spawn_proto_accept(
+    node: Arc<FabricNode>,
+    mut control: libp2p_stream::Control,
+    proto: String,
+    event_tx: mpsc::Sender<NodeEvent>,
+    needs_open_meta: bool,
+) {
+    tokio::spawn(async move {
+        let mut incoming = match StreamProtocol::try_from_owned(proto.clone())
+            .map_err(|e| FabricError::Config(e.to_string()))
+            .and_then(|p| control.accept(p).map_err(|e| FabricError::Config(e.to_string())))
+        {
+            Ok(incoming) => incoming,
+            Err(e) => {
+                tracing::error!(%proto, err = %e, "入站子流接受失败");
+                return;
+            }
+        };
+        while let Some((peer, stream)) = incoming.next().await {
+            let node = node.clone();
+            let event_tx = event_tx.clone();
+            let proto = proto.clone();
+            tokio::spawn(async move {
+                if let Err(e) = session_entry(node, event_tx, peer, stream, proto, needs_open_meta).await {
+                    tracing::warn!(err = %e, "入站会话异常结束");
+                }
+            });
+        }
+    });
+}
+
+/// 入站会话统一入口：准入四道防线（注册表 → 预算 → Gate）+ Pending 计时（FR-GATE-04）+
+/// 会话内 Gate 周期复核（FR-GATE-03③）+ 优雅停机 CLOSE + 会话事件（FR-SESS-06）。
+async fn session_entry(
+    node: Arc<FabricNode>,
+    event_tx: mpsc::Sender<NodeEvent>,
+    peer_lp: libp2p::PeerId,
+    stream: libp2p::Stream,
+    proto: String,
+    needs_open_meta: bool,
+) -> Result<(), FabricError> {
+    let peer = PeerId::new(peer_lp.to_string());
+    let mut io = SessionIo::new(Box::new(stream.compat()));
+
+    // 第二道防线：传输类首帧 = META open 信封；未认证预算先于一切策略执行（FR-SESS-05）
+    let mut params = String::new();
+    if needs_open_meta {
+        let frame = match tokio::time::timeout(OPEN_TIMEOUT, io.reader.next()).await {
+            Err(_) => return Ok(()),
+            Ok(None) | Ok(Some(Err(_))) => return Ok(()),
+            Ok(Some(Ok(f))) => f,
+        };
+        let charged = frame.payload.len() + fabric_convert::frame::HEADER_LEN;
+        let mut budget = BudgetState::new();
+        if budget.charge(&node.convert.budget, charged) == BudgetVerdict::Exceeded {
+            return Err(FabricError::ProtocolViolation(
+                "未认证流量预算超限（FR-SESS-05 / NET-003）".into(),
+            ));
+        }
+        if frame.kind != FrameKind::Meta {
+            return Err(FabricError::ProtocolViolation("首帧须为 META open 信封".into()));
+        }
+        params = OpenRequest::parse(&frame.payload)?.target;
+    }
+
+    // 第三道防线：Gate 准入（Pending 挂起计时，超时即 Deny；拒绝不产生任何出站连接，AC-M2-04）
+    let req = StreamRequest {
+        peer: peer.clone(),
+        proto: proto.clone(),
+        op: if needs_open_meta { Some("open".into()) } else { None },
+        params: params.clone(),
+    };
+    let pending_timeout = Duration::from_secs(node.config().pending_timeout_secs);
+    match resolve_gate(&node.convert.gate, &req, pending_timeout).await {
+        GateDecision::Allow => {}
+        GateDecision::Deny { reason } => {
+            tracing::info!(peer = %peer, %proto, %reason, "入站子流被拒绝（零出站连接，AC-M2-04）");
+            if let Ok(f) = Frame::close(format!("denied: {reason}")) {
+                let _ = io.writer.send(f).await;
+            }
+            return Ok(());
+        }
+        GateDecision::Pending { .. } => unreachable!("resolve_gate 不返回 Pending"),
+    }
+
+    // 准入通过：传输类回 META ok 应答（握手完成；此后为纯数据帧）
+    if needs_open_meta {
+        if let Ok(f) = OpenRequest::ok().encode() {
+            let _ = io.writer.send(f).await;
+        }
+    }
+    let _ = event_tx.try_send(NodeEvent::StreamInbound { peer: peer.clone(), proto: proto.clone() });
+
+    // 会话簿记 + converter open（open 返回即会话结束，PF 6.1）
+    let sid = node.next_session_id();
+    let (close_tx, mut close_rx) = mpsc::channel::<()>(1);
+    node.register_session(sid, crate::node::SessionHandle { close_tx });
+
+    let converter = node
+        .convert
+        .registry
+        .get(&proto)
+        .ok_or_else(|| FabricError::Config(format!("协议 {proto} 未注册")))?;
+
+    // 违规治理（FR-SESS-04）：帧解码失败计违规，累计 3 次断连并上抛事件
+    let violation_tracker = std::sync::Arc::new(std::sync::Mutex::new(ViolationTracker::new()));
+    let violation_tx = event_tx.clone();
+    let violation_peer = peer.clone();
+    let on_violation: Arc<dyn Fn(String) -> bool + Send + Sync> = Arc::new(move |kind| {
+        let count = violation_tracker.lock().expect("poisoned").record();
+        let _ = violation_tx.try_send(NodeEvent::Violation {
+            peer: violation_peer.clone(),
+            kind: kind.clone(),
+            count,
+        });
+        count >= fabric_convert::violation::MAX_VIOLATIONS
+    });
+
+    let ctx = SessionCtx {
+        session_id: sid,
+        peer: peer.clone(),
+        proto: proto.clone(),
+        params: params.clone(),
+        limits: Limits::default(),
+        stats: Arc::new(SessionStats::default()),
+        on_violation: Some(on_violation),
+    };
+    let stats = ctx.stats.clone();
+    let conv = converter.clone();
+    let task = tokio::spawn(async move { conv.open(ctx, io).await });
+
+    // 会话内 Gate 周期复核（FR-GATE-03③：默认 30s，Deny 即撤回强拆）
+    let recheck = tokio::spawn(recheck_loop(
+        node.convert.gate.clone(),
+        req,
+        converter.clone(),
+        sid.to_string(),
+    ));
+
+    tokio::pin!(task);
+    let mut open_result: Result<(), FabricError> = Ok(());
+    let mut shutdown = false;
+    let reason = tokio::select! {
+        _ = close_rx.recv() => {
+            shutdown = true;
+            String::new()
+        }
+        res = &mut task => {
+            match res {
+                Ok(r) => {
+                    open_result = r;
+                    open_result
+                        .as_ref()
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "closed".to_string())
+                }
+                Err(_) => "aborted".to_string(),
+            }
+        }
+    };
+    if shutdown {
+        // 优雅停机：强拆会话（converter.abort → 搬运循环退出）
+        converter.abort(&sid.to_string());
+        let _ = task.await;
+    }
+    let reason = if reason.is_empty() { "shutdown（FR-SRV-03 优雅停机）".to_string() } else { reason };
+    recheck.abort();
+    node.unregister_session(sid);
+    let (bytes_tx, bytes_rx) = stats.snapshot();
+    node.add_bytes(bytes_tx, bytes_rx);
+    let _ = event_tx.try_send(NodeEvent::SessionClosed {
+        peer,
+        proto,
+        reason,
+        bytes_tx,
+        bytes_rx,
+    });
+    open_result
+}
+
+/// Gate 决策解析（FR-GATE-04）：Pending 挂起轮询（不阻塞其他会话），超时即 Deny
+async fn resolve_gate(
+    gate: &Arc<dyn Gate>,
+    req: &StreamRequest,
+    pending_timeout: Duration,
+) -> GateDecision {
+    match gate.admit(req) {
+        GateDecision::Pending { ticket } => {
+            tracing::info!(peer = %req.peer, %ticket, "Gate Pending，挂起等待（超时 {}s）", pending_timeout.as_secs());
+            let deadline = tokio::time::Instant::now() + pending_timeout;
+            loop {
+                tokio::time::sleep(PENDING_POLL).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return GateDecision::Deny {
+                        reason: format!("Pending 超时（FR-GATE-04：{}s 超时即 Deny）", pending_timeout.as_secs()),
+                    };
+                }
+                match gate.admit(req) {
+                    GateDecision::Pending { .. } => continue,
+                    d => return d,
+                }
+            }
+        }
+        d => d,
+    }
+}
+
+/// 会话内周期复核循环：Deny 即 converter.abort 强拆（Gate 撤回语义，PF 7.1）
+async fn recheck_loop(
+    gate: Arc<dyn Gate>,
+    req: StreamRequest,
+    converter: Arc<dyn Converter>,
+    sid: String,
+) {
+    let mut tick = interval(gate.recheck_interval());
+    tick.tick().await; // interval 首个 tick 立即完成，跳过
+    loop {
+        tick.tick().await;
+        if let GateDecision::Deny { reason } = gate.admit(&req) {
+            tracing::info!(%sid, %reason, "Gate 周期复核拒绝，撤回会话");
+            converter.abort(&sid);
+            return;
+        }
+    }
+}
+
+// ---------- 出站 echo 联调（AC-M1-01） ----------
+
+/// echo 客户端：拨号 → 等 Connected → 开子流 → 发 Data(EOM) → 收回显
+pub(crate) async fn echo_once(
+    node: &FabricNode,
+    addr: &Multiaddr,
+    msg: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, FabricError> {
+    let peer = extract_peer_id(addr)
+        .ok_or_else(|| FabricError::Config("地址须携带 /p2p/<PeerId> 段".into()))?
+        .to_string();
+    node.dial(&addr.to_string()).await?;
+    node.wait_connected(&peer, timeout).await?;
+
+    let peer_id: libp2p::PeerId = peer.parse().expect("peer 已校验");
+    let stream = open_stream_with_retry(&node.control, peer_id, protos::ECHO, timeout).await?;
+    echo_exchange(stream, msg, timeout).await
+}
+
+/// echo 隧道管道（M1 `tunnel open` 最小集，FR-CLI-01）：本地 TCP ↔ echo 子流双向搬运。
+/// TcpForward 真实语义（Gate 通过后连接 target）由 M2 交付（PF 6.2）。
+pub(crate) async fn echo_pipe(
+    node: &FabricNode,
+    addr: &Multiaddr,
+    local: tokio::net::TcpStream,
+    timeout: Duration,
+) -> Result<(), FabricError> {
+    let peer = extract_peer_id(addr)
+        .ok_or_else(|| FabricError::Config("地址须携带 /p2p/<PeerId> 段".into()))?
+        .to_string();
+    node.dial(&addr.to_string()).await?;
+    node.wait_connected(&peer, timeout).await?;
+
+    let peer_id: libp2p::PeerId = peer.parse().expect("peer 已校验");
+    let stream = open_stream_with_retry(&node.control, peer_id, protos::ECHO, timeout).await?;
+
+    let (mut local_r, mut local_w) = local.into_split();
+    let compat = stream.compat();
+    let (r, w) = tokio::io::split(compat);
+    let mut writer = FramedWrite::new(w, FrameCodec);
+    let mut reader = FramedRead::new(r, FrameCodec);
+
+    // 上行：本地字节 → DATA 帧（payload ≤ 1 MiB，FR-SESS-02）
+    let up = async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match local_r.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    if let Ok(f) = Frame::close("pipe upstream end") {
+                        let _ = writer.send(f).await;
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    if let Ok(f) = Frame::data(buf[..n].to_vec()) {
+                        if writer.send(f).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    // 下行：回显 DATA 帧 → 本地字节
+    let down = async {
+        while let Some(item) = reader.next().await {
+            match item {
+                Ok(frame) => match frame.kind {
+                    FrameKind::Data => {
+                        if local_w.write_all(&frame.payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    FrameKind::Close => break,
+                    _ => {}
+                },
+                Err(_) => break,
+            }
+        }
+        let _ = local_w.shutdown().await;
+    };
+    // 任一方向结束即结束（会话随子流关闭）
+    tokio::join!(up, down);
+    Ok(())
+}
+
+/// 开子流（连接刚建立时带重试；Control 需独占可变句柄，用克隆承载）
+pub(crate) async fn open_stream_with_retry(
+    control: &libp2p_stream::Control,
+    peer: libp2p::PeerId,
+    proto: libp2p::StreamProtocol,
+    timeout: Duration,
+) -> Result<libp2p::Stream, FabricError> {
+    let mut ctrl = control.clone();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match ctrl.open_stream(peer, proto.clone()).await {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(FabricError::NetUnreachable(format!("open_stream 失败: {e}")));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+/// echo 数据交换：发 Data(EOM)，收回显直到 EOM / CLOSE
+async fn echo_exchange(stream: libp2p::Stream, msg: &[u8], timeout: Duration) -> Result<Vec<u8>, FabricError> {    let (r, w) = tokio::io::split(stream.compat());
+    let mut writer = FramedWrite::new(w, FrameCodec);
+    let mut reader = FramedRead::new(r, FrameCodec);
+    let deadline = Instant::now() + timeout;
+
+    writer
+        .send(Frame::new(FrameKind::Data, FLAG_EOM, msg.to_vec())?)
+        .await
+        .map_err(|e| FabricError::NetUnreachable(e.to_string()))?;
+
+    let mut out = Vec::new();
+    while Instant::now() < deadline {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        let next = tokio::time::timeout(remain, reader.next())
+            .await
+            .map_err(|_| FabricError::NetUnreachable("echo 响应超时".into()))?;
+        match next {
+            None => return Err(FabricError::NetUnreachable("对端提前关闭".into())),
+            Some(Err(e)) => return Err(FabricError::ProtocolViolation(e.to_string())),
+            Some(Ok(frame)) => match frame.kind {
+                FrameKind::Data => {
+                    out.extend_from_slice(&frame.payload);
+                    if frame.is_eom() {
+                        return Ok(out);
+                    }
+                }
+                FrameKind::Close => return Ok(out),
+                _ => {}
+            },
+        }
+    }
+    Err(FabricError::NetUnreachable("echo 响应超时".into()))
+}
+
+// ---------- 出站传输类隧道（M2：tunnel open / serve [[tunnel]]，PF 6.2~6.5） ----------
+
+/// 子流协议名解析：CLI 短名（tcp/udp/uds/serial/echo）→ 线上协议名（附录B）
+fn full_proto(name: &str) -> String {
+    match name {
+        "tcp" => "/peercap/tcp/1.0.0".into(),
+        "udp" => "/peercap/udp/1.0.0".into(),
+        "uds" => "/peercap/uds/1.0.0".into(),
+        "serial" => "/peercap/serial/1.0.0".into(),
+        "echo" => crate::behaviour::ECHO_PROTO.into(),
+        other => other.into(),
+    }
+}
+
+/// 打开传输类子流并完成 META open 握手（Allow → META ok；Deny → CLOSE，AC-M2-04）
+pub(crate) async fn open_transport_stream(
+    node: &FabricNode,
+    addr: &Multiaddr,
+    proto: &str,
+    target: &str,
+    timeout: Duration,
+) -> Result<SessionIo, FabricError> {
+    let peer = extract_peer_id(addr)
+        .ok_or_else(|| FabricError::Config("地址须携带 /p2p/<PeerId> 段".into()))?
+        .to_string();
+    node.dial(&addr.to_string()).await?;
+    node.wait_connected(&peer, timeout).await?;
+
+    let proto_full = full_proto(proto);
+    let peer_id: libp2p::PeerId = peer.parse().expect("peer 已校验");
+    let protocol = StreamProtocol::try_from_owned(proto_full)
+        .map_err(|e| FabricError::Config(e.to_string()))?;
+    let stream = open_stream_with_retry(&node.control, peer_id, protocol, timeout).await?;
+    let mut io = SessionIo::new(Box::new(stream.compat()));
+
+    // 发送 open 信封（PF 6.2：Gate 准入前对端不产生任何出站连接）
+    let envelope = OpenRequest::open(target).encode()?;
+    io.writer
+        .send(envelope)
+        .await
+        .map_err(|e| FabricError::NetUnreachable(e.to_string()))?;
+
+    // 握手应答：META ok → 就绪；CLOSE → 拒绝（含原因）
+    let first = tokio::time::timeout(timeout, io.reader.next())
+        .await
+        .map_err(|_| FabricError::NetUnreachable("对端准入响应超时".into()))?;
+    match first {
+        None => Err(FabricError::NetUnreachable("对端关闭子流".into())),
+        Some(Err(e)) => Err(FabricError::ProtocolViolation(e.to_string())),
+        Some(Ok(frame)) => match frame.kind {
+            FrameKind::Meta => Ok(io),
+            FrameKind::Close => Err(FabricError::NetUnreachable(format!(
+                "对端拒绝: {}",
+                String::from_utf8_lossy(&frame.payload)
+            ))),
+            _ => Err(FabricError::ProtocolViolation("准入响应须为 META/CLOSE".into())),
+        },
+    }
+}
+
+/// 字节流镜像管道（tcp/uds/serial）：本地 TCP 镜像端口 ↔ 加密子流双向搬运
+pub(crate) async fn transport_stream_pipe(
+    node: &FabricNode,
+    addr: &Multiaddr,
+    proto: &str,
+    target: &str,
+    local: tokio::net::TcpStream,
+    timeout: Duration,
+) -> Result<(), FabricError> {
+    let SessionIo { reader, mut writer } =
+        open_transport_stream(node, addr, proto, target, timeout).await?;
+    let (mut local_r, mut local_w) = local.into_split();
+
+    // 上行：本地字节 → DATA 帧（payload ≤ 1 MiB，FR-SESS-02）
+    let up = async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match local_r.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    if let Ok(f) = Frame::close("pipe upstream end") {
+                        let _ = writer.send(f).await;
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let Ok(f) = Frame::data(buf[..n].to_vec()) else { break };
+                    if writer.send(f).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    // 下行：DATA 帧 → 本地字节；CLOSE 即结束
+    let down = async {
+        let mut reader = reader;
+        while let Some(item) = reader.next().await {
+            match item {
+                Ok(frame) => match frame.kind {
+                    FrameKind::Data => {
+                        if local_w.write_all(&frame.payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    FrameKind::Close => break,
+                    _ => {}
+                },
+                Err(_) => break,
+            }
+        }
+        let _ = local_w.shutdown().await;
+    };
+    tokio::join!(up, down);
+    Ok(())
+}
+
+/// UDP 镜像隧道（UdpSession 客户侧，PF 6.3）：本地 UDP 端口 ↔ 数据报会话子流。
+/// 回包转发给最近一次发送的本地地址（单消费者镜像语义）。
+pub(crate) async fn transport_udp_pipe(
+    node: &FabricNode,
+    addr: &Multiaddr,
+    target: &str,
+    local: Arc<tokio::net::UdpSocket>,
+    timeout: Duration,
+) -> Result<(), FabricError> {
+    let SessionIo { mut reader, mut writer } =
+        open_transport_stream(node, addr, "/peercap/udp/1.0.0", target, timeout).await?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut last_sender: Option<SocketAddr> = None;
+
+    loop {
+        tokio::select! {
+            item = reader.next() => match item {
+                None | Some(Err(_)) => break,
+                Some(Ok(frame)) => match frame.kind {
+                    FrameKind::Data => {
+                        if let Some(sa) = last_sender {
+                            let _ = local.send_to(&frame.payload, sa).await;
+                        }
+                    }
+                    FrameKind::Close => break,
+                    _ => {}
+                },
+            },
+            n = local.recv_from(&mut buf) => match n {
+                Err(_) | Ok((0, _)) => break,
+                Ok((n, from)) => {
+                    last_sender = Some(from);
+                    let Ok(f) = Frame::data(buf[..n].to_vec()) else { continue };
+                    if writer.send(f).await.is_err() {
+                        break;
+                    }
+                }
+            },
+        }
+    }
+    Ok(())
+}

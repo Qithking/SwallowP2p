@@ -1,0 +1,22 @@
+[package]
+name = "fabric-tun"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PeerFabric L3 数据面（TunIp，实验）：稳定虚拟 IP / TUN 设备 / boringtun 封载（PF 6.10 / FR-CONV-10）"
+
+[dependencies]
+blake3.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# 设备面依赖（PF 1.4 选型：tun-rs + boringtun；feature 门控默认关闭）
+tokio = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+boringtun = { version = "0.7", optional = true }
+tun-rs = { version = "2", optional = true, features = ["async_tokio"] }
+
+[features]
+default = []
+device = ["dep:tokio", "dep:serde", "dep:serde_json", "dep:boringtun", "dep:tun-rs"]

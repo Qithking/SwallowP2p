@@ -1,0 +1,19 @@
+[package]
+name = "fabric-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PeerFabric 独立使用形态命令面（PF v1.2 第 9 章）：id / discover / allow / tunnel / gw / serve / relay / status"
+
+[[bin]]
+name = "fabric"
+path = "src/main.rs"
+
+[dependencies]
+fabric.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

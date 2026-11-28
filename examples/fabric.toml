@@ -1,0 +1,27 @@
+# fabric.toml —— serve 声明式模型示例（PFA v1.2 4.2；键名与 PF 4.5 连接域参数总表一致）
+# 放置路径建议：/etc/fabric/fabric.toml
+
+[identity]
+# 缺省时首次启动生成；M1 默认 ~/.fabric/ed25519.key
+# key_file = "/var/lib/fabric/ed25519.key"
+
+[listen]
+quic_port = 4001    # 0 = 关闭 QUIC 传输
+tcp_port = 4001     # 0 = 关闭 TCP 传输（双栈监听 FR-CONN-08）
+
+[discovery]
+mdns = true                     # L1 同网段零配置（服务器形态建议关）
+rendezvous = []                 # L2 登记点，如 ["rendezvous.example.com:4001"]
+dht = false                     # L3 Kademlia（可选，默认关闭 FR-CONN-01）
+
+[gate]
+# 最小 Gate 白名单（FR-GATE-06）；缺省 = 无 allow.toml = 全拒（默认拒绝 FR-GATE-02）
+# allow_file = "/etc/fabric/allow.toml"
+
+[relay]
+role = false        # true 时随 serve 一并拉起 relay + rendezvous 服务角色
+# limits 预设与 PF 4.4 一致：reserve_ttl=2h / bandwidth=4Mbps / sessions=64 / allowed_peers
+
+[observability]
+log_format = "json"             # tracing 结构化 JSON（NFR-OBS-01）
+snapshot_interval = "60s"       # 流量快照（NFR-OBS-02）

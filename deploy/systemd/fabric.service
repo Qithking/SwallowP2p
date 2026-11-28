@@ -1,0 +1,25 @@
+# PeerFabric serve 常驻节点 systemd unit（PFA v1.2 4.4 · M1 交付，随仓库 deploy/ 目录发布）
+# 安装：cp fabric.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now fabric
+# 注意：变量为 $MAINPID（systemd 规范变量，ExecReload 用它向主进程发 SIGHUP；当前实现
+# 仅优雅处理 SIGTERM/SIGINT，SIGHUP 将终止进程并经 Restart=on-failure 重启——reload 语义等同重启）
+
+[Unit]
+Description=PeerFabric node (serve)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fabric
+ExecStart=/usr/local/bin/fabric serve --config /etc/fabric/fabric.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# 仅启用 TUN 时需要（TunIp 为 M3 实验特性，默认关闭）：
+# AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/fabric
+
+[Install]
+WantedBy=multi-user.target

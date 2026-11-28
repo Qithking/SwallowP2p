@@ -1,0 +1,7 @@
+# allow.toml —— 最小 Gate 白名单（FR-GATE-06）：PeerId × 协议名 × 资源模式
+# 未列出的一律拒绝。对端 PeerId 经 `fabric id init` 或对端 `fabric status` 查看。
+
+[[allow]]
+peer = "12D3KooWReplaceMeWithRealPeerId"
+proto = "/peercap/echo/1.0.0"
+target = "*"

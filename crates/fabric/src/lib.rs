@@ -1,0 +1,62 @@
+//! fabric —— PeerFabric facade（FD-9：三类消费者共用同一公开 API）
+//!
+//! 上层（Rust crate / 绑定包 / CLI）只依赖本 crate；重导出公开类型，
+//! 禁止触及 fabric-node / fabric-convert 内部（FR-BIND-06）。
+
+// 连接域（fabric-node）
+pub use fabric_node::{
+    identity_init, ConnState, FabricNode, FileConfig, NodeConfig, NodeEvent, SharedState,
+};
+
+// 会话域 + 转换域（fabric-convert）
+pub use fabric_convert::prelude::*;
+pub use fabric_convert::GATE_RECHECK;
+
+// M2 内建传输类转换器约束参数（上层按能力约束注入，PF 6.2~6.5）
+pub use fabric_convert::converters::{
+    SerialTapConfig, TcpForwardConfig, UdpSessionConfig, UdsForwardConfig,
+};
+
+// TunIp 域（fabric-tun，M3 FR-CONV-10）：稳定 IP 映射与网格常量
+// （TUN-段位暂列内部命名，待协议名定稿后随 PF 附录 C 入册）
+pub use fabric_tun::{
+    assign_ip, build_mapping, iface_name, stable_ip, FabricTunError, MESH_CIDR, SALT_PREFIX,
+    SLOT_MAX, SLOT_MIN, TUN_MTU,
+};
+
+// TUN 设备面（feature = "device" 显式开启；macOS 下 TunMesh 接受内核分配的 utun 名）
+#[cfg(feature = "device")]
+pub use fabric_tun::device::{cleanup_stale, spawn_signal_teardown, TunMesh};
+
+/// 基座版本（status --json 的 version 字段）
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 上层消费入口示例类型别名（绑定包 bridge 层直接引用）
+pub type FabricRuntimeGate = dyn Gate;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 上层最小消费面核验：只经 facade 即可完成 Gate + Registry + 节点装配
+    #[tokio::test]
+    async fn facade_surface() {
+        let registry = Registry::new();
+        let gate: std::sync::Arc<FabricRuntimeGate> = std::sync::Arc::new(DefaultDenyGate);
+        // 临时密钥 + 关闭监听（端口 0）与 mDNS：纯装配核验，不占用端口
+        let dir = std::env::temp_dir().join(format!("fabric-facade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = NodeConfig {
+            quic_port: 0,
+            tcp_port: 0,
+            mdns: false,
+            key_file: Some(dir.join("ed25519.key")),
+            ..NodeConfig::default()
+        };
+        let (_node, _events) = FabricNode::new(cfg, Some(gate), registry).unwrap();
+        assert!(!VERSION.is_empty());
+        // 帧契约常量经 facade 可达
+        assert_eq!(fabric_convert::frame::MAX_PAYLOAD_BYTES, 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

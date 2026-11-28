@@ -1,0 +1,25 @@
+[package]
+name = "fabric-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PeerFabric 连接域：QUIC+TCP dual-stack 4001 / discovery / hole-punch / relay / connection state machine / EventStream"
+
+[dependencies]
+fabric-convert.workspace = true
+libp2p.workspace = true
+libp2p-stream.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["codec", "compat"] }
+futures.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+toml.workspace = true
+tracing.workspace = true
+async-trait = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+tracing-subscriber.workspace = true

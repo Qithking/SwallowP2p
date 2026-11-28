@@ -1,0 +1,321 @@
+//! M2 传输类转换器（PF v1.2 §6.2~6.5 / FR-CONV-02~05）：
+//! - TcpForward（/peercap/tcp/1.0.0）端口转发
+//! - UdpSession（/peercap/udp/1.0.0）数据报会话化转发（仅出站）
+//! - UdsForward（/peercap/uds/1.0.0）Unix socket / Named Pipe 转发
+//! - SerialTap（/peercap/serial/1.0.0）串口透传
+//!
+//! M3 网关类转换器（PF §6.8/§6.9）：
+//! - HttpGw（/peercap/httpapi/1.0.0）HTTP 反向代理网关：base 为必填部署参数且构造期即校验
+//!   （PF 6.8），不进 Registry::builtin()，部署方/CLI 构造后显式注册
+//! - MqttGw（/peercap/mqtt/1.0.0）MQTT broker 受控访问网关：纳入 builtin（default 配置
+//!   白名单空=全拒）；需定制 broker/白名单的部署方用 MqttGw::new(cfg) 显式构造注册
+//!
+//! 约定（PF 6.1）：open 只做资源适配与搬运；白名单内资源才可连接（FD-3 第三道防线）；
+//! 数据面只做搬运与流控，零授权语义。
+
+pub mod http;
+pub mod mqtt;
+pub mod cast;
+pub mod tcp;
+pub mod udp;
+pub mod uds;
+
+#[cfg(feature = "serial")]
+pub mod serial;
+
+#[cfg(feature = "usb")]
+pub mod usb;
+
+pub use http::{DnsResolver, HttpApiRequest, HttpApiResponse, HttpGw, HttpGwConfig, TokioResolver};
+pub use mqtt::{MqttGw, MqttGwConfig};
+pub use cast::{
+    CastConfig, CastEvent, CastHub, Feedback, FeedbackSlot, FrameSink, StreamCast, CAST_HEADER_LEN,
+    frame_header, parse_frame_header,
+};
+pub use tcp::{TcpForward, TcpForwardConfig};
+pub use udp::{UdpSession, UdpSessionConfig};
+pub use uds::{UdsForward, UdsForwardConfig};
+#[cfg(feature = "serial")]
+pub use serial::{SerialTap, SerialTapConfig};
+#[cfg(feature = "usb")]
+pub use usb::{UsbEvent, UsbTap, UsbTapConfig, UsbRequest, USB_RESP_HEADER_LEN, USB_REQ_HEADER_LEN};
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use futures::{SinkExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::converter::{Limits, SessionIo, SessionStats};
+use crate::error::FabricError;
+use crate::frame::{Frame, FrameKind};
+
+/// 会话中止信号（Gate 撤回 / 本地拆除 / 优雅停机经 Converter::abort 触发）
+pub type AbortSignal = Arc<tokio::sync::Notify>;
+
+/// 传输类转换器 open 信封（对端 → 本机首帧：META 承载的 JSON）。
+/// 线上契约（附录B 扩展）：META `{"op":"open","target":...}`；本机准入通过后回 META
+/// `{"op":"open","status":"ok"}`，拒绝走 CLOSE 帧——拒绝路径不产生任何出站连接（AC-M2-04）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenRequest {
+    pub op: String,
+    pub target: String,
+}
+
+impl OpenRequest {
+    pub fn open(target: impl Into<String>) -> Self {
+        Self { op: "open".into(), target: target.into() }
+    }
+
+    pub fn ok() -> Self {
+        Self { op: "open".into(), target: "ok".into() }
+    }
+
+    /// 从 META 帧载荷解析（非法载荷即协议违规）
+    pub fn parse(payload: &[u8]) -> Result<Self, FabricError> {
+        serde_json::from_slice(payload)
+            .map_err(|e| FabricError::ProtocolViolation(format!("open 信封非法: {e}")))
+    }
+
+    pub fn encode(&self) -> Result<Frame, FabricError> {
+        Ok(Frame::new(
+            FrameKind::Meta,
+            0,
+            serde_json::to_vec(self).map_err(|e| FabricError::Config(e.to_string()))?,
+        )?)
+    }
+}
+
+/// 资源白名单核对（'*' 单段通配；语义与 allow.toml 一致）
+pub(crate) fn whitelist_allows(rules: &[String], resource: &str) -> bool {
+    rules.iter().any(|r| crate::allowfile::glob_single_star(r, resource))
+}
+
+/// 限速门（PF 5.2 令牌桶；0 = 不限速）
+pub(crate) struct RateGate {
+    inner: Option<std::sync::Mutex<crate::backpressure::TokenBucket>>,
+}
+
+impl RateGate {
+    pub fn new(bandwidth_bps: u64) -> Self {
+        Self {
+            inner: if bandwidth_bps > 0 {
+                Some(std::sync::Mutex::new(crate::backpressure::TokenBucket::new(bandwidth_bps)))
+            } else {
+                None
+            },
+        }
+    }
+
+    /// 按限速等待配额
+    pub async fn take(&self, n: usize) {
+        let Some(bucket) = &self.inner else { return };
+        loop {
+            let wait = {
+                let mut b = bucket.lock().expect("poisoned");
+                let (_granted, wait) = b.take(n);
+                wait
+            };
+            if wait.is_zero() {
+                return;
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// 通用双向搬运（TcpForward / UdsForward / SerialTap 共用）：
+/// 对端统一帧（SessionIo）↔ 本机资源原始字节流；空闲超时结束会话（PF 6.2 空闲 5min）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pump_stream_to_io<T>(
+    io: SessionIo,
+    target: T,
+    limits: &Limits,
+    stats: &Arc<SessionStats>,
+    abort: AbortSignal,
+    on_violation: Option<Arc<dyn Fn(String) -> bool + Send + Sync>>,
+) -> Result<(), FabricError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let SessionIo { reader, writer } = io;
+    let rate = Arc::new(RateGate::new(limits.bandwidth_bps));
+    let (mut tr, mut tw) = tokio::io::split(target);
+    let idle = limits.idle_timeout;
+
+    // 方向一：对端 DATA 帧 → 本机资源（bytes_rx 记对端发来的载荷）
+    let rate_up = rate.clone();
+    let stats_up = stats.clone();
+    let abort_up = abort.clone();
+    let up = async move {
+        let mut reader = reader;
+        loop {
+            let frame = tokio::select! {
+                _ = abort_up.notified() => break,
+                item = tokio::time::timeout(idle, reader.next()) => match item {
+                    Err(_) => break, // 空闲超时（PF 6.2）
+                    Ok(None) => break, // 对端关闭
+                    Ok(Some(Err(e))) => {
+                        // 帧解码失败计协议违规（FR-SESS-04）；达上限断连，否则继续
+                        let disconnect =
+                            on_violation.as_ref().map(|cb| cb(e.to_string())).unwrap_or(true);
+                        if disconnect {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(Some(Ok(f))) => f,
+                }
+            };
+            match frame.kind {
+                FrameKind::Close => break,
+                FrameKind::Data => {
+                    let n = frame.payload.len();
+                    stats_up.add_rx(n as u64);
+                    rate_up.take(n).await;
+                    if tw.write_all(&frame.payload).await.is_err() {
+                        break;
+                    }
+                }
+                // Ping 资源侧无对位；ACK/META 不影响 DATA 序
+                _ => {}
+            }
+        }
+        let _ = tw.shutdown().await;
+    };
+
+    // 方向二：本机资源 → 对端 DATA 帧（bytes_tx 记发往对端的载荷）
+    let rate_down = rate.clone();
+    let stats_down = stats.clone();
+    let down = async move {
+        let mut writer = writer;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = tokio::select! {
+                _ = abort.notified() => break,
+                n = tokio::time::timeout(idle, tr.read(&mut buf)) => match n {
+                    Err(_) => break,
+                    Ok(Err(_)) | Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => n,
+                }
+            };
+            stats_down.add_tx(n as u64);
+            rate_down.take(n).await;
+            let Ok(f) = Frame::data(buf[..n].to_vec()) else { break };
+            if writer.send(f).await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.flush().await;
+    };
+
+    tokio::join!(up, down);
+    Ok(())
+}
+
+/// 会话计数 guard：并发会话上限（PF 6.2 默认 2）
+pub(crate) struct SessionGuard {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    max: usize,
+    seg: &'static str,
+}
+
+impl SessionGuard {
+    /// 超限返回 Err（错误段位见 seg 描述）
+    pub fn acquire(
+        count: &Arc<std::sync::atomic::AtomicUsize>,
+        max: usize,
+        seg: &'static str,
+    ) -> Result<Self, FabricError> {
+        let prev = count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev + 1 > max {
+            count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            return Err(FabricError::Config(format!("{seg}-001 会话超限（并发上限 {max}）")));
+        }
+        Ok(Self { count: count.clone(), max, seg })
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        let _ = self.max;
+        let _ = self.seg;
+    }
+}
+
+/// 中止信号登记表：session_id → 信号；abort(session_id) 触发会话自管循环退出
+pub(crate) type AbortMap = std::sync::Mutex<std::collections::HashMap<String, AbortSignal>>;
+
+/// 登记 / 注销 / 触发（转换器共用；三个方法映射 Converter::abort 语义）
+pub(crate) fn abort_register(map: &AbortMap, sid: &str) -> AbortSignal {
+    let sig = Arc::new(tokio::sync::Notify::new());
+    map.lock().expect("poisoned").insert(sid.to_string(), sig.clone());
+    sig
+}
+
+pub(crate) fn abort_unregister(map: &AbortMap, sid: &str) {
+    map.lock().expect("poisoned").remove(sid);
+}
+
+pub(crate) fn abort_trigger(map: &AbortMap, sid: &str) {
+    if let Some(sig) = map.lock().expect("poisoned").remove(sid) {
+        sig.notify_waiters();
+    }
+}
+
+/// 白名单拒绝的统一错误（各转换器带各自段位）
+pub(crate) fn whitelist_error(seg: &'static str, resource: &str) -> FabricError {
+    FabricError::Config(format!(
+        "{seg}-002 资源不在白名单: {resource}（FD-3：白名单外禁止发起本机连接）"
+    ))
+}
+
+/// RPM/消息速率滑窗限速（governor 滑窗口径：窗口内事件计数，超限等待至最早事件滑出）。
+/// HttpGw（请求速率）与 MqttGw（PUBLISH 速率）共用；承载方用 tokio Mutex（std Guard 跨 await 非法）。
+pub(crate) struct RateWindow {
+    max: u32,
+    window: Duration,
+    events: std::collections::VecDeque<Instant>,
+}
+
+impl RateWindow {
+    pub(crate) fn new(max: u32, window: Duration) -> Self {
+        Self { max, window, events: std::collections::VecDeque::new() }
+    }
+
+    /// 窗口清理 + 配额获取；无配额则等待（滑动窗口滑出最早事件后放行）
+    pub(crate) async fn acquire(&mut self) {
+        loop {
+            let now = Instant::now();
+            while self
+                .events
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= self.window)
+            {
+                self.events.pop_front();
+            }
+            if (self.events.len() as u32) < self.max {
+                self.events.push_back(now);
+                return;
+            }
+            let earliest = *self.events.front().expect("non-empty");
+            let wait = self
+                .window
+                .saturating_sub(now.duration_since(earliest))
+                + Duration::from_millis(5);
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// 限速等待的安全最小间隔（防除零）
+pub(crate) fn min_packet_interval(pps: u32) -> Duration {
+    Duration::from_secs_f64(1.0 / (pps.max(1) as f64))
+}
+
+#[allow(dead_code)] // 供各转换器统一引用
+pub(crate) fn now() -> Instant {
+    Instant::now()
+}

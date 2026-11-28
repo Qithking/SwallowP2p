@@ -1,0 +1,35 @@
+[package]
+name = "fabric-convert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PeerFabric 会话域 + 转换域：统一帧 / 背压 / 违规治理 / 未认证预算 / Converter 注册表 / Gate 挂钩"
+
+[dependencies]
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["codec"] }
+bytes.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+futures.workspace = true
+sha2.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+async-trait = "0.1"
+# 串口透传（PF 6.5；feature 门控默认开启，嵌入式构建可裁剪）
+tokio-serial = { version = "5.5", optional = true }
+# USB 接口透传（PF 6.6；feature 门控默认关闭，无硬件环境可编译）
+nusb = { version = "0.1", optional = true }
+
+[features]
+default = ["serial"]
+serial = ["dep:tokio-serial"]
+usb = ["dep:nusb"]
+
+[dev-dependencies]
+serde_json.workspace = true

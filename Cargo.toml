@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fabric-convert",
+    "crates/fabric-node",
+    "crates/fabric",
+    "crates/fabric-tun",
+    "cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+fabric-convert = { path = "crates/fabric-convert" }
+fabric-node = { path = "crates/fabric-node" }
+fabric = { path = "crates/fabric" }
+fabric-tun = { path = "crates/fabric-tun" }
+
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+bytes = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+
+# 连接域（PF 第 4 章）：rust-libp2p 行为组合；fabric-node 是唯一 libp2p 消费面（FD-1/2.2）
+libp2p = { version = "0.57.1", features = [
+    "tokio", "tcp", "quic", "noise", "yamux",
+    "mdns", "rendezvous", "dcutr", "relay", "autonat", "identify", "ping", "kad",
+    "macros",
+] }
+# 子流供给（FR-SESS-01：协议名即转换器注册名）；0.5.0-alpha 配 libp2p 0.57
+libp2p-stream = "0.5.0-alpha"
+
+# 块流逐块校验（FR-CONV-07 / PF 6.7：BlockStream SHA-256）
+sha2 = "0.10"
+
+# 稳定虚拟 IP 哈希（FR-CONV-10 / PF 6.10：TunIp BLAKE3）
+blake3 = "1"
+
+# HTTP 网关（FR-CONV-08 / PF 6.8：HttpGw 反向代理）
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+
+[profile.release]
+strip = true
+lto = "thin"

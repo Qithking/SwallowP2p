@@ -1,0 +1,22 @@
+[package]
+name = "fabric"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PeerFabric facade：上层唯一消费面（重导出 fabric-node / fabric-convert 公开类型）"
+
+[dependencies]
+fabric-node.workspace = true
+fabric-convert.workspace = true
+fabric-tun.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[features]
+default = []
+# USB 透传开关（UsbTap，M3 默认关）
+usb = ["fabric-convert/usb"]
+# TUN 设备面（TunMesh 等；M3 默认仅导出稳定 IP 映射函数与常量）
+device = ["fabric-tun/device"]

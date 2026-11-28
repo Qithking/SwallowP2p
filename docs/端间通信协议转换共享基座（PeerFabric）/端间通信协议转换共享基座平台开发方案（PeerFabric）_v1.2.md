@@ -1,0 +1,728 @@
+# 端间通信协议转换共享基座平台开发方案（PeerFabric）
+
+> 版本 v1.2 ｜ 日期：2026-11-26 ｜ 文档类型：开发方案（独立立项）｜ 交付形式：Markdown（内嵌 Mermaid 图）
+> v1.2 修订记录（依用户指令 2026-11-26“屏幕共享纳入方案，要求要详细且适配相关参数，例如自适应屏幕等”）：① 转换域新增第九类转换器 **StreamCast 实时流域**（6.12，协议名 `/peercap/cast/1.0.0`，[M3·可收缩]）：为屏幕共享、音视频会话类上层能力提供低延迟流传输载体——QUIC datagram 优先 + 可靠流双承载、帧分片、观端反馈通道、1:N fan-out、撤销即断流 ≤10s；采集/编解码/自适应控制器属上层职责，基座不引入编解码依赖（FD-11，授权中立红线不变）；② 新增 1.6 平台支持矩阵小节（与 PFR 12 章 / PFA 3.1 同源互引，含 StreamCast 行——闭环 PFRV PFR-S3-05① 矩阵落笔）；③ 顺带归一 A-PF-1 无决策依赖项：4.4 命令口径统一 `fabric relay run`（PFR-S3-06①）、9 章补 serve 与配置归一引用（S3-06②）、8.1 补 fabric_flutter 绑定包行（S3-01）、8.6 错误段位补 FS-/CAST-（闭环 S4-02）、12 章补绑定层/服务端长跑/实时流风险（闭环 S4-03）、10 章 M1 交付物补 serve 与部署物归一；④ 机制与既有红线零变更：帧格式、既有八类转换器参数、默认值不动，转换器计数口径升为“九类转换器 + fabric-tun 数据面（TunIp）单列”；上层 screencast 能力通道（第 12 类）随 PC1/PC2 v2.3 修订窗口入册（附录C 注记）。
+> M3 实现期澄清（2026-11-27，依用户确认）：① 6.10 接口命名由 `fabric-tun-<mesh_id 前 8>` 修正为平台自适应（Linux/Windows `ftun-<mesh_id 前 10>` 恰 15 字符合规 IFNAMSIZ；macOS utun 名由内核分配、本地记录映射），残留治理按 10.66.0.0/24 属主标记 + PID 状态文件识别；② 8.4 `TunMesh::new` 增补 `local_peer_id` 参数（本端 IP 须经 stable_ip 推得，原签名缺本端身份输入）、PeerId/PublicKey 以字符串文本 / 32 字节裸公钥承载（fabric-tun 不依赖上层 crate，避免依赖环）；③ TUN- 错误段位暂列 fabric-tun crate 内部，待承载协议名定稿（L707 注）时随附录C 入册。机制与红线无变更。④ 9 章命令树 gw http `--allow "GET /api/*"`（METHOD 前缀形态）与 6.8 纯路径模板口径差异：CLI 解析层剥离 METHOD 前缀（HTTP ACL 校验为路径维度，METHOD 仅作可读性标注，2026-11-28 用户确认）；cast 角色信封实现口径 `{"op":"provide"|"watch"}`（provide = 对端拨入观看本机 channel），与 6.12/7.1 `screen.*` 三类准入语义并存——后者为上层 PeerCap 场景经 Gate/StreamRequest 的策略映射，基座 StreamCast 保持 provide/watch 通用口径（同上用户确认）。
+> v1.1 修订记录（配合上层《PeerCap》第三轮复审闭环）：① 转换器计数口径统一为"fabric-convert 八类转换器（tcp/udp/uds/httpapi/mqtt/serial/usb/块流）+ fabric-tun 数据面（TunIp）单列"，消除"九类/八类"两种口径并存（目录、3 章两处表格；上层 F-S4-09）；② 8.4 TunMesh::new 注入物形态细化——参数改为 local_key（上层本端私钥）+ members 携带各成员公钥，与《PeerCap 详细设计》9.6 密钥派生与分发模型及 F.4 摘录同步（上层 F-S3-16）；机制与红线无任何变更。
+> 项目定位：**基础核心项目**。端与端之间"怎么连、怎么复用、怎么把本机协议形态的资源转换共享给对端"这一层基础能力，独立立项、独立仓库、独立演进；其余系统（首个上层消费者为《P2P 能力授权共享系统 PeerCap》v2.0）全部在本项目之上实现。
+> 授权中立红线：本项目不含任何授权/令牌/配额/审计语义；一切"谁能用"的问题经 Gate 挂钩交上层裁决，未注册 Gate 时默认拒绝一切共享。
+> 技术红线：不使用任何 WebView 系开发结构（与上层《PeerCap 方案》2.1 同源约束）。
+
+## 目录
+
+1. 项目概述与定位
+2. 需求与能力域（端间通信协议转换共享基础能力清单）
+3. 总体架构（四域一挂钩）
+4. 连接域设计（发现 / 建连 / 打洞 / 中继）
+5. 会话域设计（子流复用 / 统一帧 / 背压 / 未认证预算）
+6. 转换域设计（协议转换引擎与九类转换器；TUN 数据面单列 6.10）
+7. 管控挂钩与本地安全基线
+8. 对上层系统的接口契约
+9. 独立使用形态（fabric-cli）
+10. 实施路线（M1~M4，与上层 W 轴对齐）
+11. 测试与验收
+12. 风险与开放问题
+- 附录A 术语表
+- 附录B 基座协议名与统一帧格式（权威定义）
+- 附录C 与上层文档的映射与同步约束
+
+---
+
+## 1. 项目概述与定位
+
+### 1.1 背景与问题
+
+凡是"一台设备的资源给另一台设备用"的系统——能力授权共享、远程运维、设备面板、跨网协作工具——都要先回答同一组底层问题：两端在任意网络拓扑（同网段 / 跨 NAT / 双对称 NAT）下如何建立**端到端加密连接**；一条连接上如何**并发承载多个会话**且互不干扰；本机的 TCP 端口、UDP 服务、Unix socket、串口、USB 设备、文件、HTTP/MQTT 服务，如何**转换**为对端可像本地一样使用的形态。这组问题与"授权给谁、允许用多少"没有任何关系，却是每一个上层系统都必须重复解决的部分。
+
+把这部分能力做成独立基座的价值有三：其一，**连接与转换机制**（打洞、中继、多路复用、协议适配）是工程上最难啃、最需要长期打磨的部分，独立立项可以持续演进而不被上层业务节奏绑架；其二，**授权语义与传输机制解耦**后，同一基座可以支撑多个上层应用（PeerCap 之外，还可支撑设备运维面板、批量共享工具等），避免每做一个上层就重造一遍网络层；其三，基座本身**可独立使用**——即使不装任何上层系统，它也是一个跨 NAT 的端到端加密隧道与协议网关工具（对标 rathole / bore，但多了协议转换与网关能力）。
+
+### 1.2 设计目标
+
+- **F1 连接即服务**：三级发现（mDNS / rendezvous / DHT）+ autonat 探测 + dcutr 打洞 + circuit relay v2 回退，任意网络拓扑下建立端到端加密连接（QUIC 优先，TCP + Noise 兼容），中继只见密文。
+- **F2 会话可复用**：单条加密连接上多子流并发（yamux / QUIC 流），统一帧格式、逐流背压、协议违规治理与未认证流量预算；子流建立与拆除对上层是 O(1) 操作。
+- **F3 协议转换共享**：提供"协议转换引擎"——本机资源（TCP 端口 / UDP 五元组 / UDS / 串口 / USB 接口 / 文件块 / HTTP 服务 / MQTT broker / IP 包）与对端呈现形态（远程端口镜像 / 数据报会话 / 字节流 / 块流 / 反向代理 / 虚拟网卡）之间的双向适配，新增一类资源 = 实现一个转换器 trait，连接与帧代码零改动。
+- **F4 授权中立**：基座零授权语义。一切子流 / 操作的准入经 **Gate 挂钩**回调上层（上层可实现任意策略：令牌、白名单、人工确认……）；未注册 Gate 时基座**默认拒绝一切共享**——默认拒绝内置在基座，不依赖上层自觉。
+- **F5 独立可用**：自带 fabric-cli，不依赖任何上层系统即可完成"两台机器互连 + 端口转发 + 协议网关"的全部操作；上层系统只是本基座的一个高级消费者。
+
+### 1.3 非目标
+
+- **不做授权语义**：不签发 / 校验令牌，不做配额、逐单确认、审计存储（上层系统职责）；基座只提供会话事件流供上层落审计。
+- **不做房间业务语义**：roster、成员资格、世代轮换是上层概念；基座只提供 gossipsub 主题能力与 TUN 数据面，房间策略由上层注入。
+- **不做 UI**：仅 CLI（fabric-cli）；托盘 / GUI / 移动端属上层。
+- **不做插件生态**：WASM 宿主与权限模型属上层；基座转换器以原生 Rust trait 扩展。
+- **不做公共中继服务**：relay 角色由使用者自行部署（与上层 G2 一致）。
+
+### 1.4 技术选型
+
+与上层《PeerCap 方案》2.2 同源（同一总盘的技术决策），基座侧要点：
+
+| 维度 | 选型 | 基座侧理由 |
+| --- | --- | --- |
+| 语言 | Rust（stable，MSRV 固定） | 内存安全、无 GC 抖动、单二进制、交叉编译成熟 |
+| P2P 栈 | rust-libp2p（MIT） | mDNS / rendezvous / autonat / dcutr / relay v2 / identify / gossipsub / request-response 全部现成且经大规模验证 |
+| 传输与加密 | QUIC 优先；TCP + yamux + Noise 兼容 | QUIC 连接迁移 + 快速重连；老 NAT 兼容 |
+| 其他依赖 | tokio、hyper（HTTP 网关）、mqttbytes（MQTT 解析）、tokio-serial、nusb、governor（限速）、sha2（块校验）、tun-rs + boringtun（TUN） | 全部 MIT / Apache-2.0 系，与上层《方案》2.3（一）一致；`cargo deny` 门禁 |
+| 可观测 | tracing（结构化 JSON） | 与上层共用规范 |
+
+选型论证（为何 libp2p 而非自研 / Go 栈）沿用《PeerCap 方案》2.5 结论，不重复展开；基座是 libp2p 行为组合与协议转换工程的沉淀层。
+
+### 1.5 与上层系统的关系
+
+```mermaid
+flowchart TB
+    subgraph UP["上层应用（授权与业务语义）"]
+        PC["PeerCap 能力授权共享系统<br/>令牌/管线/房间/总开关/审计"]
+        FUT["未来上层：设备运维面板<br/>批量共享工具 …"]
+    end
+    subgraph FAB["基座项目 PeerFabric（本项目）"]
+        FN["fabric-node 连接域"]
+        FC["fabric-convert 会话域+转换域"]
+        FT["fabric-tun L3 数据面"]
+        GATE["Gate 挂钩 默认拒绝"]
+        FN --> FC
+        FC --> FT
+        GATE -. "准入回调" .- FC
+    end
+    PC -->|"crate 依赖 + Gate 实现"| FAB
+    FUT -->|"同一契约"| FAB
+```
+
+边界三条红线（上层《PeerCap 方案》1.4 与本节互为权威）：
+
+1. **授权中立**：fabric-* 不得出现令牌 / 策略 / 配额 / 审计类型；一切准入经 Gate 回调。
+2. **反向依赖禁止**：fabric-* 不得 import 任何 peercap-*（上层 crate），CI 编译期检查；上层经 git 依赖锁定基座版本。
+3. **协议命名权**：`/peercap/tcp|udp|uds|serial|usb|httpapi|mqtt|cast` 八个传输转换协议的线上格式由本项目维护（前缀沿用 `peercap` 保持线上兼容；cast 为 v1.2 新增）；`auth/ctrl/room/roster/print/fs/clip/notify/plugin` 等业务协议由上层维护。
+
+### 1.6 平台支持矩阵（v1.2 新增；与 PFR 12 章 FR-PLAT-01 / PFA 3.1 同源互引）
+
+> 状态三态：支持 / 降级 / 排除；差异口径以矩阵单元格为唯一登记形态（PFR FR-PLAT-02）；逐平台适配要点见 PFA 3.2。三表（PF 本表 / PFR 12 章 / PFA 3.1）变更须同步，架构权威在 PFA 3.1。
+
+| 能力域 / 交付物 | Linux（x86_64 / aarch64） | Windows 10+ | macOS 12+ | Android 8.0+ | iOS 14+ |
+| --- | --- | --- | --- | --- | --- |
+| 连接域（发现/打洞/中继/迁移） | 支持 | 支持 | 支持 | 支持（L1 需组播锁） | 支持（L1 需本地网络权限） |
+| 会话域（帧/背压/预算/事件流） | 支持 | 支持 | 支持 | 支持 | 支持 |
+| TcpForward / UdpSession / BlockStream / HttpGw / MqttGw | 支持 | 支持 | 支持 | 支持 | 支持 |
+| UdsForward | 支持（UDS） | 支持（Named Pipe） | 支持（UDS） | 排除（无对位语义） | 排除（无对位语义） |
+| SerialTap | 支持（ttyS*/ttyUSB*） | 支持（COM 口） | 支持（/dev/tty.usb*） | 经 UsbTap 域评估（USB 串口） | 排除（无串口形态） |
+| UsbTap | 支持 | 支持 | 支持 | 评估中（必要时降级为仅消费、不提供） | 仅消费、不提供 |
+| StreamCast（实时流域：传输/准入/fan-out） | 支持 | 支持 | 支持 | 支持 | 支持 |
+| TunIp（实验，默认关闭） | 支持（管理员 / CAP_NET_ADMIN） | 支持（wintun + 管理员） | 支持（utun + 管理员） | 支持（VpnService） | 对位 NEPacketTunnelProvider（实验评估，默认关闭口径不变） |
+| fabric-cli / serve / relay 角色一等形态 | 支持（服务端一等形态） | 可运行（非目标形态） | 可运行（非目标形态） | 排除（经绑定包） | 排除（经绑定包） |
+| fabric_flutter 动态库 | .so | .dll | .dylib | .so | .xcframework |
+
+> StreamCast 行为基座传输面口径（采集/编解码属上层）：各端采集 API 与授权流（Android MediaProjection / iOS ReplayKit Broadcast Extension 仅观看 / 桌面 WGC·ScreenCaptureKit·PipeWire portal）登记于 PFR 11 章 FR-SCM-01。
+
+---
+
+## 2. 需求与能力域
+
+### 2.1 基础能力清单（本项目交付的全部能力）
+
+| 能力域 | 能力 | 对端呈现 | 典型场景 |
+| --- | --- | --- | --- |
+| 连接域 | 三级发现 | 对端可达地址列表 | 局域网零配置互见；跨网段经登记点发现 |
+| 连接域 | NAT 探测与打洞 | 直连路径 | 家庭/办公网互联，无需公网机器 |
+| 连接域 | 中继回退 | 加密中继路径 | 双对称 NAT 兜底 |
+| 连接域 | 连接迁移 | 不断流切换网络 | Wi-Fi 切有线 / 移动网络切换 |
+| 会话域 | 多子流复用 | 单连接并发多会话 | 打印同时传文件、多端口同时转发 |
+| 会话域 | 统一帧 + 背压 | 流式/请求-响应两种承载 | 一切转换器共用同一帧与流控 |
+| 会话域 | 违规治理与未认证预算 | 恶意对端被快速断连 | 畸形报文 / 未认证洪水的资源保护 |
+| 转换域 | TcpForward | 远程端口镜像（tunnel） | 本机 127.0.0.1 服务给对端用 |
+| 转换域 | UdpSession | 数据报会话 | DNS / SNMP / RTP 探针 |
+| 转换域 | UdsForward | 字节流 | docker.sock / ssh-agent 共享 |
+| 转换域 | SerialTap | 字节流透传 | 串口设备远程调试 |
+| 转换域 | UsbTap | 控制/批量传输 | USB 设备远程访问 |
+| 转换域 | BlockStream | 分块读写流（校验+续传） | 文件目录共享的传输载体 |
+| 转换域 | StreamCast（v1.2 新增） | 低延迟实时流会话（datagram 优先 + 反馈 + fan-out） | 屏幕共享 / 音视频会话的传输载体 |
+| 转换域 | HttpGw | 方法+路径 ACL 反向代理 | 本机 HTTP API 安全开放 |
+| 转换域 | MqttGw | 主题 ACL 代理 | 智能设备 broker 受控访问 |
+| 转换域 | TunIp | 虚拟网卡 L3 互通（实验） | "像局域网一样"互 ping |
+| 管控域 | Gate 挂钩 | —（供上层注入策略） | 上层实现令牌/白名单/确认 |
+| 管控域 | 会话事件流 | —（供上层落审计） | 开/关/字节数事件回调 |
+| 管控域 | 本地准入与 relay 准入 | 拒绝陌生对端 | 独立使用时的最小安全 |
+
+### 2.2 "协议转换"的定义
+
+**协议转换 = 在"对端呈现形态"与"本机资源形态"之间做双向适配**。每一类转换器声明：本机侧资源句柄（如何连到本机资源）、对端侧呈现（镜像端口 / 子流语义 / 代理接口）、参数约束（由上层或配置注入的白名单与限额）。数据面只做搬运与流控，不做业务裁决——这是基座与上层策略引擎的分界（上层《详细设计》D-3 在基座侧的投影：转换器只问 Gate，不写规则）。
+
+---
+
+## 3. 总体架构
+
+### 3.1 四域一挂钩
+
+```mermaid
+flowchart TB
+    subgraph RES["资源域（本机侧）"]
+        TCPD["TCP 端口"]
+        UDPD["UDP 五元组"]
+        UDSD["UDS/Named Pipe"]
+        SERD["串口设备"]
+        USBD["USB 接口"]
+        FSD["文件系统"]
+        HTTPD["HTTP 服务"]
+        MQT["MQTT broker"]
+        TUND["TUN 虚拟网卡"]
+        CASTD["实时流（上层采集注入）"]
+    end
+    subgraph CONV["转换域 fabric-convert"]
+        REG["转换器注册表 Registry"]
+        CV1["TcpForward"]
+        CV2["UdpSession"]
+        CV3["UdsForward"]
+        CV4["SerialTap"]
+        CV5["UsbTap"]
+        CV6["BlockStream"]
+        CV7["HttpGw"]
+        CV8["MqttGw"]
+        CV9["StreamCast"]
+        CV10["TunIp (fabric-tun)"]
+        REG --> CV1 & CV2 & CV3 & CV4 & CV5 & CV6 & CV7 & CV8 & CV9 & CV10
+    end
+    subgraph SESS["会话域 fabric-convert"]
+        FRAME["统一帧 Frame + 背压"]
+        VIOL["违规治理 + 未认证预算"]
+    end
+    subgraph NODE["连接域 fabric-node"]
+        SW["libp2p Swarm<br/>QUIC/TCP + Noise + yamux"]
+        DISC["发现 mDNS/rendezvous/DHT"]
+        PUNCH["autonat + dcutr + relay v2"]
+        CSM["连接状态机"]
+    end
+    GATE["Gate 挂钩（默认拒绝）<br/>上层注入裁决逻辑"]
+    PEER["对端节点"]
+    PEER -->|"加密子流"| SW --> CSM --> FRAME --> VIOL --> GATE --> REG
+    REG --> RES
+```
+
+### 3.2 分层职责
+
+| 域 | 职责 | 关键约束 |
+| --- | --- | --- |
+| 连接域（fabric-node） | Swarm 生命周期、发现、打洞、中继、连接与子流管理、连接状态机 | 全基座唯一 Swarm 持有者；对上层只暴露 FabricNode API（8.2） |
+| 会话域（fabric-convert） | 统一帧编解码、逐流背压、协议违规计数、未认证流量预算 | 帧格式为本项目权威定义（附录B）；预算先于 Gate 执行（资源保护优先于策略） |
+| 转换域（fabric-convert / fabric-tun） | Converter trait、注册表、九类转换器（TUN 数据面由 fabric-tun 单列交付，6.10；cast 为 v1.2 新增，6.12）、tunnel 镜像监听 | 转换器零授权语义；一切准入经 Gate；会话事件经 EventSink 上抛 |
+| 管控挂钩 | Gate trait、默认拒绝、本地准入白名单、relay allowed_peers | 未注册 Gate = 全拒；Gate 拒绝的 TcpForward 不发起任何出站连接 |
+
+### 3.3 关键架构决策
+
+- **FD-1 授权中立（Gate 挂钩）**：基座只定义"何时必须问"（子流建立、每个 op 信封、会话内周期复核），不定义"答案是什么"。Gate 由上层实现（PeerCap 的 PolicyEngine 即其实现）；基座自带的 fabric-cli 提供一个最小 Gate（本地白名单文件）。
+- **FD-2 一切共享皆转换器**：新增一类资源共享 = 实现一个 Converter（proto / describe / open / abort 四方法）+ 注册，连接、帧、流控、准入代码零改动。与上层 D-2（一切能力皆通道）同构：上层的 ChannelHandler 叠加 Capability 语义后包装本层 Converter。
+- **FD-3 默认拒绝内置**：三条防线——未注册 Gate 全拒；未登记协议名的入站子流在网络层直接关闭（未知协议不可达）；未通过 Gate 的转换请求不产生任何本机出站连接（防探测）。
+- **FD-4 单一 Swarm**：一切流量（数据面 + 控制面）复用同一条加密连接的子流，避免连接数爆炸与握手重复；空闲连接按策略回收。
+- **FD-5 帧统一**：一切流式转换器共用 Frame（附录B）；请求-响应类信令共用"u32 LE 长度前缀 + CBOR"编解码与违规计数——上层 Envelope 直接承载其上。
+- **FD-6 传输可替换**：QUIC / TCP+Noise 之上再演进（如 WebRTC 传输）时，四域接口不变，上层无感。
+
+### 3.4 与上层 PeerCap 的机制/语义边界（权威表）
+
+| 域 | 基座交付（机制） | 上层 PeerCap 叠加（语义） |
+| --- | --- | --- |
+| 连接域 | 发现 / 打洞 / 中继 / 连接状态机（Connected 之前） | 发现准入（允许名单 / 命名空间）、授权视图（Authorized / Restricted） |
+| 会话域 | 统一帧、背压、违规治理、未认证预算 | Envelope、防重放（NonceWindow）、12 步校验管线 |
+| 转换域 | 九类转换器机制（TUN 数据面为 fabric-tun，单列）、注册表、镜像监听 | Capability 约束注入（端口/路径/波特率/页数…）、op 集、ACL 模板、SSRF 策略参数 |
+| 管控域 | Gate 挂钩、默认拒绝、会话事件流 | L0~L3 总开关、暴露面管理、配额、审计哈希链、逐单确认 |
+| L3 云网 | TUN 数据面、稳定 IP 分配、加密封载 | 房间密钥派生、成员资格（roster）、room_gen 轮换 |
+
+---
+
+## 4. 连接域设计（fabric-node）
+
+> 归属说明：本章机制全部由 fabric-node 交付 [M1]。上层《PeerCap 详细设计》第 4 章是同一机制的工程级细化（历史沿革，随 M1 启动迁入本仓库 docs/，映射见附录C）；参数默认值两文档一致。
+
+### 4.1 三级发现 [M1]
+
+| 级别 | 机制 | 场景 | 默认参数 |
+| --- | --- | --- | --- |
+| L1 | libp2p-mdns | 同一局域网，零配置零依赖 | 查询间隔 5s；服务类型 `_peercap._udp.local.`；TXT 记录 `v=1` 与可选房间通告字段；监听全部非回环接口；跨 VLAN 不生效（属预期，走 L2） |
+| L2 | libp2p-rendezvous 自建登记点 | 跨网段首选 | 命名空间 `peercap-team-<profile>`；地址租约 2h；30min 续租；地址变化（autonat 结论变化 / 接口 up/down）触发重注册；发现每 10min 刷新 |
+| L3 | Kademlia DHT（可选） | 不想自建任何服务器 | 默认关闭；开启后仅公网引导，不存业务数据 |
+
+**隐藏通告选项**：房间级元数据不希望被同网段所有设备看见时，可对 mDNS 通告启用隐藏模式（TXT 不携带该房间标识，仅经 L2 rendezvous 发现）；代价是同网段零配置互见失效。该开关是连接域参数，房间语义由上层决定是否置位。
+
+**登记点准入**：rendezvous server 角色仅接受允许名单内 PeerId 登记（陌生节点无法借登记点探测本团队地址空间）。
+
+### 4.2 打洞与中继回退链 [M1]
+
+1. autonat 定期探测自身 NAT 状态（探测周期 60s，置信阈值 3 样本）。
+2. 双方至少一方可直连 → 直接建立连接。
+3. 双方均在 NAT 后 → 先经 relay 建立中继连接（预留单 Peer 2h / 4Mbps），dcutr 发起 hole punch 升级（punch 窗口 10s、重试 2 次）；成功后流量切直连，中继会话保留 30s 再释放（防抖）；失败则保持中继（仅多一跳，加密不变）。
+4. QUIC 连接迁移兜底网络切换（Wi-Fi 切有线不断流），应用层无感。
+
+回退链全部由 rust-libp2p 现成行为组合而成，无需自研穿透协议。
+
+### 4.3 连接状态机（基座视角）[M1]
+
+```mermaid
+stateDiagram-v2
+    [*] --> Discovering
+    Discovering --> Dialing : 获得对端地址
+    Discovering --> Offline : 无地址且无 relay
+    Offline --> Discovering : 定时重试 30s
+    Dialing --> Handshaking : 传输层连上
+    Handshaking --> Connected : Noise 握手 + identify 完成
+    Handshaking --> Offline : 握手失败退避
+    Connected --> Connected : 子流复用（经 Gate 准入）
+    Connected --> Closed : 空闲超时 / 对端关闭 / 传输错误
+    Closed --> [*]
+```
+
+与上层视角的关系：上层在 Connected 之上叠加授权视图（Identified / Authorized / Restricted，见上层《详细设计》4.2）——**是否放行某条子流始终是 Gate 的答案，不是连接状态的一部分**。基座只维护传输层事实。
+
+连接管理参数：连接建立后注册空闲超时（默认 5min 无活跃子流断开，移动端省电；可配置）；子流入站先取协议名查注册表，未登记直接按"未知协议"关闭（FD-3 第二道防线）。
+
+### 4.4 relay 角色与准入 [M1]
+
+同一二进制以 `fabric relay run --config relay.toml` 运行 relay + rendezvous 角色（与 9 章命令树口径统一，归一 PFR-S3-06①）：
+
+- 监听同时开 QUIC（UDP 4001）与 TCP 4001，兼容封锁 UDP 的网络；
+- 预留与限额：单 Peer 预留 2h、4Mbps，总预留 64 会话（防被当免费隧道）；
+- **PeerId 准入（可选但生产建议开启）**：`allowed_peers` 名单与 rendezvous 允许名单同源配置；未配置时仅按配额限制（向后兼容），配置后名单外 PeerId 的预留请求直接拒绝——陌生流量既进不了登记点，也借不了中继带宽；
+- 日常运维只关注流量快照（连接数 / 转发字节每 60s 一条 JSON）与日志滚动；多实例无状态横向扩展，按地域就近部署。
+
+### 4.5 连接域参数总表
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| listen.quic_port / tcp_port | 4001 / 4001 | 0 = 关闭对应传输 |
+| mdns.query_interval | 5s | L1 发现 |
+| rendezvous.lease / renew | 2h / 30min | L2 登记租约 |
+| autonat.probe_interval / samples | 60s / 3 | NAT 状态置信 |
+| dcutr.punch_timeout / retries | 10s / 2 | 打洞窗口 |
+| relay.reserve_ttl / bandwidth / sessions | 2h / 4Mbps / 64 | 预留限额 |
+| relay.allowed_peers | 空（仅配额） | 名单准入开关 |
+| connection.idle_timeout | 5min | 无活跃子流断开 |
+| connection.retry_interval | 30s | Offline 重试 |
+
+---
+
+## 5. 会话域设计（fabric-convert）
+
+### 5.1 子流与多路复用 [M1]
+
+- 一切转换器会话 = 一条 libp2p 子流（QUIC 流或 yamux 流），协议名即转换器注册的 `/peercap/<name>/<semver>`；版本协商取双方共同最高版本。
+- 子流建立是 O(1) 操作，上层无需关心底层是 QUIC 还是 yamux（FD-6）。
+- 请求-响应类信令（上层 auth/ctrl/room 等）复用同一子流设施，编解码统一为 `u32 LE 长度前缀 + CBOR`，单帧上限 16 MiB。
+
+### 5.2 统一帧格式（权威定义，附录B 同文）[M1]
+
+```text
+Frame {
+  len:     u32 LE,          // payload 长度，≤ 1 MiB
+  kind:    u8,              // 0x01 DATA | 0x02 CLOSE | 0x03 ACK | 0x04 PING | 0x05 META
+  flags:   u8,              // 0x01 EOM | 0x02 URGENT
+  payload: bytes
+}
+```
+
+- **背压**：写侧经每子流 1 MiB 有界通道；读侧应用 governor 令牌桶（速率与突发 = 2×速率×0.1s），参数由上层按能力约束注入。
+- **CLOSE**：优雅关闭（先发 CLOSE 帧再 abort 子流）；上层紧急切断等强拆路径可跳过 CLOSE 直接 abort（基座提供两种拆除接口）。
+- **META**：会话元数据（job-id、块偏移等），不影响 DATA 序。
+- **URGENT**：保留给上层控制类帧优先投递（如撤销通知）。
+
+### 5.3 违规治理与未认证流量预算 [M1]
+
+- **违规计数**：帧解码失败 / 超长 / 非法 kind 计协议违规，单连接累计 3 次即断开并计入本地事件流；上层收到 Violation 事件后自行决定是否拉黑。
+- **未认证流量预算**：连接在**首次 Gate 放行通过前**，累计解码信封 ≤ 64 KiB 或 ≤ 8 帧；超限直接断连（计 NET-003 协议违规）。预算先于一切策略执行——恶意对端无法在通过任何准入之前消耗本机解码资源（对应上层复审项 F-S3-01 的权威落点）。
+- **PING/keepalive**：子流级 0x04 帧保活；连接级依赖 QUIC keepalive / yamux ping。
+
+### 5.4 会话事件流（EventSink）[M1]
+
+基座不落审计，但把会话事实完整上抛，供上层落审计/计量：
+
+```text
+Event { SessionOpened{proto, peer, session_id}, SessionClosed{session_id, reason, bytes_tx, bytes_rx, duration},
+        Violation{peer, kind, count}, PeerEvent{Connected/Disconnected(peer, via)} }
+```
+
+上层 PeerCap 的 AuditLogger 即 EventSink 的消费端（其《详细设计》6.1 SessionCtx.audit 的数据源）。
+
+---
+
+## 6. 转换域设计（协议转换引擎）
+
+### 6.1 Converter trait 与注册表 [M2 起，随转换器扩充]
+
+```rust
+#[async_trait]
+pub trait Converter: Send + Sync + 'static {
+    /// 本转换器协议名，如 "/peercap/tcp/1.0.0"
+    fn proto(&self) -> &'static str;
+    /// 暴露清单展示用摘要（不含敏感字段）
+    fn describe(&self, cfg: &ConverterConfig) -> Result<ResourceSummary>;
+    /// 建立会话：Gate 已通过后才会被调用；实现只做资源适配与搬运
+    async fn open(&self, ctx: BaseSessionCtx, stream: StreamRef) -> Result<()>;
+    /// 强制关闭钩子（Gate 撤回 / 本地拆除）
+    fn abort(&self, session_id: &str);
+}
+
+pub struct BaseSessionCtx {
+    pub peer: PeerId,
+    pub proto: &'static str,
+    pub limits: Limits,            // 带宽/速率/并发（上层按约束实例化后注入）
+    pub gate: GateHandle,          // 会话内周期复核（如令牌中途撤销）
+    pub events: EventSink,         // 会话事件上抛
+}
+```
+
+约定：`open` 返回即会话结束（内部自管循环）；实现内**禁止**发起任何未在 cfg 白名单内的本机连接（FD-3 第三道防线）；一切异常以 `FabricError` 上抛，由会话调度统一计违规与事件。
+
+注册表：编译期注册内建转换器（feature 门控：`tcp`、`serial`…全默认开启，嵌入式构建可裁剪）；运行期仅允许注册白名单声明的扩展（基座不提供 WASM 宿主，动态扩展属上层）。`/peercap/` 前缀为保留前缀，重名注册拒绝。
+
+### 6.2 TcpForward —— 端口转发 [M2]
+
+**语义**：对端在本机打开"远程端口镜像"（tunnel acceptor 监听），本地应用连镜像端口，流量经加密子流到达本机侧真实目标。
+
+- 会话流程：对端连接镜像端口 → 发起 `tcp.open` → **Gate 准入通过后才向目标发起真实 `TcpStream::connect`**（拒绝即不产生任何出站连接，防探测）→ `copy_bidirectional_with_limit` 双向搬运（governor 限速）→ 任一侧关闭 / Gate 撤回 / 空闲超时即结束并上抛 SessionClosed（字节数、时长）。
+- 约束参数（上层注入）：目标 host:port 白名单（上层默认仅 127.0.0.1/32）、并发会话数（默认 2）、带宽 kbps、时段窗；空闲 5min 关闭。
+- 错误段位：`TP-001..`（目标拒绝、会话超限、配置非法）——线上错误码与上层共用（附录C）。
+
+### 6.3 UdpSession —— 数据报会话化转发 [M2]
+
+- 会话表：`(peer, dst_ip, dst_port) → socket 五元组`，空闲 60s 回收；会话数上限限制表大小。
+- **仅出站**：禁止广播 / 多播目标，禁止源地址伪装（防反射放大）。
+- 限速按包速率（max_pps，默认 200）；会话时长上限默认 30min。
+- 错误段位 `UDP-001..`；典型场景：DNS、SNMP、RTP 监控流。
+
+### 6.4 UdsForward —— Unix socket / Named Pipe 转发 [M2]
+
+- `uds.open {path}`：path 先 realpath 再对白名单核对，再校验本进程对 socket 的读写权限；Windows 等价物为 Named Pipe（路径写 `\\.\pipe\name`）。
+- 转发语义与 TcpForward 相同（字节流双向）；默认会话 2、时长 30min。
+- 错误段位 `UDS-001..`；典型目标：docker.sock、ssh-agent。
+
+### 6.5 SerialTap —— 串口透传 [M2]
+
+- 参数（上层注入白名单）：设备路径、波特率（默认集合 9600/19200/38400/57600/115200）、校验位、停止位；数据帧原样透传，不做协议解析。
+- 独占：tokio-serial 打开期间持文件锁；本机占用中返回设备忙。
+- **只读镜像缓冲**（机制，上层决定开启）：写内容同时写入环形缓冲（最近 1 MiB）供上层审计界面读取。
+- 错误段位 `SER-001..`。
+
+### 6.6 UsbTap —— USB 接口透传 [M3·可收缩]
+
+- nusb 枚举 VID:PID → 打开设备 → claim 指定 interface（互斥：同一接口同一时刻至多一个会话，内存 Mutex + 本地标记）→ 控制 / 批量传输按 op 透传。
+- 默认排除 mass-storage 类设备（防整盘暴露）；设备拔出即会话关闭并上抛事件。
+- 平台差异：Android 支持评估中，必要时降级为"仅消费、不提供"。
+- 错误段位 `USB-001..`。
+
+### 6.7 BlockStream —— 文件块流 [M3]
+
+**语义**：把文件系统访问封装为"分块 + 校验 + 续传"的双向流，是文件共享类上层的传输载体（目录浏览等 op 语义由上层定义在其上）。
+
+- 256 KiB 块 + SHA-256 逐块校验；接收端 ACK 窗口 4 块；发送端按块重传。
+- 断点续传：续传键 = `(job-id, 规范化路径, 块序号)`；job-id 由上层生成、经 META 信封承载、跨重连稳定（PSR-S3-04 定稿：原"会话 ID"口径因基座 session_id 每会话重新生成导致续传永不命中，已废弃）；未完成状态由上层持久化（基座只提供帧与校验机制）。
+- 错误段位 `FS-001..`（路径越界、校验失败、块序号非法）。
+
+### 6.8 HttpGw —— HTTP 反向代理网关 [M3]
+
+**语义**：对端以"方法 + 路径"调用本机（或本机可达）HTTP 服务，基座做代理与出站目标收敛。
+
+- **转发**：hyper 客户端向 `base` 发起请求；剥离对端请求中的 `Cookie/Authorization/Host` 头，附加固定受控头（默认 `X-Peercap-Jti`，可配置）用于追踪；响应体超 `max_resp_bytes`（默认 8 MiB）截断；上游超时默认 30s；RPM 限速（governor 滑窗）。
+- **出站目标收敛三件套**（基座机制，参数与上层《详细设计》7.8/13.4 一致）：
+  1. `base` 黑名单段签发期校验：`169.254.0.0/16`、`fe80::/10`、`0.0.0.0`/`::`（防云 metadata SSRF；环回与内网地址保留显式授权能力，不影响本机服务用例）；
+  2. `base` 为域名时首次解析后**锁定 IP 集**，每次转发前解析结果必须仍落在集合内，漂移即拒绝（HTTP-003，防 DNS rebinding）；
+  3. 上游 3xx **一律不跟随重定向**，原样返回对端（防跳转绕过 ACL）。
+- 路径模板匹配：按段分词，`*` 仅匹配单段且仅允许出现在模板末段，`**` 一律拒绝；比较精确段大小写敏感；未命中默认拒绝。
+- 错误段位 `HTTP-001..`（002 = ACL 未命中；003 = 出站目标校验失败 / 解析漂移）。
+
+### 6.9 MqttGw —— MQTT 主题代理 [M3]
+
+- 对端以 MQTT 客户端经子流接入，本机侧以"伪装客户端"连真实 broker：CONNECT 时 client_id 强制改写为 `fabric-<会话ID前8>`（防对端自选 ID 冒充他人）。
+- PUB/SUB 双白名单（MQTT 规范通配 `+`/`#` 语义，`#` 仅末层；`$SYS` 等保留前缀默认拒绝）；QoS 上限 1；消息速率限速；RETAIN 转发打标。
+- 错误段位 `MQTT-001..`。
+
+### 6.10 TunIp —— L3 虚拟网卡（fabric-tun，实验）[M3·实验]
+
+- **稳定虚拟 IP 分配**（权威定义）：`ip = 10.66.0.(BLAKE3("peercap-tun:" + mesh_id + ":" + peer_id) 取模 253 + 2)`，冲突时带计数器二次哈希探测；**分配与成员加入顺序无关，成员退出不改变他端 IP**（消除"按成员序分配"的漂移缺陷——上层复审项 F-S3-05 的权威落点）；映射表随上层成员名单分发。
+- 隧道：boringtun 用户态 WireGuard 封载；会话密钥与成员集合由上层注入（基座不持有成员语义）。
+- 路由：仅 mesh 内网段 `10.66.0.0/24` 进 TUN，不劫持系统默认路由；MTU 1280。
+- **残留治理**：接口命名平台自适应（M3 实现期澄清，2026-11-27 用户确认）——Linux/Windows 按 `ftun-<mesh_id 前 10>` 创建（恰 15 字符合规 Linux IFNAMSIZ 上限；原 `fabric-tun-<mesh_id 前 8>` 为 19 字符必创建失败），macOS 由内核分配 utun 名、创建后本地记录映射；残留识别按"10.66.0.0/24 段内属主标记 + PID 状态文件"（命名约定在 macOS 失去落点）；进程启动自检检测并清理本进程残留接口与路由表项（仅清理属主为本机的）；SIGTERM/SIGINT 退出路径同步卸载（上层复审项 F-S3-07 的权威落点）。
+- 平台权限：桌面管理员、Android VpnService；默认关闭。
+
+### 6.11 新增一个转换器的标准四步 [全程]
+
+| 步 | 动作 | 产出 |
+| --- | --- | --- |
+| 1 | 实现 Converter（proto/describe/open/abort） | fabric-convert/src/converters/<name>.rs |
+| 2 | 协议名进附录B 与上层附录A（双向同步） | 协议名常量 |
+| 3 | 错误段位分配（与上层共用总表） | 段位登记 |
+| 4 | 单测 + 对拍器 + 性能基线 | 第 11 章用例编号 |
+
+### 6.12 StreamCast —— 实时流域 [M3·可收缩]（v1.2 新增）
+
+**语义**：把"本机产生的实时流"（屏幕画面、音视频、高频传感数据）以**有界延迟**搬运给对端。与 BlockStream（可靠块流）语义分立（FD-11）：StreamCast 丢帧优先于停顿，接收端永远消费"最新的画面"，不为追赶旧帧而停顿。采集、编码、解码、自适应控制器**全部属上层职责**——基座不感知帧语义、不引入编解码依赖（授权中立与依赖治理两条红线在实时流域不放松）；基座交付的是**传输、准入与调度机制**。
+
+- **会话模型**：一次 cast 会话 = 一条子流（`/peercap/cast/1.0.0`）+ 角色（provider 发流 / viewer 观看）+ 参数（方向、档位上限、观众上限、时长上限）。provider 1:N viewer 经基座 fan-out（同一编码流组播给 N 个观众子流），观众数与会话数由 Limits 注入（默认并发观众 3、会话时长上限 60min）。实现口径（M3 澄清）：角色信封首帧 op 取 `{"op":"provide"|"watch"}`——对端拨入观看本机 channel 发 `provide`；7.1 的 `screen.start / screen.watch / screen.control` 三类语义属上层 PeerCap 场景经 Gate/StreamRequest 的准入策略映射，基座 StreamCast 层保持 provide/watch 通用口径。
+- **双承载**：视频帧 datagram 优先（QUIC datagram，分片 ≤1200 B，帧头 12 B：session_id 4 + seq 4 + timestamp 4），乱序 / 丢失不重传——由上层以"最新帧优先"策略消化；控制与音频走可靠流（ACK 路径）。datagram 不可用（经 TCP+Noise 兼容传输）时整帧降级走 DATA 帧（payload ≤1 MiB 上限对单帧视频足够）。
+- **观端反馈通道**：viewer → provider 每 500ms 一条 16 B 定长反馈帧（RTT / 丢包率 / 抖动 / 渲染缓冲水位），供上层自适应控制器消费——档位表与滞回阈值属上层策略（PFR 11 章 FR-SCM-03），基座只保证反馈通道的周期与可靠到达。
+- **档位切换对齐**：provider 发 META 帧标记档位边界，viewer 以此丢弃跨档位旧帧（防花屏）；码率上限经 Limits 注入 governor 令牌桶承载。
+- **撤销即断流**：Gate 周期复核（30s）对 cast 会话同样生效；Gate Deny / abort 强拆路径 ≤10s 内停止发送并向全部 viewer 上抛 SessionClosed（对齐上层撤销传播 ≤10s 口径）；viewer 侧残留 ≤1s 清屏提示。
+- **中继口径**：cast 会话经 relay 时受单 Peer 4Mbps 预留约束（4.4），高码率由上层自适应降档消化；专用 relay 部署可经配置上调预留（默认值不变）。
+- 错误段位 `CAST-001..`（CAST-001 会话超限、CAST-002 档位参数非法、CAST-003 反馈帧违规、CAST-004 fan-out 上限）。
+
+**上层参考口径（屏幕共享）**：采集 API（Android MediaProjection / iOS ReplayKit Broadcast Extension 仅观看 / Windows WGC / macOS ScreenCaptureKit / Linux PipeWire portal）、硬编（MediaCodec / VideoToolbox / MF / VAAPI）、五档自适应阶梯（1080p60@8Mbps → 360p30@0.8Mbps）与滞回阈值、旋转重协商 ≤1s、观端 letterbox / 缩放、反控注入（Android 无障碍；iOS 仅观看）——全部登记于 PFR 11 章 FR-SCM（参数权威），架构挂 PFA 2.4；授权语义（confirm / 配额 / ACL）为上层 12 步管线叠加，基座零感知。
+
+---
+
+## 7. 管控挂钩与本地安全基线
+
+### 7.1 Gate 挂钩 [M1 骨架 → M2 完整]
+
+```rust
+pub trait Gate: Send + Sync + 'static {
+    /// 子流建立 / 每个 op 信封 / 会话内周期复核时回调
+    fn admit(&self, req: &StreamRequest) -> GateDecision;   // Allow | Deny(reason) | Pending(ticket)
+}
+pub struct StreamRequest {
+    pub peer: PeerId,          // 对端身份（Noise 握手已验证）
+    pub proto: &'static str,   // 目标转换器协议名
+    pub op: Option<&str>,      // 请求-响应类信令携带；流式子流为 None
+    pub params: OpParams,      // 资源参数（端口/路径/目标…），供上层核对
+}
+```
+
+- **默认拒绝**：未注册 Gate 时，一切 admit 位置直接 Deny——基座"开箱即安全"，共享能力必须由显式注入的策略打开。
+- **何时必问**：①子流建立（协议名 + 资源参数）；②请求-响应类每个 op；③流式会话周期复核（默认 30s，Gate 可借此撤回长会话——上层的撤销/总开关语义即挂在此处）。
+- **Pending 语义**：Gate 可返回"待定"（如上层人工确认弹窗），基座挂起请求并计时（默认 60s 超时即 Deny），不阻塞其他会话。
+- **cast 会话资源参数（v1.2）**：StreamRequest.params 携带方向（provider / viewer）、档位上限、观众上限与会话时长上限；op 取 `screen.start / screen.watch / screen.control` 三类准入语义（授权裁决为上层策略，confirm 映射建议见 PFR 11 章 FR-SCM-07）。
+- fabric-cli 自带最小 Gate：`allow.toml` 白名单（PeerId × 协议名 × 资源模式），见第 9 章。
+
+### 7.2 本地准入与出站防护 [M1]
+
+- 入站：未登记协议名的子流网络层直接关闭；未通过 Gate 的转换请求不产生任何本机出站连接。
+- 本地镜像监听（tunnel acceptor）默认只绑定 127.0.0.1，显式配置才对局域网开放。
+- relay `allowed_peers` 名单准入（4.4）。
+- 未认证流量预算（5.3）先于 Gate 执行。
+
+### 7.3 基座威胁面与缓解（基座自查清单）
+
+基座不含授权类威胁（令牌伪造、越权、转授权等属上层 STRIDE 清单）；基座自身的威胁面：
+
+| 编号 | 类别 | 威胁场景 | 缓解措施 | 残余风险 |
+| --- | --- | --- | --- | --- |
+| FB-S1 | 仿冒 | 冒充对端 PeerId 建连 | Noise 握手验证静态密钥；PeerId = 公钥哈希，无 CA 无口令 | 无实质风险 |
+| FB-I1 | 信息泄露 | 中继 / 登记点窥探内容 | 端到端加密，relay 仅转发密文；rendezvous 仅存短租约地址 | 流量特征分析（时间/体积） |
+| FB-I2 | 信息泄露 | mDNS 通告泄露团队/房间元数据 | 隐藏通告选项（4.1）；L2 发现不广播到链路本地 | 同网段仍可见节点存在 |
+| FB-D1 | 拒绝服务 | 未认证连接洪水 / 畸形报文耗尽资源 | 未认证预算（64 KiB / 8 帧）+ 违规 3 次断连 + 每 Peer 并发上限 | 分布式洪泛（上游防火墙缓解） |
+| FB-D2 | 拒绝服务 | relay 带宽被陌生人耗尽 | 预留限额 + allowed_peers 名单准入 | 名单未配置时的配额滥用（文档提示） |
+| FB-D3 | 拒绝服务 | udp 转发被用作反射放大 | 仅出站、禁广播/多播、包速率与会话时长限额 | 低 |
+| FB-I3 | 信息泄露 | HttpGw 被借道探测内网 / 云 metadata | 出站目标收敛三件套（6.8）：段位黑名单 + 域名 pin + 禁重定向 | 白名单内服务被滥访（上层 ACL 与配额缓解） |
+| FB-E1 | 权限提升 | 转换器实现缺陷越权访问资源 | 转换器只认 cfg 白名单；Gate 拒绝不产生出站连接；CI 反向依赖检查 | 实现缺陷（fuzz 与代码评审缓解） |
+| FB-E2 | 权限提升 | TUN 残留接口被其他进程利用 | 命名约定识别 + 启动自检清理 + 退出卸载（6.10） | 崩溃窗口（下次启动清理） |
+
+---
+
+## 8. 对上层系统的接口契约
+
+> 本章是上层消费面的权威定义；上层《PeerCap 详细设计》附录F 为其摘录。签名级以下细节（DDL、完整错误表）随 M1 启动在本仓库 docs/ 落地。
+
+### 8.1 crate 清单与版本策略 [M1]
+
+| crate | 内容 | 里程碑 |
+| --- | --- | --- |
+| fabric-node | 连接域全部（Swarm/发现/打洞/中继/连接状态机/事件流） | M1 |
+| fabric-convert | 会话域 + 转换域（帧/背压/违规治理/预算/Converter/注册表/九类转换器/镜像监听） | M1 骨架 → M3 全量 |
+| fabric-tun | TunIp L3 数据面（实验，feature 门控） | M3 |
+| fabric（facade） | 重导出常用类型，简化上层依赖声明 | M1 |
+| fabric_flutter（绑定包） | flutter_rust_bridge 注解层 + Dart 包（FFI 绑定 / 事件 Stream / GateProxy / 平台脚手架），随基座发布、独立 semver（权威定义 PFR 10 章 FR-BIND / PFA 第 6 章） | M1 最小骨架 → M4 全量（归一 PFR-S3-01 交付面落笔） |
+
+依赖方式：上层经 **git 依赖锁定 rev**；自 M4 起提供 semver 兼容承诺，破坏性变更须提前一个里程碑通告并双版本并行一个周期。
+
+### 8.2 fabric-node 公开 API（签名级）
+
+```rust
+pub struct FabricNode { /* Swarm 句柄，全基座唯一 */ }
+impl FabricNode {
+    pub fn new(cfg: NodeConfig) -> Result<(Self, EventStream)>;
+    pub async fn dial(&self, peer: &PeerId) -> Result<()>;
+    pub async fn open_stream(&self, peer: &PeerId, proto: &str) -> Result<StreamRef>;
+    pub fn set_idle_timeout(&self, secs: u64);
+    pub fn local_peer_id(&self) -> &PeerId;
+}
+// EventStream 变体：PeerConnected / PeerDisconnected / StreamInbound(proto, StreamRef) /
+//                   Violation(peer, kind, count) / AddressChanged（触发重注册）
+```
+
+### 8.3 fabric-convert 公开 API
+
+```rust
+pub struct Registry { /* 转换器注册表 */ }
+impl Registry {
+    pub fn register(&mut self, c: Box<dyn Converter>) -> Result<(), FabricError>;  // 重名拒绝
+    pub fn spawn_tunnel_acceptor(&self, listen: SocketAddr, target: TargetSpec) -> Result<TunnelId>;
+}
+pub trait Gate: Send + Sync + 'static { /* 7.1 */ }
+pub struct FrameCodec;   // 附录B 帧的编解码器（上层可直接复用）
+```
+
+上层 PeerCap 的 ChannelHandler（其《详细设计》6.1）在 Converter 之上叠加 Capability / op 集 / ACL 模板；其 SessionCtx.audit 即 EventSink 消费端；其 PolicyEngine 即 Gate 实现。
+
+### 8.4 fabric-tun 公开 API
+
+```rust
+pub struct TunMesh { /* TUN + boringtun */ }
+impl TunMesh {
+    /// 密钥与成员集合由上层注入，基座不持有成员语义。
+    /// 注入物形态（v1.1）：local_key = 上层本端 X25519 私钥；
+    /// members = (PeerId, 该成员 TUN 公钥) 表（由上层 roster 派生）。
+    /// PeerId 以字符串文本承载（与会话域口径一致：fabric-tun 不依赖上层 crate，避免依赖环）；
+    /// local_peer_id 为 M3 实现期增补（本端 IP 须经 stable_ip(mesh_id, 本端 peer_id) 推得，原签名缺本端身份输入）。
+    pub fn new(local_key: &[u8; 32], local_peer_id: &str, mesh_id: &str, cidr: &str,
+               members: &[(String, [u8; 32])]) -> Result<Self>;
+    pub fn stable_ip(mesh_id: &str, peer_id: &str) -> Ipv4Addr;   // 6.10 稳定分配
+    pub fn teardown(self);                                        // 含路由清理
+}
+```
+
+### 8.5 章节归属明细（基座 ↔ 上层《详细设计》）
+
+| 上层《详细设计》章节 | 基座交付内容 | 备注 |
+| --- | --- | --- |
+| 4.1~4.5 | fabric-node 全部机制 | 4.6 能力通告门控为上层叠加 |
+| 6.4（帧与背压） | 帧格式权威定义（本方案附录B） | 双向同步（附录C） |
+| 7.2~7.9 各节"机制"段 | 对应九类转换器 | 上层定义约束参数与 ACL 模板 |
+| 9.6（TUN 数据面） | fabric-tun | 密钥派生/成员策略为上层 |
+
+### 8.6 同步约束
+
+帧格式、八个基座协议名（cast 为 v1.2 新增）、连接域默认参数在两项目文档间**双向同步**：基座侧变更须经上层回归（其对应用例）后合入；CI 校验两仓库协议名清单与帧常量一致（差异即构建失败）。错误码段位（NET-/TP-/UDP-/UDS-/SER-/USB-/HTTP-/MQTT-/FS-/CAST-）为线上契约，共同维护（FS- 补记闭环 PFR-S4-02；CAST- 随 6.12 新增）。
+
+---
+
+## 9. 独立使用形态（fabric-cli）[M1 骨架 → M3 完整]
+
+基座不装任何上层系统即可使用：
+
+```text
+fabric
+├── id init                        # 生成/导入身份（Ed25519，PeerId 展示）
+├── discover [--mdns|--rendezvous URL]     # 列出可达对端
+├── allow add <peer> [--proto tcp --target 127.0.0.1:9090]   # 本地 Gate 白名单
+├── tunnel open <local_port> --via <peer> --proto tcp --target <host:port>
+│                                  # 远程端口镜像（消费端）
+├── gw http --base http://127.0.0.1:8123 --allow "GET /api/*" --for <peer>
+│                                  # --allow 接受 "METHOD /path"（前缀仅作标注，ACL 为路径维度）或纯路径 "/api/*"
+├── gw mqtt --broker 127.0.0.1:1883 --sub "home/+/state" --for <peer>
+├── tun up <mesh> --cidr 10.66.0.0/24 --peers <p1,p2>         # 实验特性
+├── relay run --config relay.toml # 自建中继/登记点角色（与 4.4 口径统一）
+├── serve --config fabric.toml    # 声明式常驻形态：一份配置启动全部角色（权威定义 PFA 4.2，归一 PFR-S3-06②）
+└── status [--json]
+```
+
+配置文件（`fabric.toml`）承载 listen / discovery / relay / idle 等连接域参数（键名与 4.5 一致）；`allow.toml` 是最小 Gate 的白名单（PeerId × 协议名 × 资源模式），未列出的请求一律拒绝。
+
+与同类工具的差异：
+
+| 工具 | 加密隧道 | 跨 NAT | 多会话复用 | 协议转换/网关 | L3 |
+| --- | --- | --- | --- | --- | --- |
+| rathole / bore | 是 | 是 | 部分 | 否 | 否 |
+| WireGuard 系 | 是 | 是 | — | 否 | 是 |
+| fabric（本项目） | 是（E2E） | 是（打洞+中继） | 是（子流） | 是（9 类转换器） | 是（实验） |
+
+---
+
+## 10. 实施路线（M1~M4）
+
+与上层 PeerCap 共用同一周轴（W1~W6）：基座里程碑 M# 与上层 W# 的对应关系如下，两项目在 W# 周末做联合集成验收。
+
+| 里程碑 | 对齐周 | 目标 | 交付物 | 验收标准 |
+| --- | --- | --- | --- | --- |
+| M1 | W1 | 连接域 + 会话域骨架 + fabric-cli 骨架 | fabric-node 全量；帧/背压/违规治理/未认证预算；id/discover/allow/tunnel 最小集 | 两台真机跨 NAT 建立加密连接互发 echo 流；未认证预算超限断连；无 Gate 时一切共享被拒 |
+| M2 | W4 | 传输类转换器 + 准入强化 | TcpForward / UdpSession / UdsForward / SerialTap；Gate 周期复核与 Pending；relay allowed_peers | 回环吞吐 ≥ 1Gbps、跨机 ≥ 200Mbps；socat 虚拟串口对透传无错包；陌生 PeerId 预留被拒；Gate 拒绝不产生出站连接 |
+| M3 | W5 | 网关与块流 + 设备与 L3 + 实时流 | HttpGw / MqttGw / BlockStream / StreamCast（可收缩）/ UsbTap（可收缩）/ TunIp；SSRF 收敛三件套；稳定 IP | httpbin/mosquitto 对拍通过；域名漂移与 3xx 用例拒绝；块流断点续传；cast 档位自适应与撤销断流用例通过；虚拟 IP 互通且成员退出后他端 IP 不变 |
+| M4 | W6 | 加固与独立发布 | cargo-fuzz 全转换器；NAT 矩阵全量；性能加固；git tag + semver 承诺 | fuzz 48h 无 crash；NAT 矩阵通过率记录基线并出报告；上层 PeerCap W6 联调通过 |
+
+收缩版（与上层 4 周收缩版对应）：基座裁剪至 M1 + M2（转换器仅 TcpForward），StreamCast / TunIp / HttpGw / MqttGw / BlockStream 顺延。
+
+---
+
+## 11. 测试与验收
+
+| 层 | 手段 | 环境 | 里程碑 |
+| --- | --- | --- | --- |
+| 单元 | cargo test + proptest（帧编解码/续传键/稳定 IP 分配） | 纯内存 | 全程 |
+| 集成 | 两节点 test harness（内存 swarm）；对拍器：iperf（吞吐）、httpbin（HttpGw）、mosquitto（MqttGw）、socat pty（SerialTap） | docker compose：node-a、node-b、relay、httpbin、mosquitto | M2 起 |
+| 网络矩阵 | netem 丢包/限速；NAT 组合（full-cone / 受限 / 对称 × 双方）；relay 强制回退路径 | NAT 脚本矩阵 | M1、M4 |
+| 混沌 | 随机断网 30s 重连、QUIC 连接迁移（切网卡）、relay 宕机切换、进程 kill 后 TUN 残留清理 | harness 注入 | M3→M4 |
+| 安全 | cargo-fuzz（Frame / 各转换器解析器）；未认证洪水用例；反射放大用例 | CI 每夜 | M4 |
+| 性能 | 回环 ≥ 1Gbps、跨机 ≥ 200Mbps；子流建立时延；断线重连 ≤ 30s；fabric 常驻内存 ≤ 40 MiB | 基线记录入库 | M2→M4 |
+
+用例编号规则 `TC-F-##`，与上层 `TC-U-##` 分段；联合验收用例（上层消费基座 API 的端到端流）在上层第 15 章维护。
+
+---
+
+## 12. 风险与开放问题
+
+1. **对称 NAT 打洞率**：双方均为对称 NAT 时 dcutr 成功率低，只能依赖 relay；自建 relay 带宽成本按团队规模预算，M4 出实测通过率报告。
+2. **libp2p 大版本升级**： Swarm 行为变更会波及全部上层；对策——fabric-node 是唯一 libp2p 消费面，升级在基座内消化并出变更说明，上层按 semver 无感。
+3. **双文档同步成本**：帧格式与参数在上层《详细设计》仍有历史副本；M1 启动时完成迁移（附录C），此后单一权威 + CI 校验。
+4. **nusb Android 支持**：仍在评估，必要时 Android 侧 UsbTap 降级为"仅消费、不提供"。
+5. **boringtun 维护性**：用户态 WireGuard 实现的跟版成本；备选 wireguard-go 交叉编译（许可 MIT），仅作行为备选不引入代码。
+6. **Windows Named Pipe 差异**：UdsForward 的等价语义在 Windows 上有安全描述符差异，M2 需专项用例。
+7. **TUN 权限门槛**：桌面管理员 / Android VpnService，企业终端管控可能拦截；定位实验特性，默认关闭。
+8. **基座独立发布的生态预期**：若无人复用，基座仍有"连接机制独立演进"的内部价值；不为追求外部使用者而扩大范围。
+
+---
+
+## 附录A 术语表
+
+| 术语 | 含义 |
+| --- | --- |
+| PeerFabric / 基座 | 本项目：端间通信协议转换共享基础能力平台 |
+| fabric-node / fabric-convert / fabric-tun | 基座 crate：连接域 / 会话+转换域 / L3 数据面 |
+| Gate 挂钩 | 基座暴露的准入回调接口；上层注入裁决逻辑，未注册默认拒绝 |
+| StreamRequest | Gate 回调的请求上下文（对端/协议/op/资源参数） |
+| Converter（转换器） | 一类资源共享的双向适配器（proto/describe/open/abort） |
+| 转换器注册表 | 协议名 → Converter 实例的登记表；未登记协议网络层不可达 |
+| StreamRef | 子流句柄，内置统一帧编解码 |
+| EventSink | 会话事件上抛通道（开/关/字节数/违规），上层审计的数据源 |
+| tunnel 镜像 | TcpForward 消费端在本机打开的"远程端口镜像"监听 |
+| 未认证流量预算 | 首次 Gate 放行前的解码限额（64 KiB / 8 帧），超限断连 |
+| 稳定虚拟 IP | 按 mesh_id + PeerId 哈希分配的 TUN 地址，与成员顺序无关 |
+| allowed_peers | relay 角色的 PeerId 准入名单（与 rendezvous 名单同源） |
+| 隐藏通告 | mDNS TXT 不携带房间标识的发现模式（仅 L2 发现） |
+| StreamCast（实时流域） | 第九类转换器：有界延迟的实时流传输载体（datagram 优先 + 反馈通道 + fan-out）；采集/编解码属上层职责（6.12 / FD-11） |
+| CastSession / 反馈通道 | 一次实时流会话（provider / viewer 角色）；viewer 每 500ms 上报 RTT / 丢包 / 抖动 / 缓冲水位的 16B 定长帧 |
+| 档位（自适应阶梯） | 分辨率 / 帧率 / 码率的预设组合（1080p60@8Mbps → 360p30@0.8Mbps 五档）；档位表与滞回阈值属上层策略（PFR 11 章 FR-SCM-03），经 Gate 参数注入 Limits |
+| fan-out | provider 一份编码流向 N 个 viewer 子流组播的基座机制（默认并发观众 3、会话时长上限 60min） |
+
+## 附录B 基座协议名与统一帧格式（权威定义）
+
+**统一帧 Frame**（见 5.2，两项目共同权威）：
+
+```text
+Frame { len: u32 LE (≤1 MiB), kind: u8 (0x01 DATA|0x02 CLOSE|0x03 ACK|0x04 PING|0x05 META),
+        flags: u8 (0x01 EOM|0x02 URGENT), payload: bytes }
+```
+
+请求-响应类信令编解码：`u32 LE 长度前缀 + CBOR`，单帧上限 16 MiB，违规 3 次断连。
+
+**基座拥有的协议名**（线上格式由本项目维护，前缀沿用 `peercap` 保持兼容）：
+
+| 协议名 | 模式 | 转换器 | 里程碑 |
+| --- | --- | --- | --- |
+| /peercap/tcp/1.0.0 | 双向子流 | TcpForward | M2 |
+| /peercap/udp/1.0.0 | 数据报子流 | UdpSession | M2 |
+| /peercap/uds/1.0.0 | 双向子流 | UdsForward | M2 |
+| /peercap/serial/1.0.0 | 双向子流 | SerialTap | M2 |
+| /peercap/usb/1.0.0 | 双向子流 | UsbTap | M3 |
+| /peercap/httpapi/1.0.0 | request-response | HttpGw | M3 |
+| /peercap/mqtt/1.0.0 | 双向子流 | MqttGw | M3 |
+| /peercap/cast/1.0.0 | datagram 优先 + 可靠流双承载 | StreamCast | M3 |
+
+> 注：BlockStream（块流）是上层 `/peercap/fs/1.0.0`（上层维护）内部的传输载体机制，不单列协议名；TunIp 封载经成员间子流投递，承载协议名随 M3 定稿时登记（实验特性，登记前以内部帧标识）。
+
+**基座错误段位**：NET-（001 不可达、002 握手失败、003 协议违规断连、004 relay 预留失败）+ 各转换器段位（TP-/UDP-/UDS-/SER-/USB-/HTTP-/MQTT-/FS-，与上层共用线上错误码）。
+
+## 附录C 与上层文档的映射与同步约束
+
+| 本方案章节 | 上层《PeerCap 方案》 | 上层《详细设计》 | 里程碑 |
+| --- | --- | --- | --- |
+| 1.5 边界红线 | 1.4 项目分解 | 1.5 基座边界 | — |
+| 3.4 机制/语义边界表 | 3.1 分层职责 | 1.5 边界表 | — |
+| 4 连接域 | 4 发现与建连 | 4 网络层 | M1 |
+| 5 会话域 | 8.2 报文信封（上层叠加） | 4.5 / 6.4 | M1 |
+| 6 转换域 | 6.2 通用通道 / 8.3~8.6 | 6.1~6.4 / 7.2~7.9 / 9.6 | M2→M3 |
+| 7.1 Gate | 6.5 开放判定链（上层实现） | 5.5 策略引擎 | M1→M2 |
+| 8 接口契约 | 9.1 crate 表 | 附录F | M1 |
+| 10 路线 | 13 实施路线（交付归属列） | 16.1 主分配表 | M1~M4 |
+
+同步约束（8.6）：帧格式、协议名、默认参数两仓库双向同步，CI 校验一致；上层《详细设计》第 4/6/7/9 章中基座机制部分自 M1 起迁移至本仓库 docs/ 维护，上层文档保留消费视角与叠加语义。

@@ -1,0 +1,490 @@
+//! FabricNode：连接域核心（PF 8.2 公开 API + 4.3 连接状态机 + 4.1~4.2 发现与回退链）
+//!
+//! Swarm 唯一持有者（FD-4 单一 Swarm）；上层经 facade 消费。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use libp2p::identity;
+use libp2p::Multiaddr;
+use tokio::sync::mpsc;
+use tokio_util::codec::Framed;
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+use fabric_convert::prelude::*;
+
+use crate::behaviour::ECHO_PROTO;
+use crate::config::NodeConfig;
+use crate::events::NodeEvent;
+use crate::{runtime, ConnState};
+
+/// 事件通道深度
+const EVENT_CHANNEL_DEPTH: usize = 128;
+
+/// 共享运行态（status --json 数据源，PFA 5.3）
+#[derive(Debug, Default, Clone)]
+pub struct SharedState {
+    pub peer_id: String,
+    pub quic_port: u16,
+    pub tcp_port: u16,
+    pub connections_active: usize,
+    pub connections_via_relay: usize,
+    pub sessions_active: usize,
+    pub total_bytes_tx: u64,
+    pub total_bytes_rx: u64,
+    /// 本机监听地址（NewListenAddr 事实）
+    pub listen_addrs: Vec<String>,
+}
+
+/// 对端连接记录：状态机（FR-CONN-07）
+pub(crate) struct PeerConn {
+    pub state: ConnState,
+}
+
+/// 活跃会话句柄（优雅停机 FR-SRV-03：逐会话发 CLOSE，超时 abort）
+pub(crate) struct SessionHandle {
+    pub(crate) close_tx: mpsc::Sender<()>,
+}
+
+/// 会话域组件包（fabric-node 装配时注入；调度器在 runtime 层）
+pub struct ConvertComponents {
+    pub gate: Arc<dyn Gate>,
+    pub registry: Registry,
+    pub budget: UnauthBudget,
+}
+
+/// 连接域核心
+pub struct FabricNode {
+    config: NodeConfig,
+    peer_id: PeerId,
+    state: Arc<Mutex<SharedState>>,
+    peers: Arc<Mutex<HashMap<String, PeerConn>>>,
+    /// 发现结果缓存（discover 命令数据源；peer → multiaddr 列表）
+    known_peers: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    sessions: Arc<Mutex<HashMap<u64, SessionHandle>>>,
+    session_seq: AtomicU64,
+    /// 运行时循环命令通道（Dial / Shutdown）
+    cmd_tx: mpsc::Sender<runtime::Command>,
+    /// 子流控制句柄（出站 open_stream；libp2p_stream 句柄可克隆）
+    pub(crate) control: libp2p_stream::Control,
+    /// 会话域组件（Gate / 注册表 / 预算 / 违规治理）
+    pub(crate) convert: Arc<ConvertComponents>,
+}
+
+impl FabricNode {
+    /// 创建节点并启动事件循环（PF 8.2：`new` 返回节点与 EventStream）
+    pub fn new(
+        config: NodeConfig,
+        gate: Option<Arc<dyn Gate>>,
+        registry: Registry,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<NodeEvent>), FabricError> {
+        // 1. 身份：key_file 加载或首次生成（PFA 4.2；缺省 ~/.fabric/ed25519.key）
+        let keypair = load_or_create_key(&config)?;
+        let lp_peer_id = keypair.public().to_peer_id();
+        let peer_id = PeerId::new(lp_peer_id.to_string());
+
+        // 2. Gate：显式注入 > allow_file（FR-GATE-06）> 默认拒绝（FR-GATE-02）
+        let gate: Arc<dyn Gate> = match gate {
+            Some(g) => g,
+            None => match &config.allow_file {
+                Some(p) => Arc::new(AllowFileGate::load(p)?),
+                None => Arc::new(DefaultDenyGate),
+            },
+        };
+
+        // 3. 注册表：登记 M1 联调 echo 协议（未登记协议名的入站子流在网络层直接关闭，FR-GATE-05）
+        let mut registry = registry;
+        if !registry.contains(ECHO_PROTO) {
+            registry.register(Arc::new(runtime::EchoConverter))?;
+        }
+
+        // 4. Swarm 装配（唯一 Swarm 持有者，FD-4）+ 双栈监听（FR-CONN-08）
+        let (swarm, control) = runtime::build_swarm(&keypair, &config)?;
+
+        let state = Arc::new(Mutex::new(SharedState {
+            peer_id: peer_id.to_string(),
+            quic_port: config.quic_port,
+            tcp_port: config.tcp_port,
+            ..Default::default()
+        }));
+        let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_DEPTH);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<runtime::Command>(32);
+
+        let node = Arc::new(Self {
+            config,
+            peer_id,
+            state,
+            peers: Arc::new(Mutex::new(HashMap::new())),
+            known_peers: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            session_seq: AtomicU64::new(0),
+            cmd_tx,
+            control: control.clone(),
+            convert: Arc::new(ConvertComponents {
+                gate,
+                registry,
+                budget: UnauthBudget::default(),
+            }),
+        });
+
+        // 5. 事件循环 + 入站子流接受循环
+        runtime::spawn_loop(node.clone(), swarm, event_tx.clone(), cmd_rx);
+        runtime::spawn_accept(node.clone(), control, event_tx);
+
+        Ok((node, event_rx))
+    }
+
+    /// 状态快照（status --json 数据源）
+    pub fn state(&self) -> SharedState {
+        self.state.lock().expect("poisoned").clone()
+    }
+
+    pub fn peer_id(&self) -> String {
+        self.peer_id.to_string()
+    }
+
+    pub fn config(&self) -> &NodeConfig {
+        &self.config
+    }
+
+    pub fn convert(&self) -> &Arc<ConvertComponents> {
+        &self.convert
+    }
+
+    /// 发现结果快照（`fabric discover` 数据源）
+    pub fn known_peers(&self) -> HashMap<String, Vec<String>> {
+        self.known_peers.lock().expect("poisoned").clone()
+    }
+
+    /// 对端连接状态（FR-CONN-07）
+    pub fn peer_state(&self, peer: &str) -> Option<ConnState> {
+        self.peers.lock().expect("poisoned").get(peer).map(|p| p.state)
+    }
+
+    /// 拨号（PF 8.2：`dial`）；连接建立事实由 EventStream / wait_connected 承载。
+    /// 参数为 multiaddr 字符串（须含 /p2p/<PeerId>；上层不接触 libp2p 类型，FD-1）
+    pub async fn dial(&self, addr: &str) -> Result<(), FabricError> {
+        let addr: Multiaddr = addr
+            .parse()
+            .map_err(|e| FabricError::Config(format!("multiaddr 解析失败: {e}")))?;
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(runtime::Command::Dial { addr, resp: resp_tx })
+            .await
+            .map_err(|_| FabricError::NetUnreachable("运行时已退出".into()))?;
+        resp_rx
+            .await
+            .map_err(|_| FabricError::NetUnreachable("运行时应答丢失".into()))?
+            .map_err(FabricError::NetUnreachable)
+    }
+
+    /// 等待对端 Connected（PF 4.3 状态机到达 Connected；dial 之后的上层等待原语）
+    pub async fn wait_connected(&self, peer: &str, timeout: Duration) -> Result<(), FabricError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.peer_state(peer) == Some(ConnState::Connected) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(FabricError::NetUnreachable(format!("等待 {peer} 建连超时")));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// echo 联调（AC-M1-01 本地可复现形态）：经加密子流互发数据并等待回显。
+    /// addr 为 multiaddr 字符串（须携带 /p2p/<PeerId> 段）。
+    pub async fn echo(
+        &self,
+        addr: &str,
+        msg: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, FabricError> {
+        let addr: Multiaddr = addr
+            .parse()
+            .map_err(|e| FabricError::Config(format!("multiaddr 解析失败: {e}")))?;
+        runtime::echo_once(self, &addr, msg, timeout).await
+    }
+
+    /// echo 隧道管道（M1 `tunnel open` 最小集）：本地 TCP ↔ echo 子流双向搬运
+    pub async fn echo_pipe(
+        &self,
+        addr: &str,
+        local: tokio::net::TcpStream,
+        timeout: Duration,
+    ) -> Result<(), FabricError> {
+        let addr: Multiaddr = addr
+            .parse()
+            .map_err(|e| FabricError::Config(format!("multiaddr 解析失败: {e}")))?;
+        runtime::echo_pipe(self, &addr, local, timeout).await
+    }
+
+    /// 优雅停机（FR-SRV-03）：停收新连接 → 逐会话 CLOSE（超时 abort）→ 事件循环退出
+    pub async fn shutdown(&self) -> Result<(), FabricError> {
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(runtime::Command::Shutdown { resp: resp_tx })
+            .await
+            .map_err(|_| FabricError::NetUnreachable("运行时已退出".into()))?;
+        resp_rx
+            .await
+            .map_err(|_| FabricError::NetUnreachable("运行时应答丢失".into()))
+    }
+
+    // ---------- runtime 内部维护接口 ----------
+
+    pub(crate) fn set_conn(&self, peer: &str, st: ConnState) {
+        let mut peers = self.peers.lock().expect("poisoned");
+        peers
+            .entry(peer.to_string())
+            .and_modify(|pc| pc.state = st)
+            .or_insert_with(|| PeerConn { state: st });
+    }
+
+    pub(crate) fn remove_conn(&self, peer: &str) {
+        self.peers.lock().expect("poisoned").remove(peer);
+    }
+
+    pub(crate) fn add_known_peer(&self, peer: String, addr: String) {
+        self.known_peers
+            .lock()
+            .expect("poisoned")
+            .entry(peer)
+            .or_default()
+            .push(addr);
+    }
+
+    pub(crate) fn remove_known_peer(&self, peer: &str) {
+        self.known_peers.lock().expect("poisoned").remove(peer);
+    }
+
+    pub(crate) fn next_session_id(&self) -> u64 {
+        self.session_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn register_session(&self, id: u64, handle: SessionHandle) {
+        self.sessions.lock().expect("poisoned").insert(id, handle);
+        self.state.lock().expect("poisoned").sessions_active =
+            self.sessions.lock().expect("poisoned").len();
+    }
+
+    pub(crate) fn unregister_session(&self, id: u64) {
+        self.sessions.lock().expect("poisoned").remove(&id);
+        self.state.lock().expect("poisoned").sessions_active =
+            self.sessions.lock().expect("poisoned").len();
+    }
+
+    pub(crate) fn close_all_sessions(&self) -> Vec<mpsc::Sender<()>> {
+        self.sessions
+            .lock()
+            .expect("poisoned")
+            .values()
+            .map(|h| h.close_tx.clone())
+            .collect()
+    }
+
+    pub(crate) fn sessions_active(&self) -> usize {
+        self.sessions.lock().expect("poisoned").len()
+    }
+
+    /// 流量记账（会话层调用）
+    pub(crate) fn add_bytes(&self, tx: u64, rx: u64) {
+        let mut st = self.state.lock().expect("poisoned");
+        st.total_bytes_tx += tx;
+        st.total_bytes_rx += rx;
+    }
+
+    /// 连接计数维护
+    pub(crate) fn conn_established(&self, via_relay: bool) {
+        let mut st = self.state.lock().expect("poisoned");
+        st.connections_active += 1;
+        if via_relay {
+            st.connections_via_relay += 1;
+        }
+    }
+
+    pub(crate) fn conn_closed(&self, via_relay: bool) {
+        let mut st = self.state.lock().expect("poisoned");
+        st.connections_active = st.connections_active.saturating_sub(1);
+        if via_relay {
+            st.connections_via_relay = st.connections_via_relay.saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn add_listen_addr(&self, addr: String) {
+        self.state.lock().expect("poisoned").listen_addrs.push(addr);
+    }
+
+    /// 监听地址过期移除（FR-CONN-07 状态事实维护）
+    pub(crate) fn remove_listen_addr(&self, addr: &str) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .listen_addrs
+            .retain(|a| a != addr);
+    }
+
+    /// relay/rendezvous 名单准入（FR-CONN-10 / AC-M2-03）：allowed_peers 未配置时仅按配额（向后兼容）
+    pub(crate) fn peer_allowed(&self, peer: &str) -> bool {
+        let list = &self.config.allowed_peers;
+        list.is_empty() || list.iter().any(|p| p == peer)
+    }
+
+    /// 发起子流会话（PF 8.2 open_stream）：消费端按帧协议（附录 B）与提供端转换器交互。
+    /// 返回 FrameCodec 分帧流，META/DATA 帧语义由上层按协议信封构造；
+    /// addr 须携带 /p2p/<PeerId> 段（与 echo/tunnel 口径一致）。
+    pub async fn open_stream(
+        &self,
+        addr: &str,
+        proto: &str,
+        timeout: Duration,
+    ) -> Result<Framed<tokio_util::compat::Compat<libp2p::Stream>, FrameCodec>, FabricError> {
+        let addr: Multiaddr = addr
+            .parse()
+            .map_err(|e| FabricError::Config(format!("multiaddr 解析失败: {e}")))?;
+        let peer = runtime::extract_peer_id(&addr)
+            .ok_or_else(|| FabricError::Config("地址须携带 /p2p/<PeerId> 段".into()))?
+            .to_string();
+        self.dial(&addr.to_string()).await?;
+        self.wait_connected(&peer, timeout).await?;
+        let proto = libp2p::StreamProtocol::try_from_owned(proto.to_string())
+            .map_err(|e| FabricError::Config(format!("协议名非法: {e}")))?;
+        let stream =
+            runtime::open_stream_with_retry(&self.control, peer.parse().expect("peer 已校验"), proto, timeout)
+                .await?;
+        Ok(Framed::new(stream.compat(), FrameCodec))
+    }
+
+    /// 传输类隧道管道（M2 `tunnel open` / serve [[tunnel]]）：本地 TCP 镜像端口 ↔ 加密子流。
+    /// 支持 proto ∈ {tcp, uds, serial}（字节流镜像）。
+    pub async fn tunnel_pipe(
+        &self,
+        addr: &str,
+        proto: &str,
+        target: &str,
+        local: tokio::net::TcpStream,
+        timeout: Duration,
+    ) -> Result<(), FabricError> {
+        let addr: Multiaddr = addr
+            .parse()
+            .map_err(|e| FabricError::Config(format!("multiaddr 解析失败: {e}")))?;
+        runtime::transport_stream_pipe(self, &addr, proto, target, local, timeout).await
+    }
+
+    /// UDP 镜像隧道（M2）：本地 UDP 端口 ↔ 数据报会话子流（UdpSession，PF 6.3）
+    pub async fn udp_tunnel_pipe(
+        &self,
+        addr: &str,
+        target: &str,
+        local: Arc<tokio::net::UdpSocket>,
+        timeout: Duration,
+    ) -> Result<(), FabricError> {
+        let addr: Multiaddr = addr
+            .parse()
+            .map_err(|e| FabricError::Config(format!("multiaddr 解析失败: {e}")))?;
+        runtime::transport_udp_pipe(self, &addr, target, local, timeout).await
+    }
+
+    /// Gate 三必问（FR-GATE-01）：基座只问，答案由注入的 Gate 决定
+    pub fn admit(&self, req: &StreamRequest) -> GateDecision {
+        self.convert.gate.admit(req)
+    }
+
+    /// 未注册协议名的入站子流在网络层直接关闭（FR-GATE-05 第二道防线）
+    pub fn proto_registered(&self, proto: &str) -> bool {
+        self.convert.registry.contains(proto)
+    }
+}
+
+/// 身份密钥：加载或首次生成（PFA 4.2；Ed25519 protobuf 编码落盘）
+fn load_or_create_key(cfg: &NodeConfig) -> Result<identity::Keypair, FabricError> {    let path = cfg
+        .key_file
+        .clone()
+        .unwrap_or_else(NodeConfig::default_key_file);
+    if path.exists() {
+        let bytes = std::fs::read(&path)?;
+        identity::Keypair::from_protobuf_encoding(&bytes)
+            .map_err(|e| FabricError::Config(format!("密钥文件解析失败 {:?}: {e}", path)))
+    } else {
+        let kp = identity::Keypair::generate_ed25519();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = kp
+            .to_protobuf_encoding()
+            .map_err(|e| FabricError::Config(format!("密钥编码失败: {e}")))?;
+        std::fs::write(&path, bytes)?;
+        tracing::info!(key_file = %path.display(), "已生成新身份密钥");
+        Ok(kp)
+    }
+}
+
+/// 身份初始化（FR-CLI-01 `fabric id init`）：生成/加载密钥并返回 PeerId。
+/// fabric-cli 是 libp2p 无关消费面（FD-1），故密钥操作收口在 fabric-node。
+pub fn identity_init(key_file: &std::path::Path) -> Result<String, FabricError> {
+    let cfg = NodeConfig { key_file: Some(key_file.to_path_buf()), ..Default::default() };
+    let kp = load_or_create_key(&cfg)?;
+    Ok(kp.public().to_peer_id().to_string())
+}
+
+/// 入站子流准入判定（四道防线串行，FR-GATE-05 / FR-SESS-05）：
+/// 未登记协议名 → 网络层直接关闭；未过 Gate → 不产生任何本机出站连接。
+pub fn inbound_admission(convert: &ConvertComponents, req: &StreamRequest) -> GateDecision {
+    if !convert.registry.contains(&req.proto) {
+        return GateDecision::Deny {
+            reason: format!("未登记协议名 {}（FR-GATE-05：未知协议不可达）", req.proto),
+        };
+    }
+    convert.gate.admit(req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn components() -> ConvertComponents {
+        ConvertComponents {
+            gate: Arc::new(DefaultDenyGate),
+            registry: Registry::new(),
+            budget: UnauthBudget::default(),
+        }
+    }
+
+    #[test]
+    fn unregistered_proto_closed_at_network_layer() {
+        let c = components();
+        let req = StreamRequest::subflow(PeerId::new("12D3KooWPeer"), "/unknown/proto/1.0.0");
+        let d = inbound_admission(&c, &req);
+        assert!(matches!(d, GateDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn registered_proto_but_no_gate_allow_still_denied() {
+        let mut c = components();
+        struct Echo;
+        #[async_trait::async_trait]
+        impl fabric_convert::converter::Converter for Echo {
+            fn proto(&self) -> &str {
+                "/peercap/echo/1.0.0"
+            }
+            fn describe(&self) -> String {
+                "echo".into()
+            }
+            async fn open(
+                &self,
+                _ctx: fabric_convert::converter::SessionCtx,
+                _io: fabric_convert::converter::SessionIo,
+            ) -> Result<(), FabricError> {
+                Ok(())
+            }
+            fn abort(&self, _session_id: &str) {}
+        }
+        c.registry.register(Arc::new(Echo)).unwrap();
+        let req = StreamRequest::subflow(PeerId::new("12D3KooWPeer"), "/peercap/echo/1.0.0");
+        // 已登记 + 默认 Gate 全拒（第一道防线）
+        assert!(matches!(inbound_admission(&c, &req), GateDecision::Deny { .. }));
+    }
+}
