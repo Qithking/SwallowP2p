@@ -255,6 +255,12 @@ where
                 match frame.kind {
                     FrameKind::Ack => {
                         let w = decode_ack(&frame)?;
+                        // 防御：续传水位不得超总块数（恶意 ACK 会造成 src 越界跳读）
+                        if w > total {
+                            return Err(FabricError::ProtocolViolation(
+                                "块流续传 ACK 水位超总块数".into(),
+                            ));
+                        }
                         // 跳过对端已持久化前缀（顺序读丢弃；上层也可直接传已 seek 的源）
                         let mut left = w as u64 * BLOCK_SIZE as u64;
                         while left > 0 {
@@ -293,6 +299,12 @@ where
                 match frame.kind {
                     FrameKind::Ack => {
                         let w = decode_ack(&frame)?;
+                        // 防御：水位不得超发送进度（恶意超前 ACK 会使 next-acked u32 下溢）
+                        if w > next {
+                            return Err(FabricError::ProtocolViolation(
+                                "块流 ACK 水位超发送进度".into(),
+                            ));
+                        }
                         if w > acked {
                             acked = w;
                             last_progress = Instant::now();
@@ -489,6 +501,54 @@ mod tests {
         assert_eq!(sink, source);
         assert_eq!(recv_stats.snapshot().1, source.len() as u64);
         assert!(store.watermark(&key).is_none(), "完成即清除续传键");
+    }
+
+    /// 恶意 ACK 防御（P1-2 回归）：握手水位超总块数 → 协议违规拒绝（防 src 越界跳读）
+    #[tokio::test]
+    async fn malicious_ack_over_total_rejected() {
+        let source = sample(BLOCK_SIZE * 2);
+        let key = ResumeKey::new("job-ack1", "dir/file.bin").unwrap();
+        let (a, b) = duplex(2 << 20);
+        let sender = tokio::spawn(send_file(
+            SessionIo::new(Box::new(a)),
+            Cursor::new(source.clone()),
+            Begin::new(&key, source.len() as u64),
+            BlockStreamConfig::default(),
+            Arc::new(SessionStats::default()),
+            None,
+        ));
+        let mut rio = SessionIo::new(Box::new(b));
+        let bf = rio.reader.next().await.unwrap().unwrap();
+        assert_eq!(bf.kind, FrameKind::Meta); // BEGIN
+        // 恶意 ACK(total+1)：2 块文件却 ACK 3
+        rio.writer.send(encode_ack(3).unwrap()).await.unwrap();
+        let err = sender.await.unwrap().unwrap_err();
+        assert!(matches!(err, FabricError::ProtocolViolation(m) if m.contains("ACK 水位超总块数")));
+    }
+
+    /// 恶意 ACK 防御（P1-2 回归）：主循环水位超发送进度 → 协议违规拒绝
+    /// （否则 next-acked u32 下溢：debug panic / release 回绕卡死重传判定）
+    #[tokio::test]
+    async fn malicious_ack_over_progress_rejected() {
+        let source = sample(BLOCK_SIZE * 2);
+        let key = ResumeKey::new("job-ack2", "dir/file.bin").unwrap();
+        let (a, b) = duplex(2 << 20);
+        let sender = tokio::spawn(send_file(
+            SessionIo::new(Box::new(a)),
+            Cursor::new(source.clone()),
+            Begin::new(&key, source.len() as u64),
+            BlockStreamConfig::default(),
+            Arc::new(SessionStats::default()),
+            None,
+        ));
+        let mut rio = SessionIo::new(Box::new(b));
+        let bf = rio.reader.next().await.unwrap().unwrap();
+        assert_eq!(bf.kind, FrameKind::Meta);
+        rio.writer.send(encode_ack(0).unwrap()).await.unwrap(); // 合法握手 ACK(0)
+        // 恶意 ACK(2)：未收任何块却超前 ACK 2 块（> 发送进度 next）
+        rio.writer.send(encode_ack(2).unwrap()).await.unwrap();
+        let err = sender.await.unwrap().unwrap_err();
+        assert!(matches!(err, FabricError::ProtocolViolation(m) if m.contains("ACK 水位超发送进度")));
     }
 
     /// AC-M3-03 断点续传：中断后以同 job-id/路径重建会话，从高水位续传成功

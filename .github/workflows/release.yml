@@ -2,7 +2,9 @@
 # 资产：fabric-{tag}-{triple}.zip（三平台）+ fabric-{tag}-{triple}.exe（Windows 裸二进制）
 # 口径说明：Windows 用 mingw-w64 构建 x86_64-pc-windows-gnu（与本地交叉矩阵一致；
 # msvc 的 ml64.exe 为微软专有工具，Linux runner 无法提供）
-name: Release
+# 运行标题固定为 release（不随 tag/commit 变化）
+name: release
+run-name: release
 
 on:
   push:

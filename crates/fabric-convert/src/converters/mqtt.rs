@@ -82,19 +82,21 @@ impl MqttGw {
 
 // ---------- MQTT 3.1.1 最小编解码（手写；仅覆盖网关透传所需报文形态） ----------
 
-/// 剩余长度 varint 解码：返回 (值, 消费字节数)；4 字节仍续位为畸形
-fn decode_varint(buf: &[u8]) -> Option<(u32, usize)> {
+/// 剩余长度 varint 解码：Ok(Some((值, 消费字节数))) = 完整；
+/// Ok(None) = 字节不足（跨帧 varint，等待后续数据）；Err(()) = 4 字节仍续位，编码畸形
+fn decode_varint(buf: &[u8]) -> Result<Option<(u32, usize)>, ()> {
     let mut v: u32 = 0;
     let mut mul: u32 = 1;
     for i in 0..4 {
-        let b = *buf.get(i)?;
+        // 字节不足属"跨帧等待"，不得与畸形混淆（仅畸形才计协议违规）
+        let Some(&b) = buf.get(i) else { return Ok(None) };
         v += (b & 0x7F) as u32 * mul;
         if b & 0x80 == 0 {
-            return Some((v, i + 1));
+            return Ok(Some((v, i + 1)));
         }
         mul *= 128;
     }
-    None
+    Err(())
 }
 
 /// 剩余长度 varint 编码
@@ -137,7 +139,11 @@ fn extract_packet(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
         return Ok(None);
     }
     let b1 = buf[0];
-    let Some((rl, hdr)) = decode_varint(&buf[1..]) else { return Err(()) };
+    let (rl, hdr) = match decode_varint(&buf[1..]) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(None), // varint 跨帧字节不足：等待补齐，不断连
+        Err(()) => return Err(()),   // 4 字节续位：编码畸形，协议违规
+    };
     let total = 1 + hdr + rl as usize;
     if buf.len() < total {
         return Ok(None);
@@ -570,12 +576,27 @@ mod tests {
         for v in [0u32, 1, 127, 128, 16383, 16384, 268_435_455] {
             let enc = encode_varint(v);
             assert!(enc.len() <= 4);
-            assert_eq!(decode_varint(&enc).unwrap(), (v, enc.len()));
+            assert_eq!(decode_varint(&enc).unwrap().unwrap(), (v, enc.len()));
         }
         // 4 字节仍续位 → 畸形
-        assert!(decode_varint(&[0xFF, 0xFF, 0xFF, 0xFF]).is_none());
-        // 不完整
-        assert!(decode_varint(&[]).is_none());
+        assert!(decode_varint(&[0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+        // 字节不足（跨帧 varint 前缀）→ Ok(None) 等待
+        assert!(matches!(decode_varint(&[0x81]), Ok(None)));
+        assert!(decode_varint(&[]).unwrap().is_none());
+    }
+
+    /// 跨帧 varint：大报文（剩余长度 200 = 2 字节 varint）被帧边界切在 varint 中间，
+    /// 须等待补齐而非误判畸形断连（P1-1 回归）
+    #[test]
+    fn extract_packet_varint_across_frames() {
+        let mut buf: Vec<u8> = vec![0x30, 0xC8]; // PUBLISH 首字节 + varint 首字节(0xC8=200%128|0x80)
+        assert!(extract_packet(&mut buf).unwrap().is_none());
+        let body = vec![0xABu8; 200];
+        buf.push(0x01); // varint 尾字节
+        buf.extend_from_slice(&body);
+        let (b1, got) = extract_packet(&mut buf).unwrap().unwrap();
+        assert_eq!(b1, 0x30);
+        assert_eq!(got, body);
     }
 
     #[test]
