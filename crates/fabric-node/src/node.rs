@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use libp2p::identity;
+use libp2p::multiaddr::Protocol;
 use libp2p::Multiaddr;
 use tokio::sync::mpsc;
 use tokio_util::codec::Framed;
@@ -22,6 +23,41 @@ use crate::{runtime, ConnState};
 
 /// 事件通道深度
 const EVENT_CHANNEL_DEPTH: usize = 128;
+
+/// 判断 multiaddr 携带的 IP 是否局域网/本机网段（LAN 优先拨号排序用）。
+/// IPv4：环回 / RFC1918 私网 / 169.254 链路本地；IPv6：环回 / fc00::/7 ULA / fe80::/10。
+/// 非 IP 段（域名 /dns4 等）与无法解析的串按公网处理（排后）。
+fn is_lan_addr(addr: &str) -> bool {
+    match addr.parse::<Multiaddr>() {
+        Ok(ma) => ma.iter().any(|p| match p {
+            Protocol::Ip4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            Protocol::Ip6(ip) => {
+                let o = ip.octets();
+                ip.is_loopback()
+                    || (o[0] & 0xfe) == 0xfc
+                    || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80)
+            }
+            _ => false,
+        }),
+        Err(_) => false,
+    }
+}
+
+/// LAN 优先插入：局域网地址插在公网地址之前（LAN 段内保持既有顺序），重复地址不重复登记。
+fn insert_lan_first(list: &mut Vec<String>, addr: String) {
+    if list.iter().any(|a| a == &addr) {
+        return;
+    }
+    if is_lan_addr(&addr) {
+        let pos = list
+            .iter()
+            .position(|a| !is_lan_addr(a))
+            .unwrap_or(list.len());
+        list.insert(pos, addr);
+    } else {
+        list.push(addr);
+    }
+}
 
 /// 共享运行态（status --json 数据源，PFA 5.3）
 #[derive(Debug, Default, Clone)]
@@ -247,13 +283,12 @@ impl FabricNode {
         self.peers.lock().expect("poisoned").remove(peer);
     }
 
+    /// 登记对端已知地址：局域网地址优先排列（LAN 段内保持发现顺序，公网/域名地址排后），
+    /// 重复地址不重复登记。Offline 重试（OutgoingConnectionError）取列表头地址，
+    /// 同网段对端因此优先尝试局域网直连（mDNS 发现地址 = LAN，rendezvous 外部地址排后）。
     pub(crate) fn add_known_peer(&self, peer: String, addr: String) {
-        self.known_peers
-            .lock()
-            .expect("poisoned")
-            .entry(peer)
-            .or_default()
-            .push(addr);
+        let mut map = self.known_peers.lock().expect("poisoned");
+        insert_lan_first(map.entry(peer).or_default(), addr);
     }
 
     pub(crate) fn remove_known_peer(&self, peer: &str) {
@@ -486,5 +521,52 @@ mod tests {
         let req = StreamRequest::subflow(PeerId::new("12D3KooWPeer"), "/peercap/echo/1.0.0");
         // 已登记 + 默认 Gate 全拒（第一道防线）
         assert!(matches!(inbound_admission(&c, &req), GateDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn lan_first_insert_orders_lan_before_public() {
+        let mut list: Vec<String> = Vec::new();
+        insert_lan_first(&mut list, "/dns4/example.com/tcp/4001".into());
+        assert_eq!(list, ["/dns4/example.com/tcp/4001"]);
+        // LAN 地址插到公网段之前
+        insert_lan_first(&mut list, "/ip4/192.168.1.5/tcp/4001".into());
+        assert_eq!(
+            list,
+            ["/ip4/192.168.1.5/tcp/4001", "/dns4/example.com/tcp/4001"]
+        );
+        // LAN 段内保持发现顺序：新 LAN 地址追加到 LAN 段末尾
+        insert_lan_first(&mut list, "/ip4/127.0.0.1/tcp/4001".into());
+        assert_eq!(list[0], "/ip4/192.168.1.5/tcp/4001");
+        assert_eq!(list[1], "/ip4/127.0.0.1/tcp/4001");
+        // 公网地址继续排尾部
+        insert_lan_first(&mut list, "/ip4/8.8.8.8/tcp/4001".into());
+        assert_eq!(list.last().unwrap(), "/ip4/8.8.8.8/tcp/4001");
+        // 重复地址不重复登记
+        insert_lan_first(&mut list, "/ip4/192.168.1.5/tcp/4001".into());
+        assert_eq!(list.len(), 4);
+    }
+
+    #[test]
+    fn is_lan_addr_classifies_network_scopes() {
+        for a in [
+            "/ip4/127.0.0.1/tcp/1",
+            "/ip4/10.0.0.1/tcp/1",
+            "/ip4/192.168.1.1/tcp/1",
+            "/ip4/172.16.0.1/tcp/1",
+            "/ip4/169.254.1.1/tcp/1",
+            "/ip6/fd00::1/tcp/1",
+            "/ip6/fe80::1/tcp/1",
+        ] {
+            assert!(is_lan_addr(a), "{a} 应判为局域网");
+        }
+        for a in [
+            "/ip4/8.8.8.8/tcp/1",
+            "/ip4/100.64.0.1/tcp/1",
+            "/ip6/2001:db8::1/tcp/1",
+            "/dns4/example.com/tcp/1",
+            "不是合法multiaddr",
+        ] {
+            assert!(!is_lan_addr(a), "{a} 不应判为局域网");
+        }
     }
 }
