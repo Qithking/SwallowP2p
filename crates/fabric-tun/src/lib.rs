@@ -28,8 +28,8 @@ pub const IFNAME_MAX_LEN: usize = 15;
 /// 可用主机槽位 10.66.0.2..=254（.0 网络 / .1 网关保留 / .255 广播）＝ 253 个
 pub const SLOT_MIN: u8 = 2;
 pub const SLOT_MAX: u8 = 254;
-/// 冲突探测计数器上限（k=0..256 覆盖全部 253 槽位）
-pub const PROBE_MAX: u32 = 256;
+/// 冲突探测步数上限（double hashing：步长与 253 互质 ⇒ k=0..252 双射覆盖全部 253 槽位）
+pub const PROBE_MAX: u32 = 253;
 
 /// 主槽位（k=0）：`10.66.0.(BLAKE3("<盐前缀>:" + mesh_id + ":" + peer_id) 取模 253 + 2)`（FR-CONV-10 权威公式）。
 /// 纯函数（输入仅静态字符串）：分配与成员加入顺序无关、成员退出不改变他端 IP。
@@ -37,21 +37,28 @@ pub fn stable_ip(mesh_id: &str, peer_id: &str) -> Ipv4Addr {
     Ipv4Addr::new(10, 66, 0, slot(mesh_id, peer_id, 0))
 }
 
-/// 哈希槽位：probe=0 为主槽位；冲突时计数器进哈希域二次哈希探测（FR-CONV-10）。
+/// 哈希槽位：probe=0 为主槽位（FR-CONV-10 权威公式，逐字一致）；
+/// 冲突时 double hashing 探测——步长与 253 互质，k=0..252 双射覆盖全部槽位，
+/// 消除独立重哈希采样的漏槽概率（极端场景末位成员误报 TUN-001 的根因）。
 fn slot(mesh_id: &str, peer_id: &str, probe: u32) -> u8 {
     let mut h = blake3::Hasher::new();
     h.update(SALT_PREFIX.as_bytes());
     h.update(mesh_id.as_bytes());
     h.update(b":");
     h.update(peer_id.as_bytes());
-    if probe > 0 {
-        // 探测计数器以 ":" + u32 LE 追加进哈希域；probe=0 时不追加，主槽位公式与规格逐字一致
-        h.update(b":");
-        h.update(&probe.to_le_bytes());
-    }
     let out = h.finalize();
-    let n = u32::from_le_bytes(out.as_bytes()[..4].try_into().expect("前 4 字节切片"));
-    (n % 253) as u8 + SLOT_MIN
+    let n1 = u32::from_le_bytes(out.as_bytes()[..4].try_into().expect("前 4 字节切片"));
+    let base = n1 % 253;
+    if probe == 0 {
+        // probe=0 直接返回主槽位，与规格公式逐字一致
+        return base as u8 + SLOT_MIN;
+    }
+    // 步长取后 4 字节，归入 1..=252 并强制与 253（=11×23）互质
+    let mut h2 = u32::from_le_bytes(out.as_bytes()[4..8].try_into().expect("后 4 字节切片")) % 252 + 1;
+    while h2 % 11 == 0 || h2 % 23 == 0 {
+        h2 = h2 % 252 + 1; // 252 处回绕为 1，循环必收敛
+    }
+    ((base + probe * h2) % 253) as u8 + SLOT_MIN
 }
 
 /// 带冲突探测的单成员分配：主槽位被 `taken` 占用时计数器二次哈希，全部候选耗尽报 TUN-001。
@@ -92,11 +99,19 @@ pub fn build_mapping(
     Ok(map)
 }
 
-/// 接口名（平台自适应，2026-11-27 澄清）：Linux/Windows `ftun-<mesh_id 前 10>` 恰 15 字符（IFNAMSIZ 合规）；
+/// 接口名（平台自适应，2026-11-27 澄清）：Linux/Windows `ftun-<mesh_id 前 10 字节>` 恒 ≤ 15 字节
+/// （IFNAMSIZ 合规；多字节 mesh_id 按 UTF-8 边界安全截断，不切半个字符）；
 /// macOS 由内核分配 utun 名，device 层创建后以实际名记录映射。
 pub fn iface_name(mesh_id: &str) -> String {
-    let take = IFNAME_MAX_LEN - IFACE_PREFIX.len(); // 15 - 5 = 10
-    format!("{IFACE_PREFIX}{}", mesh_id.chars().take(take).collect::<String>())
+    let take = IFNAME_MAX_LEN - IFACE_PREFIX.len(); // 15 - 5 = 10 字节
+    let mut head = String::new();
+    for (i, c) in mesh_id.char_indices() {
+        if i + c.len_utf8() > take {
+            break; // 下一个字符将超出字节上限，按 UTF-8 边界截断
+        }
+        head.push(c);
+    }
+    format!("{IFACE_PREFIX}{head}")
 }
 
 #[cfg(test)]
@@ -108,6 +123,18 @@ mod tests {
     const B: &str = "12D3KooWPeerBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
     const C: &str = "12D3KooWPeerCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
     const D: &str = "12D3KooWPeerDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+
+    /// double hashing 全覆盖回归：固定输入的探测序列 k=0..252 双射覆盖全部 253 槽位
+    /// （独立重哈希采样 256 次期望仅覆盖约 160 槽，极端场景末位成员误报 TUN-001 的根因）
+    #[test]
+    fn probe_sequence_covers_all_slots() {
+        let mut seen = std::collections::HashSet::new();
+        for k in 0..PROBE_MAX {
+            assert!(seen.insert(slot(MESH, A, k)), "k={k} 重复槽位，覆盖不完整");
+        }
+        assert_eq!(seen.len(), 253);
+        assert!(seen.contains(&slot(MESH, A, 0)), "主槽位必在序列内");
+    }
 
     /// AC-M3-04：顺序无关——同一成员集合任意排列，建表结果一致
     #[test]

@@ -72,14 +72,15 @@ impl Converter for UdpSession {
     }
 
     async fn open(&self, ctx: SessionCtx, io: SessionIo) -> Result<(), FabricError> {
-        // 目标解析 + 仅出站校验（UDP-001 非法目标 / UDP-002 广播多播拒绝）
+        // 目标解析 + 仅出站校验（UDP-001 非法目标 / UDP-003 广播多播拒绝 / UDP-002 白名单拒绝）
         let addr: SocketAddr = ctx
             .params
             .parse()
             .map_err(|_| FabricError::Udp(format!("UDP-001 目标非法: {}", ctx.params)))?;
         if !is_unicast(addr) {
             return Err(FabricError::Udp(format!(
-                "UDP-002 广播/多播目标拒绝（防反射放大）: {addr}"
+                // 广播/多播拒绝独立段位（UDP-003）：与白名单拒绝（UDP-002）语义分离，防反射放大是独立安全红线
+                "UDP-003 广播/多播目标拒绝（防反射放大）: {addr}"
             )));
         }
         if !whitelist_allows(&self.cfg.targets, &ctx.params) {
@@ -215,9 +216,9 @@ mod tests {
     async fn broadcast_multicast_rejected() {
         let c = UdpSession::default();
         let e1 = c.open(ctx("255.255.255.255:53"), io()).await.unwrap_err();
-        assert!(e1.to_string().contains("UDP-002"));
+        assert!(e1.to_string().contains("UDP-003"));
         let e2 = c.open(ctx("224.0.0.1:5353"), io()).await.unwrap_err();
-        assert!(e2.to_string().contains("UDP-002"));
+        assert!(e2.to_string().contains("UDP-003"));
     }
 
     #[tokio::test]

@@ -939,6 +939,7 @@ dependencies = [
  "fabric-convert",
  "fabric-node",
  "fabric-tun",
+ "serde_json",
  "tokio",
 ]
 

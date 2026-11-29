@@ -13,6 +13,8 @@ fabric-tun.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+# facade 测试验证 PeerView/SessionView serde roundtrip（cli runtime.json 复用形状）
+serde_json.workspace = true
 
 [features]
 default = []

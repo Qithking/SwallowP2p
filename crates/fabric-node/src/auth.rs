@@ -448,8 +448,10 @@ impl TargetStore {
                 tracing::warn!(id = %p.id, "[[peer]] 短 id 非 16 hex，跳过");
                 continue;
             }
+            // 表键口径：16 hex 小写（运行时 short_id_from_lp 产出小写 hex），
+            // 配置侧大写输入在此归一化，否则凭据永不命中
             self.upsert(
-                &p.id,
+                &p.id.to_lowercase(),
                 TargetEntry { addr: p.addr.clone(), token: p.token.clone(), name: p.name.clone() },
             );
         }
