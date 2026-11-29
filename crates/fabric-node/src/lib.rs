@@ -4,16 +4,23 @@
 //! 约束：全基座唯一 Swarm 持有者（FD-4）；唯一 libp2p 消费面（FD-1 依赖规则）；
 //! 对上层只暴露 FabricNode API（PF 8.2）。
 
+pub mod auth;
 pub mod behaviour;
 pub mod config;
 pub mod events;
 pub mod node;
 pub mod runtime;
 
+pub use auth::{
+    short_id_of, AuthRequest, AuthResponse, AuthState, AuthAllowGate, GrantRecord, GrantSource,
+    GrantStore, RateLimiter, TargetEntry, TargetStore, TokenRecord, TokenStore, VerifiedSet,
+    AUTH_ERR_BAD_ENVELOPE, AUTH_ERR_BAD_TOKEN, AUTH_ERR_RATE_LIMITED, AUTH_PROTO,
+};
+
 pub use behaviour::protos;
-pub use config::{FileConfig, NodeConfig};
+pub use config::{AuthConfig, AuthSection, FileConfig, NodeConfig, PeerSection};
 pub use events::NodeEvent;
-pub use node::{identity_init, FabricNode, SharedState};
+pub use node::{identity_init, ConnDirection, FabricNode, PeerView, SessionView, SharedState};
 pub use runtime::EchoConverter;
 
 /// 对端连接状态机（PF 4.3，FR-CONN-07）：基座只维护传输层事实，

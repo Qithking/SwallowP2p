@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fabric_convert::prelude::*;
-use fabric_node::{ConnState, FabricNode, NodeConfig};
+use fabric_node::{AuthConfig, ConnState, FabricNode, NodeConfig, TokenStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// 测试日志（失败排查；RUST_LOG=debug 启用）
@@ -38,8 +38,20 @@ fn node_config(dir: &std::path::Path, quic_port: u16, tcp_port: u16) -> NodeConf
         tcp_port,
         mdns: false,
         key_file: Some(dir.join(format!("ed25519-{}-{quic_port}.key", tcp_port))),
+        // auth 相关文件全部隔离进临时目录（tokens/grants/allow），不污染真实 ~/.fabric
+        allow_file: Some(dir.join(format!("allow-{tcp_port}.toml"))),
+        auth: AuthConfig { tokens_file: Some(dir.join(format!("tokens-{tcp_port}.toml"))) },
         ..NodeConfig::default()
     }
+}
+
+/// A 端预签发服务端口令（PF v1.3 4.6.3：哈希落盘，明文仅此一次；必须先于节点装配）
+fn issue_token(dir: &std::path::Path, tcp_port: u16) -> String {
+    let tokens_file = dir.join(format!("tokens-{tcp_port}.toml"));
+    let mut tokens = TokenStore::load(&tokens_file).expect("token 库加载");
+    let (_rec, plaintext) = tokens.create("m2-it", false, 3600, None).expect("签发口令");
+    drop(tokens);
+    plaintext
 }
 
 /// 精确匹配 Gate：peer × proto × target（'*' = target 全放行）
@@ -141,6 +153,9 @@ async fn tcp_forward_loopback_and_event_facts() {
     let conn_count = Arc::new(AtomicUsize::new(0));
     let target_addr = spawn_tcp_echo(conn_count.clone()).await;
 
+    // A 端预签发服务端口令（先于节点装配，强制首协议凭据来源）
+    let plaintext = issue_token(&dir, base + 1);
+
     // B（客户端，无监听）先创建以取得 PeerId
     let (b, b_events) = FabricNode::new(
         node_config(&dir, 0, 0),
@@ -161,6 +176,9 @@ async fn tcp_forward_loopback_and_event_facts() {
     .unwrap();
     let a_addr = wait_listen(&a).await;
     let dial_addr = format!("{a_addr}/p2p/{}", a.peer_id());
+    // 凭据按对端短 id 登记（PF v1.3 4.6.4）→ 拨号后自动完成口令验证
+    let a_short = fabric_node::short_id_of(&a.peer_id()).expect("A 短 id 派生");
+    b.add_credential(&a_short, &dial_addr, &plaintext, "m2-a");
     b.dial(&dial_addr).await.unwrap();
     b.wait_connected(&a.peer_id(), Duration::from_secs(10)).await.unwrap();
 
@@ -225,6 +243,9 @@ async fn gate_deny_produces_no_outbound_connection() {
     let conn_count = Arc::new(AtomicUsize::new(0));
     let target_addr = spawn_tcp_echo(conn_count.clone()).await;
 
+    // B 先通过口令验证（保证拒绝来自 Gate 而非 auth 第零道防线，AC-M2-04 语义纯净）
+    let plaintext = issue_token(&dir, base + 1);
+
     let (b, _b_events) =
         FabricNode::new(node_config(&dir, 0, 0), None, Registry::new()).unwrap();
     // A 的 Gate 拒绝一切（未列入白名单）
@@ -236,8 +257,14 @@ async fn gate_deny_produces_no_outbound_connection() {
     .unwrap();
     let a_addr = wait_listen(&a).await;
     let dial_addr = format!("{a_addr}/p2p/{}", a.peer_id());
+    let a_short = fabric_node::short_id_of(&a.peer_id()).expect("A 短 id 派生");
+    b.add_credential(&a_short, &dial_addr, &plaintext, "m2-a");
     b.dial(&dial_addr).await.unwrap();
     b.wait_connected(&a.peer_id(), Duration::from_secs(10)).await.unwrap();
+    // 确认验证已完成（后续拒绝必须由 Gate 做出）
+    b.wait_verified(&a.peer_id(), Duration::from_secs(5))
+        .await
+        .expect("验证应通过（拒绝须来自 Gate 而非 auth 第零道防线）");
 
     // B 发起 TcpForward 请求 → 必须被拒（镜像管道拿到 Err，而非透传）
     let (mirror, mirror_err) = spawn_mirror(b.clone(), dial_addr.clone(), "tcp", target_addr.clone()).await;
@@ -286,6 +313,9 @@ async fn pending_times_out_as_deny() {
     let conn_count = Arc::new(AtomicUsize::new(0));
     let target_addr = spawn_tcp_echo(conn_count.clone()).await;
 
+    // B 先通过口令验证（保证拒绝来自 Pending 超时而非 auth，FR-GATE-04 语义纯净）
+    let plaintext = issue_token(&dir, base + 1);
+
     let (b, _b_events) =
         FabricNode::new(node_config(&dir, 0, 0), None, Registry::new()).unwrap();
     // A：恒 Pending Gate + 注入 1s 挂起超时（默认 60s，FR-GATE-04 语义不变）
@@ -299,8 +329,13 @@ async fn pending_times_out_as_deny() {
     .unwrap();
     let a_addr = wait_listen(&a).await;
     let dial_addr = format!("{a_addr}/p2p/{}", a.peer_id());
+    let a_short = fabric_node::short_id_of(&a.peer_id()).expect("A 短 id 派生");
+    b.add_credential(&a_short, &dial_addr, &plaintext, "m2-a");
     b.dial(&dial_addr).await.unwrap();
     b.wait_connected(&a.peer_id(), Duration::from_secs(10)).await.unwrap();
+    b.wait_verified(&a.peer_id(), Duration::from_secs(5))
+        .await
+        .expect("验证应通过（拒绝须来自 Pending 超时而非 auth）");
 
     let (mirror, _mirror_err) = spawn_mirror(b.clone(), dial_addr.clone(), "tcp", target_addr.clone()).await;
     let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mirror)).await.unwrap();
@@ -336,6 +371,9 @@ async fn service_acl_rejects_unknown_peer() {
             relay_role: true,
             allowed_peers: vec![b.peer_id()],
             key_file: Some(dir.join(format!("ed25519-a-{}.key", base))),
+            // auth 文件隔离（本测试验证 rendezvous ACL，不走口令验证路径）
+            allow_file: Some(dir.join(format!("allow-{}.toml", base + 1))),
+            auth: AuthConfig { tokens_file: Some(dir.join(format!("tokens-{}.toml", base + 1))) },
             ..NodeConfig::default()
         },
         None,
@@ -353,6 +391,8 @@ async fn service_acl_rejects_unknown_peer() {
             mdns: false,
             rendezvous: vec![format!("{a_addr}/p2p/{}", a.peer_id())],
             key_file: Some(dir.join(format!("ed25519-c-{}.key", base))),
+            allow_file: Some(dir.join("allow-c-acl.toml")),
+            auth: AuthConfig { tokens_file: Some(dir.join("tokens-c-acl.toml")) },
             ..NodeConfig::default()
         },
         None,
@@ -403,6 +443,9 @@ async fn tcp_forward_loopback_throughput() {
         }
     });
 
+    // 吞吐路径须先过口令验证（强制首协议，m1/m2 同口径）
+    let plaintext = issue_token(&dir, base + 1);
+
     let (b, _) =
         FabricNode::new(node_config(&dir, 0, 0), None, Registry::new()).unwrap();
     let (a, _) = FabricNode::new(
@@ -417,8 +460,13 @@ async fn tcp_forward_loopback_throughput() {
     .unwrap();
     let a_addr = wait_listen(&a).await;
     let dial_addr = format!("{a_addr}/p2p/{}", a.peer_id());
+    let a_short = fabric_node::short_id_of(&a.peer_id()).expect("A 短 id 派生");
+    b.add_credential(&a_short, &dial_addr, &plaintext, "m2-a");
     b.dial(&dial_addr).await.unwrap();
     b.wait_connected(&a.peer_id(), Duration::from_secs(10)).await.unwrap();
+    b.wait_verified(&a.peer_id(), Duration::from_secs(5))
+        .await
+        .expect("验证应通过（吞吐基线前先完成口令验证）");
 
     let (mirror, _mirror_err) = spawn_mirror(b.clone(), dial_addr.clone(), "tcp", target_addr.clone()).await;
     let client = tokio::net::TcpStream::connect(("127.0.0.1", mirror)).await.unwrap();

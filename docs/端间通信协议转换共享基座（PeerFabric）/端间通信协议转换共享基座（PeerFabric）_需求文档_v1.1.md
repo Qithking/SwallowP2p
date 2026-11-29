@@ -155,6 +155,10 @@ PeerFabric 此前仅有《开发方案》（PF v1.1，机制设计视角）与�
 | FR-CONN-08 | 双传输监听：QUIC（UDP）与 TCP 同时监听 | 默认均 4001；0 = 关闭对应传输 | 承袭 PF 4.4 / 4.5 |
 | FR-CONN-09 | 连接域参数全量可配置（fabric.toml 承载，键名与 PF 4.5 参数总表一致） | listen / discovery / relay / idle / retry 全覆盖 | 承袭 PF 4.5 |
 | FR-CONN-10 | relay 角色与准入：同一二进制运行 relay + rendezvous；预留限额与 PeerId 名单准入 | 单 Peer 预留 2h / 4Mbps，总预留 64 会话；allowed_peers 未配置时仅按配额（向后兼容）；流量快照每 60s 一条 JSON | 承袭 PF 4.4 |
+| FR-CONN-11 ★ | 短 id：PeerId 确定性摘要前 16 hex 字符（SHA-256(peer_id.to_bytes()) 前 8 字节 hex），人可读配置与防冒充前缀比对 | 配置目标短 id 与实际连接 PeerId 短 id 不匹配即拒连；信任依据仍是完整 PeerId + Noise 握手 | **新增**（PF v1.3 4.6.1；用户指令 2026-11-28"端对端连接过于复杂，需在现有基础上简化"） |
+| FR-CONN-12 ★ | id+口令连接认证：协议 /peercap/auth/1.0.0 强制首协议——连接建立后未验证前任何业务子流直接 CLOSE（TCP/QUIC 统一子流层覆盖）；验证失败立即断连整条连接；同一对端 5 次失败/分钟封禁 10 分钟（AUTH-001/002/003） | verified 为连接级内存状态（重连重新验证）；单向验证双向可用（出示对端口令后反向开子流直接可用）；所有入站连接统一要口令，relay/rendezvous 服务角色不受影响；属连接认证，资源授权仍归 Gate（FR-GATE 不变） | **新增**（PF v1.3 4.6.2/4.6.5） |
+| FR-CONN-13 ★ | 服务端凭据管理：口令盐+SHA-256 哈希落盘（tokens.toml，不存明文）；token create（--fixed / --ttl 默认 24h）/ list / revoke；临时口令过期或撤销 → grants 与 allow.toml 条目连带删除、verified 复位、存量连接断开 | 错误码 AUTH-001 口令错/未登记、AUTH-002 信封非法、AUTH-003 过频封禁；grants 表（grants.toml）记录授权来源（固定口令/临时口令/手工 allow） | **新增**（PF v1.3 4.6.3） |
+| FR-CONN-14 ★ | 发起端凭据与查询面：fabric peer add/list/rm 写 fabric.toml [[peer]]（id/addr/token/name）；tunnel open --token/--id 临时直传；dial 后持凭据自动发起 auth；fabric peers 与 status --json peers 数组（短 id/方向/经 relay/会话与字节/授权来源，读 runtime.json 运行态快照，stale 提示） | 口令验证通过 = 服务端自动登记 allow.toml 全协议条目（替代手工 allow add），协议级/目标级 ACL 仍按既有条目执行 | **新增**（PF v1.3 4.6.4/4.6.6） |
 
 ---
 
@@ -470,6 +474,10 @@ CI 构建矩阵覆盖五端目标 + linux-aarch64（服务端），每里程碑�
 | AC-M1-05 ★ | systemd unit 示例拉起 relay / serve | 拉起即用，网络依赖顺序与故障重启正确（FR-SRV-02） |
 | AC-M1-06 ★ | SIGTERM 优雅停机 | 停机时序完整执行，无残留监听 / TUN 接口 / 路由表项（FR-SRV-03） |
 | AC-M1-07 ★ | 五端 + linux-aarch64 交叉编译 CI | 构建矩阵全绿，产物冒烟通过（FR-PLAT-03） |
+| AC-M1-08 ★ | A 持正确口令连接 C，随后开业务子流；C 反向开子流 | 验证通过、allow.toml 自动登记、双向子流可用（FR-CONN-12/14；PF TC-F-AUTH-01/07） |
+| AC-M1-09 ★ | 错误口令 / 非法信封 / 未验证直开业务子流 / 5 次失败 / 短 id 不匹配 | 分别 AUTH-001/002 断连、业务子流被 CLOSE、AUTH-003 封禁 10min、拒连（FR-CONN-11/12；PF TC-F-AUTH-02~05/08） |
+| AC-M1-10 ★ | 临时口令过期或撤销后对端重连 | 验证拒绝，grants/allow/verified 连带撤销、存量连接断开（FR-CONN-13；PF TC-F-AUTH-06） |
+| AC-M1-11 ★ | fabric peers 与 status --json | 短 id/方向/经 relay/会话字节/授权来源齐全，stale 快照有提示（FR-CONN-14；PF TC-F-AUTH-09） |
 
 ### 14.2 M2（传输类转换器 + 准入强化 + 热加载）
 
@@ -557,7 +565,7 @@ CI 构建矩阵覆盖五端目标 + linux-aarch64（服务端），每里程碑�
 | -- | -- |
 | R1 / R2 / R3 基线 | 用户指令 2026-11-24（原文见 2.1）；PFRV v1.1 第 3 章（相容性核验零冲突） |
 | A3 基线（FR-BIND） | 用户指令 2026-11-23（原文见 2.1）；PC3 v1.1 2.5 A3 / FR-A3；PC4 v2.0 第 2.3 / 3 章 |
-| FR-CONN 全组 | PF v1.1 第 4 章（4.1 三级发现 / 4.2 回退链 / 4.3 状态机 / 4.4 relay 准入 / 4.5 参数总表） |
+| FR-CONN 全组 | PF v1.1 第 4 章（4.1 三级发现 / 4.2 回退链 / 4.3 状态机 / 4.4 relay 准入 / 4.5 参数总表）；FR-CONN-11~14 依据用户指令 2026-11-28（id+口令连接认证，PF v1.3 4.6） |
 | FR-SESS 全组 | PF v1.1 第 5 章 + 附录B（帧格式权威定义） |
 | FR-CONV 全组 | PF 第 6 章（6.1 trait / 6.2~6.10 转换器 / 6.11 标准四步；6.12 StreamCast 归 FR-CAST 组） |
 | FR-GATE 全组 | PF v1.1 第 7 章（7.1 Gate 挂钩 / 7.2 本地准入）；PC2 v2.2 附录F.3；PC4 v2.0 3.2 |
@@ -576,6 +584,7 @@ CI 构建矩阵覆盖五端目标 + linux-aarch64（服务端），每里程碑�
 
 | 版本 | 日期 | 变更说明 |
 | -- | -- | -- |
+| v1.1b | 2026-11-28 | id+口令连接认证增补（依用户指令 2026-11-28"端对端连接过于复杂，需在现有基础上简化"，三轮评审定稿）：FR-CONN-11~14——短 id（PeerId 确定性摘要 16 hex）/ 强制首协议认证（/peercap/auth/1.0.0，未验证拒业务子流，AUTH-001/002/003）/ 服务端凭据管理（哈希落盘、TTL 24h、过期撤销连带撤销 grants+allow+verified+断连）/ 发起端凭据与查询面（[[peer]] 目标表、token/peer/peers 命令、runtime.json 运行态快照）；AC-M1-08~11；机制权威 PF v1.3 4.6；与授权中立红线正交（连接认证 ≠ 资源授权，Gate 体系不变） |
 | v1.1a | 2026-11-27 | FR-CONV-10 TunIp 接口命名实现期澄清（M3 编码期发现并经用户确认）：`fabric-tun-<mesh_id 前 8>` 实际 19 字符超 Linux IFNAMSIZ 15 字符上限（创建必失败），且 macOS utun 接口名由内核分配不可自定义（命名约定识别残留失去落点）；修正为平台自适应——Linux/Windows `ftun-<mesh_id 前 10>`（恰 15 字符合规）、macOS 系统分配并本地记录映射；残留治理按 10.66.0.0/24 属主标记 + PID 状态文件识别；机制其余口径（稳定 IP 公式 / 网段 / MTU / boringtun / 权限）不变 |
 | v1.1 | 2026-11-26 | 屏幕共享增补（依用户指令 2026-11-26"屏幕共享纳入方案，要求要详细且适配相关参数，例如自适应屏幕等"，R4 基线入册）：新增第 11 章实时流域与屏幕共享——FR-CAST-01~06（基座 StreamCast 传输面：会话模型 / 双承载 / 反馈通道 / 档位对齐 / 撤销即断流 / 中继口径，机制权威 PF v1.2 6.12）+ FR-SCM-01~08（屏幕共享适配参数口径：五端采集矩阵 / 编码参数 / 五档自适应与滞回阈值 / 旋转重协商与观端自适应 / 反向控制 / 音频 / 隐私授权联动 / 多观众演进——实现属上层，授权语义归上层管线）；原 11~14 章顺延为 12~15 章；FR-PLAT-01 矩阵补 StreamCast 行；NFR 新增 NFR-PERF-05（延迟与自适应基线）、NFR-COMP-01 段位补 CAST-；AC 新增 AC-M3-05~07（自适应 / 手机投屏延迟 / 撤销断流）；术语表补 5 条；追踪矩阵与附录A 同步；关联文档版本引用升 PF v1.2 / PFA v1.1 / PFRV v1.2 |
 | v1.0 | 2026-11-24 | 初始发布（依用户指令 2026-11-24"端间通信协议转换共享基座---出一个专门的需求文档和架构文档"）：确立基座项目需求权威——R1 通用项目 / R2 全平台 / R3 Linux 服务端+CLI 需求基线验收化（FR-PLAT 全平台支持矩阵、FR-SRV 服务端形态七条、FR-CLI 命令口径统一）；PF v1.1 能力清单全量 FR 化（FR-CONN/SESS/CONV/GATE 四组 35 条，机制细节以 PF 为准）；Flutter 指令 A3 分解落 FR-BIND 七条（fabric_flutter 绑定包交付面，落 PFR-S3-01）；NFR 六类 17 条（含 FS- 段位补全落 PFR-S4-02）；AC 五组 27 条（新增 13 条：带★8 条 + AC-BIND 全组 5 条，A-PF-5 落点）；开放决策登记 D-REQ-01~03（对齐 A-PF-2/3/4）与需求追踪矩阵 |

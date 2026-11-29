@@ -39,10 +39,12 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pending 挂起轮询间隔（FR-GATE-04）
 const PENDING_POLL: Duration = Duration::from_millis(500);
 
-/// 运行时循环命令（Dial / Shutdown）
+/// 运行时循环命令（Dial / Shutdown / Disconnect）
 pub(crate) enum Command {
     Dial { addr: Multiaddr, resp: oneshot::Sender<Result<(), String>> },
     Shutdown { resp: oneshot::Sender<()> },
+    /// 强制断连（auth 验证失败 / 撤销连带，PF v1.3 4.6）
+    Disconnect { peer: String },
 }
 
 /// M1 联调 echo 转换器：登记进注册表使 echo 协议可达（FR-GATE-05）。
@@ -251,6 +253,12 @@ pub(crate) fn spawn_loop(
                         let r = swarm.dial(addr).map_err(|e| e.to_string());
                         let _ = resp.send(r);
                     }
+                    Some(Command::Disconnect { peer }) => {
+                        if let Ok(lp) = peer.parse::<libp2p::PeerId>() {
+                            let _ = swarm.disconnect_peer_id(lp);
+                            tracing::info!(%peer, "auth 失败/撤销连带，断连（PF v1.3 4.6）");
+                        }
+                    }
                 },
                 ev = swarm.select_next_some() => {
                     handle_swarm_event(ev, &node, &mut swarm, &event_tx, &mut offline_retry);
@@ -284,6 +292,11 @@ pub(crate) fn spawn_loop(
                         bytes_rx = st.total_bytes_rx,
                         "流量快照"
                     );
+                    // 过期连带撤销（PF v1.3 4.6.3）+ 运行态快照文件（4.6.6，M2 IPC 前过渡通道）
+                    for peer in node.auth.sweep_expired() {
+                        let _ = node.cmd_tx.send(Command::Disconnect { peer }).await;
+                    }
+                    write_runtime_snapshot(&node);
                 }
                 _ = renew.tick() => {
                     // rendezvous 租约续期（NFR-REL-02；地址变化重注册由 AddressChanged 承载，M2 完整化）
@@ -311,6 +324,35 @@ fn re_register_rendezvous(node: &Arc<FabricNode>, swarm: &mut Swarm<FabricBehavi
                 let _ = swarm.behaviour_mut().rendezvous.register(ns.clone(), rp, Some(ttl));
             }
         }
+    }
+}
+
+/// 运行态快照文件（PF v1.3 4.6.6：`~/.fabric/runtime.json`，M2 IPC 前的 fabric peers/status 查询通道）。
+/// 原子写（tmp → rename），失败仅记日志不中断事件循环。
+fn write_runtime_snapshot(node: &Arc<FabricNode>) {
+    let st = node.state();
+    let updated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = serde_json::json!({
+        "updated_at": updated_at,
+        "pid": std::process::id(),
+        "peer_id": st.peer_id,
+        "quic_port": st.quic_port,
+        "tcp_port": st.tcp_port,
+        "peers": node.peers_snapshot(),
+    });
+    let path = crate::config::NodeConfig::default_fabric_dir().join("runtime.json");
+    match serde_json::to_string_pretty(&payload) {
+        Ok(raw) => {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, raw).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                return;
+            }
+            tracing::warn!(path = %path.display(), "runtime.json 写入失败");
+        }
+        Err(e) => tracing::warn!(err = %e, "runtime.json 序列化失败"),
     }
 }
 
@@ -343,13 +385,27 @@ fn handle_swarm_event(
                 }
                 libp2p::core::ConnectedPoint::Listener { .. } => false,
             };
-            // 连接状态机（PF 4.3）：Handshaking → Connected（Noise + identify 完成事实）
-            node.set_conn(&peer_id.to_string(), ConnState::Connected);
+            // 连接方向（PF v1.3 4.6.6 查询面）+ 连接状态机（PF 4.3）：Handshaking → Connected
+            let direction = match &endpoint {
+                libp2p::core::ConnectedPoint::Dialer { .. } => crate::node::ConnDirection::Outbound,
+                libp2p::core::ConnectedPoint::Listener { .. } => crate::node::ConnDirection::Inbound,
+            };
+            node.set_conn(&peer_id.to_string(), ConnState::Connected, direction, via_relay);
             node.conn_established(via_relay);
             let _ = event_tx.try_send(NodeEvent::PeerConnected(PeerId::new(peer_id.to_string())));
+            // 出站自动口令验证（PF v1.3 4.6.4）：持有凭据即发起；失败断连
+            if direction == crate::node::ConnDirection::Outbound {
+                let n = node.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::auth::run_auth_client(&n, peer_id).await {
+                        tracing::warn!(peer = %peer_id, err = %e, "出站口令验证失败");
+                        let _ = n.cmd_tx.send(Command::Disconnect { peer: peer_id.to_string() }).await;
+                    }
+                });
+            }
         }
         SwarmEvent::ConnectionClosed { peer_id, endpoint, .. } => {
-            node.set_conn(&peer_id.to_string(), ConnState::Closed);
+            node.set_conn(&peer_id.to_string(), ConnState::Closed, crate::node::ConnDirection::Outbound, false);
             node.remove_conn(&peer_id.to_string());
             let via_relay = match &endpoint {
                 libp2p::core::ConnectedPoint::Dialer { address, .. } => {
@@ -358,6 +414,8 @@ fn handle_swarm_event(
                 libp2p::core::ConnectedPoint::Listener { .. } => false,
             };
             node.conn_closed(via_relay);
+            // verified 连接级状态：断连即复位，重连需重新验证（PF v1.3 4.6.2）
+            node.auth.verified.clear(&peer_id.to_string());
             let _ = event_tx.try_send(NodeEvent::PeerDisconnected(PeerId::new(peer_id.to_string())));
         }
         SwarmEvent::NewListenAddr { address, .. } => {
@@ -376,7 +434,7 @@ fn handle_swarm_event(
         }
         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
             if let Some(p) = peer_id {
-                node.set_conn(&p.to_string(), ConnState::Offline);
+                node.set_conn(&p.to_string(), ConnState::Offline, crate::node::ConnDirection::Outbound, false);
                 // Offline 重试调度（FR-CONN-07：retry_interval 30s 后按已知地址重拨）
                 let interval_secs = node.config().retry_interval_secs.max(1) as u64;
                 if let Some(addrs) = node.known_peers().get(&p.to_string()) {
@@ -525,6 +583,8 @@ pub(crate) fn spawn_accept(
     control: libp2p_stream::Control,
     event_tx: mpsc::Sender<NodeEvent>,
 ) {
+    // 强制首协议（PF v1.3 4.6.2）：AUTH 入站验证服务器，先于一切业务协议
+    spawn_auth_accept(node.clone(), control.clone());
     // echo 联调协议（无 op 信封）
     spawn_proto_accept(
         node.clone(),
@@ -539,6 +599,29 @@ pub(crate) fn spawn_accept(
             spawn_proto_accept(node.clone(), control.clone(), proto.to_string(), event_tx.clone(), true);
         }
     }
+}
+
+/// AUTH 协议入站接受循环（PF v1.3 4.6.2：每条连接先过口令验证，通过后自动登记授权）
+fn spawn_auth_accept(node: Arc<FabricNode>, mut control: libp2p_stream::Control) {
+    tokio::spawn(async move {
+        let protocol = match StreamProtocol::try_from_owned(crate::auth::AUTH_PROTO.to_string()) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let mut incoming = match control.accept(protocol) {
+            Ok(inc) => inc,
+            Err(e) => {
+                tracing::error!(err = %e, "auth 入站接受失败");
+                return;
+            }
+        };
+        while let Some((peer, stream)) = incoming.next().await {
+            let node = node.clone();
+            tokio::spawn(async move {
+                crate::auth::handle_auth_inbound(node, peer, stream).await;
+            });
+        }
+    });
 }
 
 fn spawn_proto_accept(
@@ -584,6 +667,15 @@ async fn session_entry(
 ) -> Result<(), FabricError> {
     let peer = PeerId::new(peer_lp.to_string());
     let mut io = SessionIo::new(Box::new(stream.compat()));
+
+    // 第零道防线（PF v1.3 4.6.2 强制首协议）：未通过口令验证的连接拒开业务子流
+    if !node.auth.verified.is_verified(&peer_lp.to_string()) {
+        tracing::info!(peer = %peer_lp, %proto, "未验证连接拒开业务子流（强制首协议）");
+        if let Ok(f) = Frame::close("auth required: 需先通过口令验证（PF v1.3 4.6）") {
+            let _ = io.writer.send(f).await;
+        }
+        return Ok(());
+    }
 
     // 第二道防线：传输类首帧 = META open 信封；未认证预算先于一切策略执行（FR-SESS-05）
     let mut params = String::new();
@@ -636,8 +728,19 @@ async fn session_entry(
 
     // 会话簿记 + converter open（open 返回即会话结束，PF 6.1）
     let sid = node.next_session_id();
+    let stats = Arc::new(SessionStats::default());
     let (close_tx, mut close_rx) = mpsc::channel::<()>(1);
-    node.register_session(sid, crate::node::SessionHandle { close_tx });
+    node.register_session(
+        sid,
+        crate::node::SessionHandle {
+            close_tx,
+            peer: peer.to_string(),
+            proto: proto.clone(),
+            direction: crate::node::ConnDirection::Inbound,
+            via_relay: node.peer_via_relay(&peer.to_string()),
+            stats: stats.clone(),
+        },
+    );
 
     let converter = node
         .convert
@@ -665,7 +768,7 @@ async fn session_entry(
         proto: proto.clone(),
         params: params.clone(),
         limits: Limits::default(),
-        stats: Arc::new(SessionStats::default()),
+        stats,
         on_violation: Some(on_violation),
     };
     let stats = ctx.stats.clone();
@@ -770,7 +873,30 @@ async fn recheck_loop(
 
 // ---------- 出站 echo 联调（AC-M1-01） ----------
 
-/// echo 客户端：拨号 → 等 Connected → 开子流 → 发 Data(EOM) → 收回显
+/// 出站会话登记（PF v1.3 4.6.6 查询面：fabric peers 可见出站会话与字节统计）。
+/// close_tx 仅为句柄占位（出站管道随子流结束自动退出，无外部强拆需求）。
+fn register_outbound_session(
+    node: &FabricNode,
+    peer: &str,
+    proto_full: &str,
+    stats: Arc<SessionStats>,
+) -> u64 {
+    let sid = node.next_session_id();
+    node.register_session(
+        sid,
+        crate::node::SessionHandle {
+            close_tx: mpsc::channel(1).0,
+            peer: peer.to_string(),
+            proto: proto_full.to_string(),
+            direction: crate::node::ConnDirection::Outbound,
+            via_relay: node.peer_via_relay(peer),
+            stats,
+        },
+    );
+    sid
+}
+
+/// echo 客户端：拨号 → 等 Connected → 等口令验证 → 开子流 → 发 Data(EOM) → 收回显
 pub(crate) async fn echo_once(
     node: &FabricNode,
     addr: &Multiaddr,
@@ -782,10 +908,18 @@ pub(crate) async fn echo_once(
         .to_string();
     node.dial(&addr.to_string()).await?;
     node.wait_connected(&peer, timeout).await?;
+    // 强制首协议（PF v1.3 4.6.4）：出站业务子流前置等待口令验证通过
+    node.wait_verified(&peer, timeout).await?;
 
     let peer_id: libp2p::PeerId = peer.parse().expect("peer 已校验");
     let stream = open_stream_with_retry(&node.control, peer_id, protos::ECHO, timeout).await?;
-    echo_exchange(stream, msg, timeout).await
+    let stats = Arc::new(SessionStats::default());
+    let sid = register_outbound_session(node, &peer, crate::behaviour::ECHO_PROTO, stats.clone());
+    let r = echo_exchange(stream, msg, timeout).await;
+    node.unregister_session(sid);
+    let (tx, rx) = stats.snapshot();
+    node.add_bytes(tx, rx);
+    r
 }
 
 /// echo 隧道管道（M1 `tunnel open` 最小集，FR-CLI-01）：本地 TCP ↔ echo 子流双向搬运。
@@ -801,9 +935,13 @@ pub(crate) async fn echo_pipe(
         .to_string();
     node.dial(&addr.to_string()).await?;
     node.wait_connected(&peer, timeout).await?;
+    // 强制首协议（PF v1.3 4.6.4）：出站业务子流前置等待口令验证通过
+    node.wait_verified(&peer, timeout).await?;
 
     let peer_id: libp2p::PeerId = peer.parse().expect("peer 已校验");
     let stream = open_stream_with_retry(&node.control, peer_id, protos::ECHO, timeout).await?;
+    let stats = Arc::new(SessionStats::default());
+    let sid = register_outbound_session(node, &peer, crate::behaviour::ECHO_PROTO, stats.clone());
 
     let (mut local_r, mut local_w) = local.into_split();
     let compat = stream.compat();
@@ -852,6 +990,9 @@ pub(crate) async fn echo_pipe(
     };
     // 任一方向结束即结束（会话随子流关闭）
     tokio::join!(up, down);
+    node.unregister_session(sid);
+    let (tx, rx) = stats.snapshot();
+    node.add_bytes(tx, rx);
     Ok(())
 }
 
@@ -939,6 +1080,8 @@ pub(crate) async fn open_transport_stream(
         .to_string();
     node.dial(&addr.to_string()).await?;
     node.wait_connected(&peer, timeout).await?;
+    // 强制首协议（PF v1.3 4.6.4）：出站业务子流前置等待口令验证通过
+    node.wait_verified(&peer, timeout).await?;
 
     let proto_full = full_proto(proto);
     let peer_id: libp2p::PeerId = peer.parse().expect("peer 已校验");
@@ -983,6 +1126,12 @@ pub(crate) async fn transport_stream_pipe(
 ) -> Result<(), FabricError> {
     let SessionIo { reader, mut writer } =
         open_transport_stream(node, addr, proto, target, timeout).await?;
+    // 出站会话登记 + 字节统计（PF v1.3 4.6.6 查询面）
+    let peer = extract_peer_id(addr)
+        .ok_or_else(|| FabricError::Config("地址须携带 /p2p/<PeerId> 段".into()))?
+        .to_string();
+    let stats = Arc::new(SessionStats::default());
+    let sid = register_outbound_session(node, &peer, &full_proto(proto), stats.clone());
     let (mut local_r, mut local_w) = local.into_split();
 
     // 上行：本地字节 → DATA 帧（payload ≤ 1 MiB，FR-SESS-02）
@@ -1025,6 +1174,9 @@ pub(crate) async fn transport_stream_pipe(
         let _ = local_w.shutdown().await;
     };
     tokio::join!(up, down);
+    node.unregister_session(sid);
+    let (tx, rx) = stats.snapshot();
+    node.add_bytes(tx, rx);
     Ok(())
 }
 
@@ -1039,6 +1191,12 @@ pub(crate) async fn transport_udp_pipe(
 ) -> Result<(), FabricError> {
     let SessionIo { mut reader, mut writer } =
         open_transport_stream(node, addr, "/peercap/udp/1.0.0", target, timeout).await?;
+    // 出站会话登记 + 字节统计（PF v1.3 4.6.6 查询面）
+    let peer = extract_peer_id(addr)
+        .ok_or_else(|| FabricError::Config("地址须携带 /p2p/<PeerId> 段".into()))?
+        .to_string();
+    let stats = Arc::new(SessionStats::default());
+    let sid = register_outbound_session(node, &peer, "/peercap/udp/1.0.0", stats.clone());
     let mut buf = vec![0u8; 64 * 1024];
     let mut last_sender: Option<SocketAddr> = None;
 
@@ -1068,5 +1226,8 @@ pub(crate) async fn transport_udp_pipe(
             },
         }
     }
+    node.unregister_session(sid);
+    let (tx, rx) = stats.snapshot();
+    node.add_bytes(tx, rx);
     Ok(())
 }

@@ -16,6 +16,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use fabric_convert::prelude::*;
 
+use crate::auth::{AuthAllowGate, AuthState};
 use crate::behaviour::ECHO_PROTO;
 use crate::config::NodeConfig;
 use crate::events::NodeEvent;
@@ -74,14 +75,55 @@ pub struct SharedState {
     pub listen_addrs: Vec<String>,
 }
 
-/// 对端连接记录：状态机（FR-CONN-07）
-pub(crate) struct PeerConn {
-    pub state: ConnState,
+/// 连接方向（fabric peers 查询面，PF v1.3 4.6.6）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnDirection {
+    /// 本端主动拨号
+    Outbound,
+    /// 对端连入
+    Inbound,
 }
 
-/// 活跃会话句柄（优雅停机 FR-SRV-03：逐会话发 CLOSE，超时 abort）
+/// 对端连接记录：状态机（FR-CONN-07）+ 方向 + 是否经 relay（v1.3 4.6.6）
+pub(crate) struct PeerConn {
+    pub state: ConnState,
+    pub direction: ConnDirection,
+    pub via_relay: bool,
+}
+
+/// 活跃会话句柄（优雅停机 FR-SRV-03：逐会话发 CLOSE，超时 abort）+ 查询元数据（v1.3 4.6.6）
 pub(crate) struct SessionHandle {
     pub(crate) close_tx: mpsc::Sender<()>,
+    pub(crate) peer: String,
+    pub(crate) proto: String,
+    pub(crate) direction: ConnDirection,
+    pub(crate) via_relay: bool,
+    pub(crate) stats: Arc<SessionStats>,
+}
+
+/// peers 查询面单会话视图（status --json / fabric peers）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionView {
+    pub proto: String,
+    /// out / in（出站/入站子流方向，PF v1.3 4.6.6）
+    pub direction: String,
+    /// 该会话所在连接是否经 relay
+    pub via_relay: bool,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+}
+
+/// peers 查询面单对端视图（PF v1.3 4.6.6：短 id / 方向 / 经 relay / 会话 / 授权来源）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PeerView {
+    pub short_id: String,
+    pub peer_id: String,
+    /// out / in
+    pub direction: String,
+    pub via_relay: bool,
+    pub sessions: Vec<SessionView>,
+    /// fixed-token / temp-token / manual；None = 未登记授权
+    pub grant: Option<String>,
 }
 
 /// 会话域组件包（fabric-node 装配时注入；调度器在 runtime 层）
@@ -101,12 +143,14 @@ pub struct FabricNode {
     known_peers: Arc<Mutex<HashMap<String, Vec<String>>>>,
     sessions: Arc<Mutex<HashMap<u64, SessionHandle>>>,
     session_seq: AtomicU64,
-    /// 运行时循环命令通道（Dial / Shutdown）
-    cmd_tx: mpsc::Sender<runtime::Command>,
+    /// 运行时循环命令通道（Dial / Shutdown / Disconnect；auth 模块断连复用）
+    pub(crate) cmd_tx: mpsc::Sender<runtime::Command>,
     /// 子流控制句柄（出站 open_stream；libp2p_stream 句柄可克隆）
     pub(crate) control: libp2p_stream::Control,
     /// 会话域组件（Gate / 注册表 / 预算 / 违规治理）
     pub(crate) convert: Arc<ConvertComponents>,
+    /// id+口令连接认证组件（PF v1.3 4.6）
+    pub(crate) auth: Arc<AuthState>,
 }
 
 impl FabricNode {
@@ -121,13 +165,15 @@ impl FabricNode {
         let lp_peer_id = keypair.public().to_peer_id();
         let peer_id = PeerId::new(lp_peer_id.to_string());
 
-        // 2. Gate：显式注入 > allow_file（FR-GATE-06）> 默认拒绝（FR-GATE-02）
+        // 2. auth 组件装配（PF v1.3 4.6：tokens/grants/allow 视图 + [[peer]] 目标表）
+        let auth = AuthState::new(&config, &lp_peer_id)
+            .map_err(|e| FabricError::Config(format!("auth 组件装配失败: {e}")))?;
+        auth.targets.load_config(&config.peers);
+
+        // 3. Gate：显式注入 > auth 管理的 allow 视图（FR-GATE-06；验证通过自动登记后立即生效）> 缺省空 allow（全拒，FR-GATE-02）
         let gate: Arc<dyn Gate> = match gate {
             Some(g) => g,
-            None => match &config.allow_file {
-                Some(p) => Arc::new(AllowFileGate::load(p)?),
-                None => Arc::new(DefaultDenyGate),
-            },
+            None => Arc::new(AuthAllowGate { auth: auth.clone() }),
         };
 
         // 3. 注册表：登记 M1 联调 echo 协议（未登记协议名的入站子流在网络层直接关闭，FR-GATE-05）
@@ -163,6 +209,7 @@ impl FabricNode {
                 registry,
                 budget: UnauthBudget::default(),
             }),
+            auth,
         });
 
         // 5. 事件循环 + 入站子流接受循环
@@ -271,12 +318,108 @@ impl FabricNode {
 
     // ---------- runtime 内部维护接口 ----------
 
-    pub(crate) fn set_conn(&self, peer: &str, st: ConnState) {
+    pub(crate) fn set_conn(&self, peer: &str, st: ConnState, direction: ConnDirection, via_relay: bool) {
         let mut peers = self.peers.lock().expect("poisoned");
         peers
             .entry(peer.to_string())
-            .and_modify(|pc| pc.state = st)
-            .or_insert_with(|| PeerConn { state: st });
+            .and_modify(|pc| {
+                pc.state = st;
+                pc.direction = direction;
+                pc.via_relay = via_relay;
+            })
+            .or_insert_with(|| PeerConn { state: st, direction, via_relay });
+    }
+
+    /// 出站凭据登记（tunnel open --token/--id 临时直传；[[peer]] 已由 config 载入）
+    pub fn add_credential(&self, short_id: &str, addr: &str, token: &str, name: &str) {
+        self.auth.targets.upsert(
+            short_id,
+            crate::auth::TargetEntry {
+                addr: addr.to_string(),
+                token: token.to_string(),
+                name: name.to_string(),
+            },
+        );
+    }
+
+    /// 等待对端口令验证通过（出站业务子流前置条件，PF v1.3 4.6.2）
+    pub async fn wait_verified(&self, peer: &str, timeout: Duration) -> Result<(), FabricError> {
+        self.auth
+            .verified
+            .wait(peer, timeout)
+            .await
+            .map_err(FabricError::NetUnreachable)
+    }
+
+    /// 对端是否已通过口令验证（PF v1.3 4.6.2 verified 连接级状态）
+    pub fn is_verified(&self, peer: &str) -> bool {
+        self.auth.verified.is_verified(peer)
+    }
+
+    /// 对端是否处于 auth 失败封禁窗口（PF v1.3 4.6.5，AUTH-003）
+    pub fn is_auth_banned(&self, peer: &str) -> bool {
+        self.auth.rate.is_banned(peer)
+    }
+
+    /// 手动触发过期口令连带撤销（grants→allow→verified；断连由运行时快照 tick 执行）。
+    /// 返回被撤销的对端 PeerId 列表（PF v1.3 4.6.3 过期连带撤销）。
+    pub fn sweep_expired_grants(&self) -> Vec<String> {
+        self.auth.sweep_expired()
+    }
+
+    pub(crate) fn peer_via_relay(&self, peer: &str) -> bool {
+        self.peers
+            .lock()
+            .expect("poisoned")
+            .get(peer)
+            .map(|pc| pc.via_relay)
+            .unwrap_or(false)
+    }
+
+    /// 运行态对端视图（fabric peers / status --json 数据源，PF v1.3 4.6.6）
+    pub fn peers_snapshot(&self) -> Vec<PeerView> {
+        let peers = self.peers.lock().expect("poisoned");
+        let sessions = self.sessions.lock().expect("poisoned");
+        let grants = self
+            .auth
+            .grants
+            .lock()
+            .expect("poisoned")
+            .active(&self.auth.tokens.lock().expect("poisoned"));
+        peers
+            .iter()
+            .map(|(peer, pc)| PeerView {
+                short_id: crate::auth::short_id_of(peer).unwrap_or_default(),
+                peer_id: peer.clone(),
+                direction: match pc.direction {
+                    ConnDirection::Outbound => "out".to_string(),
+                    ConnDirection::Inbound => "in".to_string(),
+                },
+                via_relay: pc.via_relay,
+                sessions: sessions
+                    .values()
+                    .filter(|h| h.peer == *peer)
+                    .map(|h| {
+                        let (bytes_tx, bytes_rx) = h.stats.snapshot();
+                        SessionView {
+                            proto: h.proto.clone(),
+                            direction: match h.direction {
+                                ConnDirection::Outbound => "out".to_string(),
+                                ConnDirection::Inbound => "in".to_string(),
+                            },
+                            via_relay: h.via_relay,
+                            bytes_tx,
+                            bytes_rx,
+                        }
+                    })
+                    .collect(),
+                grant: grants.get(peer).map(|(src, _, _)| match src {
+                    crate::auth::GrantSource::FixedToken => "fixed-token".to_string(),
+                    crate::auth::GrantSource::TempToken => "temp-token".to_string(),
+                    crate::auth::GrantSource::Manual => "manual".to_string(),
+                }),
+            })
+            .collect()
     }
 
     pub(crate) fn remove_conn(&self, peer: &str) {

@@ -5,7 +5,8 @@
 
 // 连接域（fabric-node）
 pub use fabric_node::{
-    identity_init, ConnState, FabricNode, FileConfig, NodeConfig, NodeEvent, SharedState,
+    identity_init, short_id_of, AuthSection, ConnState, FabricNode, FileConfig, NodeConfig,
+    NodeEvent, PeerSection, SharedState, TokenStore,
 };
 
 // 会话域 + 转换域（fabric-convert）

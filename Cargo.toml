@@ -44,6 +44,9 @@ libp2p-stream = "0.5.0-alpha"
 # 块流逐块校验（FR-CONV-07 / PF 6.7：BlockStream SHA-256）
 sha2 = "0.10"
 
+# 连接认证随机盐/口令（PF v1.3 4.6：auth）
+rand = "0.8"
+
 # 稳定虚拟 IP 哈希（FR-CONV-10 / PF 6.10：TunIp BLAKE3）
 blake3 = "1"
 

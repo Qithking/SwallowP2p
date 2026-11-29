@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use fabric::{
     AllowEntry, AllowFileGate, DefaultDenyGate, FabricNode, FileConfig, Gate, HttpGw, HttpGwConfig,
-    MqttGw, MqttGwConfig, NodeConfig, NodeEvent, Registry,
+    MqttGw, MqttGwConfig, NodeConfig, NodeEvent, PeerSection, Registry, TokenStore,
 };
 
 #[derive(Parser)]
@@ -28,6 +28,16 @@ enum Cmd {
     Id {
         #[command(subcommand)]
         op: IdOp,
+    },
+    /// 服务端口令管理（PF v1.3 4.6.3：签发/列出/撤销）
+    Token {
+        #[command(subcommand)]
+        op: TokenOp,
+    },
+    /// 持久目标表管理（PF v1.3 4.6.4：写入 fabric.toml [[peer]]）
+    Peer {
+        #[command(subcommand)]
+        op: PeerOp,
     },
     /// 列出可达对端（三级发现结果快照）
     Discover {
@@ -71,6 +81,8 @@ enum Cmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// 连接查询面（PF v1.3 4.6.6：读 serve 运行态快照，短 id/方向/relay/会话/授权）
+    Peers,
 }
 
 #[derive(Subcommand)]
@@ -79,6 +91,67 @@ enum IdOp {
     Init {
         #[arg(long)]
         key_file: Option<PathBuf>,
+    },
+}
+
+/// token 子命令（PF v1.3 4.6.3：服务端口令哈希落盘，明文仅签发时输出一次）
+#[derive(Subcommand)]
+enum TokenOp {
+    /// 签发口令（输出一次性明文口令，仅此一次；缺省临时口令 TTL 24h）
+    Create {
+        #[arg(long, default_value = "")]
+        name: String,
+        /// 固定口令（不过期；与 --ttl 互斥语义，fixed 优先）
+        #[arg(long)]
+        fixed: bool,
+        /// 临时口令有效期（如 24h / 30m / 纯数字秒；缺省 24h）
+        #[arg(long, default_value = "24h")]
+        ttl: String,
+        /// fabric.toml 路径（读 [auth].tokens_file；缺省 ~/.fabric/tokens.toml）
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 列出口令记录（不回显明文）
+    List {
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 撤销口令（服务端已授权对端将过期连带撤销并断连）
+    Revoke {
+        id: String,
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+}
+
+/// peer 子命令（PF v1.3 4.6.4：发起端持久目标表）
+#[derive(Subcommand)]
+enum PeerOp {
+    /// 登记目标对端（写入 fabric.toml [[peer]]；同短 id 覆盖更新）
+    Add {
+        /// 对端 multiaddr（须含 /p2p/ 段）
+        addr: String,
+        /// 目标短 id（16 hex；服务端 fabric id init 输出 ShortId）
+        #[arg(long)]
+        id: String,
+        /// 口令明文（服务端 fabric token create 输出）
+        #[arg(long)]
+        token: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 列出目标表
+    List {
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 移除目标（按短 id）
+    Rm {
+        id: String,
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
     },
 }
 
@@ -123,6 +196,15 @@ enum TunnelOp {
         /// 本端身份密钥（多实例时各自指定；缺省 ~/.fabric/ed25519.key）
         #[arg(long)]
         key_file: Option<PathBuf>,
+        /// 目标短 id（16 hex；与 --token 成对提供则临时直传凭据，不落盘，PF v1.3 4.6.4）
+        #[arg(long)]
+        id: Option<String>,
+        /// 口令明文（服务端 fabric token create 输出；一次性使用）
+        #[arg(long)]
+        token: Option<String>,
+        /// 配置文件路径（缺省读 [[peer]] 持久目标表作凭据来源，PF v1.3 4.6.4）
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
     },
 }
 
@@ -179,12 +261,19 @@ async fn main() -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("{e}"))
                 .context("id init 失败")?;
             println!("PeerId: {peer_id}");
+            // 短 id 透出（PF v1.3：查询面同时透出短 id 与完整 PeerId）
+            println!("ShortId: {}", fabric::short_id_of(&peer_id).unwrap_or_default());
             println!("KeyFile: {}", path.display());
         }
+        Cmd::Token { op } => token_op(op)?,
+        Cmd::Peer { op } => peer_op(op)?,
         Cmd::Discover { config, timeout } => discover(config, timeout).await?,
         Cmd::Allow { op } => allow(op)?,
-        Cmd::Tunnel { op: TunnelOp::Open { local_port, addr, proto, target, timeout, key_file } } => {
-            tunnel_open(local_port, &addr, &proto, &target, timeout, key_file).await?
+        Cmd::Tunnel {
+            op: TunnelOp::Open { local_port, addr, proto, target, timeout, key_file, id, token, config },
+        } => {
+            tunnel_open(local_port, &addr, &proto, &target, timeout, key_file, id, token, &config)
+                .await?
         }
         Cmd::Gw { op } => match op {
             GwOp::Http { base, allow, for_peers, config } => gw_http(&base, allow, &for_peers, &config).await?,
@@ -193,12 +282,126 @@ async fn main() -> Result<()> {
         Cmd::Serve { config } => serve(config, false).await?,
         Cmd::Relay { config } => serve(config, true).await?,
         Cmd::Status { json, config } => status(json, config)?,
+        Cmd::Peers => peers_cmd()?,
     }
     Ok(())
 }
 
 fn load_config(path: &PathBuf) -> Result<FileConfig> {
     FileConfig::load(path).map_err(|e| anyhow::anyhow!("{e}")).with_context(|| format!("读取 {}", path.display()))
+}
+
+/// 解析 tokens.toml 路径（PF v1.3 4.6.3）：config [auth].tokens_file > ~/.fabric/tokens.toml
+fn tokens_file_of(config: &PathBuf) -> Result<PathBuf> {
+    let fc = load_config(config)?;
+    Ok(fc
+        .auth
+        .tokens_file
+        .unwrap_or_else(|| NodeConfig::default_fabric_dir().join("tokens.toml")))
+}
+
+/// TTL 解析（PF 4.6.3 CLI 口径）：24h / 30m / 纯数字（秒）
+fn parse_ttl(s: &str) -> Result<u64> {
+    let secs = if let Some(h) = s.strip_suffix('h') {
+        h.parse::<u64>().map(|n| n * 3600)
+    } else if let Some(m) = s.strip_suffix('m') {
+        m.parse::<u64>().map(|n| n * 60)
+    } else {
+        s.parse::<u64>()
+    };
+    secs.with_context(|| format!("非法 ttl {s}（示例：24h / 30m / 86400）"))
+}
+
+/// 短 id 轻校验（16 hex；权威校验在 auth 模块短 id 比对）
+fn valid_short_id(id: &str) -> bool {
+    id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// token 子命令实现（PF v1.3 4.6.3）
+fn token_op(op: TokenOp) -> Result<()> {
+    match op {
+        TokenOp::Create { name, fixed, ttl, config } => {
+            let ttl_secs = parse_ttl(&ttl)?;
+            let path = tokens_file_of(&config)?;
+            let mut store = TokenStore::load(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let (rec, plaintext) = store
+                .create(&name, fixed, ttl_secs, None)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("口令已签发：id={}", rec.id);
+            println!("明文口令（仅此一次，妥善保存）：{plaintext}");
+            if fixed {
+                println!("类型：固定口令（不过期）");
+            } else {
+                println!("类型：临时口令，expires_at={}", rec.expires_at);
+            }
+        }
+        TokenOp::List { config } => {
+            let path = tokens_file_of(&config)?;
+            let store = TokenStore::load(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let list = store.list();
+            if list.is_empty() {
+                println!("无口令记录（{}）", path.display());
+            } else {
+                for t in list {
+                    let exp = if t.fixed || t.expires_at == 0 {
+                        "永久".to_string()
+                    } else {
+                        format!("{}", t.expires_at)
+                    };
+                    println!("id={} name={} fixed={} expires_at={exp}", t.id, t.name, t.fixed);
+                }
+            }
+        }
+        TokenOp::Revoke { id, config } => {
+            let path = tokens_file_of(&config)?;
+            let mut store = TokenStore::load(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let removed = store.revoke(&id).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if removed {
+                println!("已撤销口令 {id}（服务端已授权对端将过期连带撤销并断连）");
+            } else {
+                println!("口令 {id} 不存在");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// peer 子命令实现（PF v1.3 4.6.4：fabric.toml [[peer]] 持久目标表）
+fn peer_op(op: PeerOp) -> Result<()> {
+    match op {
+        PeerOp::Add { addr, id, token, name, config } => {
+            if !valid_short_id(&id) {
+                bail!("--id 须为 16 位十六进制短 id（服务端 fabric id init 输出 ShortId）");
+            }
+            let mut fc = load_config(&config)?;
+            fc.peer.retain(|p| p.id != id); // 同短 id 覆盖更新（幂等登记）
+            fc.peer.push(PeerSection { id: id.clone(), addr: addr.clone(), token, name });
+            fc.save(&config).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("已写入 {}：id={id} addr={addr}", config.display());
+        }
+        PeerOp::List { config } => {
+            let fc = load_config(&config)?;
+            if fc.peer.is_empty() {
+                println!("目标表为空（fabric peer add 登记）");
+            } else {
+                for p in &fc.peer {
+                    println!("id={} name={} addr={}", p.id, p.name, p.addr);
+                }
+            }
+        }
+        PeerOp::Rm { id, config } => {
+            let mut fc = load_config(&config)?;
+            let before = fc.peer.len();
+            fc.peer.retain(|p| p.id != id);
+            if fc.peer.len() == before {
+                println!("目标 {id} 不存在");
+                return Ok(());
+            }
+            fc.save(&config).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("已移除目标 {id}");
+        }
+    }
+    Ok(())
 }
 
 /// 三级发现快照（PF 4.1）：启动节点 → 等待发现 → 打印 known peers
@@ -275,6 +478,9 @@ async fn tunnel_open(
     target: &str,
     timeout_secs: u64,
     key_file: Option<PathBuf>,
+    id: Option<String>,
+    token: Option<String>,
+    config: &PathBuf,
 ) -> Result<()> {
     init_tracing();
     match proto {
@@ -286,13 +492,36 @@ async fn tunnel_open(
         }
         other => bail!("不支持的协议 {other}（echo/tcp/udp/uds/serial）"),
     }
-    // 隧道客户端只发起出站连接，无需监听端口（端口 0 = 关闭传输，FR-CONN-08）
-    let cfg = NodeConfig { key_file, quic_port: 0, tcp_port: 0, ..NodeConfig::default() };
+    // [[peer]] 持久目标表接线（PF v1.3 4.6.4）：fabric.toml 存在则读入（凭据/身份/发现参数
+    // 一并生效），缺失时回退纯临时凭据形态；隧道客户端强制关闭监听传输（FR-CONN-08）
+    let mut cfg = if config.exists() {
+        load_config(config)?.to_node_config()
+    } else {
+        NodeConfig::default()
+    };
+    cfg.quic_port = 0;
+    cfg.tcp_port = 0;
+    if let Some(k) = key_file {
+        cfg.key_file = Some(k);
+    }
     let (node, _events) = FabricNode::new(cfg, None, Registry::builtin())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     println!("本端 PeerId: {}", node.peer_id());
     let timeout = Duration::from_secs(timeout_secs);
     let addr = addr.to_string();
+
+    // 临时凭据直传（PF v1.3 4.6.4：--token/--id 成对提供，仅本进程内存登记，不落盘）
+    match (&id, &token) {
+        (Some(i), Some(t)) => {
+            if !valid_short_id(i) {
+                bail!("--id 须为 16 位十六进制短 id（服务端 fabric id init 输出 ShortId）");
+            }
+            node.add_credential(i, &addr, t, "tunnel-open");
+            println!("已登记临时凭据：目标短 id {i}");
+        }
+        (None, None) => {}
+        _ => bail!("--token 与 --id 须成对提供"),
+    }
 
     if proto == "udp" {
         // UDP 数据报镜像：本地 UDP 端口 ↔ UdpSession 子流（PF 6.3）
@@ -590,6 +819,96 @@ async fn wait_sigterm() {
     std::future::pending::<()>().await;
 }
 
+/// runtime.json 快照结构（PF v1.3 4.6.6：serve 进程原子写的运行态查询通道）
+#[derive(serde::Deserialize)]
+struct RuntimeSnapshot {
+    updated_at: u64,
+    pid: u32,
+    #[serde(default)]
+    peers: Vec<PeerRuntimeView>,
+}
+
+/// peers 查询面单对端视图（与 fabric-node PeerView 字段一致）
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PeerRuntimeView {
+    short_id: String,
+    peer_id: String,
+    direction: String,
+    via_relay: bool,
+    #[serde(default)]
+    sessions: Vec<SessionRuntimeView>,
+    #[serde(default)]
+    grant: Option<String>,
+}
+
+/// peers 查询面单会话视图
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionRuntimeView {
+    proto: String,
+    direction: String,
+    #[allow(dead_code)]
+    via_relay: bool,
+    bytes_tx: u64,
+    bytes_rx: u64,
+}
+
+/// 读取 serve 写出的运行态快照（不存在/损坏返回 None）
+fn runtime_snapshot() -> Option<RuntimeSnapshot> {
+    let path = NodeConfig::default_fabric_dir().join("runtime.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// pid 存活检查（Unix kill -0；M2 IPC 前的最小 stale 判定）
+fn pid_alive(pid: u32) -> bool {
+    use std::process::{Command, Stdio};
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// fabric peers（PF v1.3 4.6.6）：短 id/方向/relay/会话/授权来源，stale 提示
+fn peers_cmd() -> Result<()> {
+    let path = NodeConfig::default_fabric_dir().join("runtime.json");
+    let rt = runtime_snapshot()
+        .with_context(|| format!("无运行态快照（{}）；服务端未运行（fabric serve）", path.display()))?;
+    // stale 判定：pid 不存在 / updated_at 超 3 个快照周期（SNAPSHOT_SECS=60）
+    let mut stale: Vec<String> = Vec::new();
+    if !pid_alive(rt.pid) {
+        stale.push(format!("pid={} 不存在", rt.pid));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if rt.updated_at > 0 && now.saturating_sub(rt.updated_at) > 180 {
+        stale.push(format!("updated_at 距今 {}s", now - rt.updated_at));
+    }
+    if !stale.is_empty() {
+        println!("注意：快照可能过期 —— {}", stale.join("；"));
+    }
+    println!("serve pid={} updated_at={} peers={}", rt.pid, rt.updated_at, rt.peers.len());
+    for p in &rt.peers {
+        println!(
+            "  {}  {}  dir={} relay={} grant={}",
+            p.short_id,
+            p.peer_id,
+            p.direction,
+            if p.via_relay { "yes" } else { "no" },
+            p.grant.as_deref().unwrap_or("未登记授权")
+        );
+        for s in &p.sessions {
+            println!("      {} dir={} tx={}B rx={}B", s.proto, s.direction, s.bytes_tx, s.bytes_rx);
+        }
+    }
+    Ok(())
+}
+
 /// status（FR-SRV-05 最小口径）：本地身份与配置快照；--json 供探活
 fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
     let key_file = NodeConfig::default_key_file();
@@ -607,21 +926,26 @@ fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
         None => (4001, 4001, true, false),
     };
     if json {
-        // status --json（FR-SRV-05 探活口径；M1 本地快照，运行时水位随服务端 IPC M2 扩展）
-        println!(
-            "{{\"peer_id\":\"{}\",\"quic_port\":{},\"tcp_port\":{},\"mdns\":{},\"relay_role\":{},\"version\":\"{}\"}}",
-            peer_id.as_deref().unwrap_or_default(),
-            quic_port,
-            tcp_port,
-            mdns,
-            relay_role,
-            fabric::VERSION,
-        );
+        // status --json（FR-SRV-05 探活 + PF v1.3 4.6.6 peers 数组：runtime.json 合并）
+        let peers = runtime_snapshot().map(|rt| rt.peers).unwrap_or_default();
+        let obj = serde_json::json!({
+            "peer_id": peer_id.as_deref().unwrap_or_default(),
+            "quic_port": quic_port,
+            "tcp_port": tcp_port,
+            "mdns": mdns,
+            "relay_role": relay_role,
+            "version": fabric::VERSION,
+            "peers": peers,
+        });
+        println!("{obj}");
     } else {
         println!("version     : {}", fabric::VERSION);
         println!("peer_id     : {}", peer_id.as_deref().unwrap_or("（未初始化，运行 fabric id init）"));
         println!("listen      : quic={quic_port} tcp={tcp_port} mdns={mdns} relay={relay_role}");
         println!("key_file    : {}", key_file.display());
+        if let Some(rt) = runtime_snapshot() {
+            println!("serve       : pid={} peers={} updated_at={}", rt.pid, rt.peers.len(), rt.updated_at);
+        }
     }
     Ok(())
 }

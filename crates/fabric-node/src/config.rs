@@ -37,6 +37,18 @@ pub struct NodeConfig {
     pub allow_file: Option<PathBuf>,
     /// relay + rendezvous 服务角色（PF 4.4：`fabric relay run` / fabric.toml [relay] role=true）
     pub relay_role: bool,
+    /// id+口令连接认证（PF v1.3 4.6：服务端凭据路径等）
+    pub auth: AuthConfig,
+    /// 持久目标表（[[peer]]：短 id + 地址 + 口令；PF v1.3 4.6.4，FileConfig.peer 透传）
+    pub peers: Vec<PeerSection>,
+}
+
+/// [auth] 段（PF v1.3 4.6.3；None 路径 = ~/.fabric/ 缺省布局）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthConfig {
+    /// 口令哈希存储；None = `~/.fabric/tokens.toml`（grants.toml 同目录）
+    pub tokens_file: Option<PathBuf>,
 }
 
 impl Default for NodeConfig {
@@ -56,6 +68,8 @@ impl Default for NodeConfig {
             allowed_peers: Vec::new(),
             allow_file: None,
             relay_role: false,
+            auth: AuthConfig::default(),
+            peers: Vec::new(),
         }
     }
 }
@@ -63,8 +77,21 @@ impl Default for NodeConfig {
 impl NodeConfig {
     /// 默认身份密钥路径 `~/.fabric/ed25519.key`
     pub fn default_key_file() -> PathBuf {
+        Self::default_fabric_dir().join("ed25519.key")
+    }
+
+    /// `~/.fabric`（缺省凭据/授权/运行态目录）
+    pub fn default_fabric_dir() -> PathBuf {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        Path::new(&home).join(".fabric").join("ed25519.key")
+        Path::new(&home).join(".fabric")
+    }
+
+    /// 口令存储路径（缺省 `~/.fabric/tokens.toml`）
+    pub fn tokens_file(&self) -> PathBuf {
+        self.auth
+            .tokens_file
+            .clone()
+            .unwrap_or_else(|| Self::default_fabric_dir().join("tokens.toml"))
     }
 }
 
@@ -81,6 +108,10 @@ pub struct FileConfig {
     pub relay: RelaySection,
     /// 共享面：远程端口镜像（[[tunnel]]；M1 仅 echo 联调，TcpForward M2 交付）
     pub tunnel: Vec<TunnelSection>,
+    /// id+口令连接认证（[auth]；PF v1.3 4.6.3）
+    pub auth: AuthSection,
+    /// 持久目标表（[[peer]]：短 id + 地址 + 口令；PF v1.3 4.6.4）
+    pub peer: Vec<PeerSection>,
 }
 
 /// [[tunnel]] 节（PFA 4.2；M1 支持 proto="echo" 联调隧道）
@@ -159,6 +190,34 @@ pub struct RelaySection {
     pub role: bool,
 }
 
+/// [auth] 节（PF v1.3 4.6.3）
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthSection {
+    /// 口令哈希存储路径；缺省 `~/.fabric/tokens.toml`
+    pub tokens_file: Option<PathBuf>,
+}
+
+/// [[peer]] 持久目标表条目（PF v1.3 4.6.4：`fabric peer add` 写入）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerSection {
+    /// 目标短 id（16 hex；防冒充前缀比对键）
+    pub id: String,
+    /// 目标 multiaddr（须含 /p2p/ 段）
+    pub addr: String,
+    /// 口令明文（发起端持有；服务端只存哈希）
+    pub token: String,
+    /// 备注名
+    pub name: String,
+}
+
+impl Default for PeerSection {
+    fn default() -> Self {
+        Self { id: String::new(), addr: String::new(), token: String::new(), name: String::new() }
+    }
+}
+
 impl FileConfig {
     /// 解析 fabric.toml；文件不存在时返回默认配置（开发/联调友好）
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
@@ -182,8 +241,16 @@ impl FileConfig {
             dht: self.discovery.dht,
             allow_file: self.gate.allow_file.clone(),
             relay_role: self.relay.role,
+            auth: AuthConfig { tokens_file: self.auth.tokens_file.clone() },
+            peers: self.peer.clone(),
             ..NodeConfig::default()
         }
+    }
+
+    /// 写回 fabric.toml（peer add / peer rm 持久化目标表）
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let s = toml::to_string_pretty(self).map_err(|e| format!("fabric.toml 序列化失败: {e}"))?;
+        std::fs::write(path, s).map_err(|e| format!("fabric.toml 写入失败: {e}"))
     }
 }
 
@@ -232,5 +299,53 @@ role = true
         let nc = cfg.to_node_config();
         assert_eq!(nc.quic_port, 4001);
         assert!(nc.mdns);
+    }
+
+    #[test]
+    fn auth_and_peer_sections() {
+        let dir = std::env::temp_dir().join(format!("fabric-cfg-auth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("fabric.toml");
+        let raw = r#"
+[auth]
+tokens_file = "/tmp/my-tokens.toml"
+
+[[peer]]
+id = "a1b2c3d4e5f60708"
+addr = "/ip4/192.168.1.5/udp/4001/quic-v1/p2p/12D3KooWTest"
+token = "secret-token"
+name = "家里NAS"
+"#;
+        std::fs::write(&p, raw).unwrap();
+        let cfg = FileConfig::load(&p).unwrap();
+        assert_eq!(cfg.auth.tokens_file.as_deref(), Some(Path::new("/tmp/my-tokens.toml")));
+        assert_eq!(cfg.peer.len(), 1);
+        assert_eq!(cfg.peer[0].id, "a1b2c3d4e5f60708");
+        assert_eq!(cfg.peer[0].name, "家里NAS");
+        let nc = cfg.to_node_config();
+        assert_eq!(nc.tokens_file(), PathBuf::from("/tmp/my-tokens.toml"));
+        // 缺省 tokens 路径
+        let nc2 = FileConfig::default().to_node_config();
+        assert!(nc2.tokens_file().ends_with(".fabric/tokens.toml"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn peer_add_save_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("fabric-cfg-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("fabric.toml");
+        let mut cfg = FileConfig::default();
+        cfg.peer.push(PeerSection {
+            id: "0123abcdabcd0123".into(),
+            addr: "/ip4/10.0.0.2/tcp/4001/p2p/12D3KooWX".into(),
+            token: "t".into(),
+            name: "n".into(),
+        });
+        cfg.save(&p).unwrap();
+        let back = FileConfig::load(&p).unwrap();
+        assert_eq!(back.peer.len(), 1);
+        assert_eq!(back.peer[0].id, "0123abcdabcd0123");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

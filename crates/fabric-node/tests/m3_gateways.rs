@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fabric_convert::prelude::*;
-use fabric_node::{ConnState, FabricNode, NodeConfig};
+use fabric_node::{AuthConfig, ConnState, FabricNode, NodeConfig, TokenStore};
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -54,15 +54,26 @@ fn base_port(offset: u16) -> u16 {
     46000u16 + ((std::process::id() % 300) as u16) * 12 + offset
 }
 
-/// 节点配置（m1/m2 口径：loopback + mdns 关闭 + 临时密钥）
+/// 节点配置（m1/m2 口径：loopback + mdns 关闭 + 临时密钥；auth 文件隔离进临时目录）
 fn node_config(dir: &std::path::Path, quic: u16, tcp: u16) -> NodeConfig {
     NodeConfig {
         quic_port: quic,
         tcp_port: tcp,
         mdns: false,
         key_file: Some(dir.join(format!("m3-{quic}-{tcp}.key"))),
+        allow_file: Some(dir.join(format!("allow-{tcp}.toml"))),
+        auth: AuthConfig { tokens_file: Some(dir.join(format!("tokens-{tcp}.toml"))) },
         ..Default::default()
     }
+}
+
+/// A 端预签发服务端口令（PF v1.3 4.6.3：必须先于节点装配，明文仅此一次）
+fn issue_token(dir: &std::path::Path, tcp_port: u16) -> String {
+    let tokens_file = dir.join(format!("tokens-{tcp_port}.toml"));
+    let mut tokens = TokenStore::load(&tokens_file).expect("token 库加载");
+    let (_rec, plaintext) = tokens.create("m3-it", false, 3600, None).expect("签发口令");
+    drop(tokens);
+    plaintext
 }
 
 /// 等待监听地址就绪，返回首个监听 multiaddr（m1/m2 口径）
@@ -160,6 +171,9 @@ async fn httpapi_end_to_end() {
     let base = base_port(0);
     let upstream_port = spawn_http_upstream().await;
 
+    // A 端预签发服务端口令（先于节点装配，强制首协议凭据来源）
+    let plaintext = issue_token(&dir, base + 1);
+
     // 消费端 B 先建：提供端 Gate 需要 B 的 PeerId（m2 同口径）
     let (b, _b_events) = FabricNode::new(node_config(&dir, 0, 0), None, Registry::new())
         .expect("消费端节点创建失败");
@@ -185,9 +199,11 @@ async fn httpapi_end_to_end() {
     )
     .expect("提供端节点创建失败");
 
-    // 建链（m1/m2 同口径：wait_listen → /p2p/<PeerId> 拼接 → dial → wait_connected）
+    // 建链（m1/m2 同口径：wait_listen → /p2p/<PeerId> 拼接 → 凭据登记 → dial → wait_connected）
     let a_addr = wait_listen(&a).await;
     let dial_addr = format!("{a_addr}/p2p/{}", a.peer_id());
+    let a_short = fabric_node::short_id_of(&a.peer_id()).expect("A 短 id 派生");
+    b.add_credential(&a_short, &dial_addr, &plaintext, "m3-a");
     b.dial(&dial_addr).await.expect("消费端拨号失败");
     b.wait_connected(&a.peer_id(), Duration::from_secs(10)).await.expect("连接未建立");
     assert_eq!(b.peer_state(&a.peer_id()), Some(ConnState::Connected), "连接态须为 Connected");
@@ -420,6 +436,9 @@ async fn mqtt_end_to_end() {
     let base = base_port(2);
     let (broker_port, seen) = spawn_fake_broker().await;
 
+    // A 端预签发服务端口令（先于节点装配，强制首协议凭据来源）
+    let plaintext = issue_token(&dir, base + 1);
+
     // 消费端 B 先建
     let (b, _b_events) = FabricNode::new(node_config(&dir, 0, 0), None, Registry::new())
         .expect("消费端节点创建失败");
@@ -446,6 +465,8 @@ async fn mqtt_end_to_end() {
     // 建链
     let a_addr = wait_listen(&a).await;
     let dial_addr = format!("{a_addr}/p2p/{}", a.peer_id());
+    let a_short = fabric_node::short_id_of(&a.peer_id()).expect("A 短 id 派生");
+    b.add_credential(&a_short, &dial_addr, &plaintext, "m3-a");
     b.dial(&dial_addr).await.expect("消费端拨号失败");
     b.wait_connected(&a.peer_id(), Duration::from_secs(10)).await.expect("连接未建立");
     assert_eq!(b.peer_state(&a.peer_id()), Some(ConnState::Connected), "连接态须为 Connected");
@@ -520,6 +541,9 @@ async fn cast_end_to_end() {
     let dir = temp_dir("cast");
     let base = base_port(4);
 
+    // A 端预签发服务端口令（先于节点装配，强制首协议凭据来源）
+    let plaintext = issue_token(&dir, base + 1);
+
     // 消费端 B 先建
     let (b, _b_events) = FabricNode::new(node_config(&dir, 0, 0), None, Registry::new())
         .expect("消费端节点创建失败");
@@ -545,6 +569,8 @@ async fn cast_end_to_end() {
     // 建链
     let a_addr = wait_listen(&a).await;
     let dial_addr = format!("{a_addr}/p2p/{}", a.peer_id());
+    let a_short = fabric_node::short_id_of(&a.peer_id()).expect("A 短 id 派生");
+    b.add_credential(&a_short, &dial_addr, &plaintext, "m3-a");
     b.dial(&dial_addr).await.expect("消费端拨号失败");
     b.wait_connected(&a.peer_id(), Duration::from_secs(10)).await.expect("连接未建立");
     assert_eq!(b.peer_state(&a.peer_id()), Some(ConnState::Connected), "连接态须为 Connected");
