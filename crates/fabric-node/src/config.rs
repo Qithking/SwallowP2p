@@ -242,10 +242,31 @@ impl FileConfig {
     }
 
     /// 写回 fabric.toml（peer add / peer rm 持久化目标表）
+    ///
+    /// [[peer]] 段含口令明文：落盘后收紧为 0600（敏感凭据不对外可读）
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref();
         let s = toml::to_string_pretty(self).map_err(|e| format!("fabric.toml 序列化失败: {e}"))?;
-        std::fs::write(path, s).map_err(|e| format!("fabric.toml 写入失败: {e}"))
+        std::fs::write(path, s).map_err(|e| format!("fabric.toml 写入失败: {e}"))?;
+        restrict_sensitive_permissions(path);
+        Ok(())
     }
+}
+
+/// 敏感凭据落盘收口（口令/授权/身份密钥文件共用）：Unix 下收紧为 0600。
+/// 非 Unix 平台无 POSIX 权限位，跳过（依赖目录隔离）。
+pub(crate) fn restrict_sensitive_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perm = meta.permissions();
+            perm.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, perm);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 #[cfg(test)]
@@ -340,6 +361,13 @@ name = "家里NAS"
         let back = FileConfig::load(&p).unwrap();
         assert_eq!(back.peer.len(), 1);
         assert_eq!(back.peer[0].id, "0123abcdabcd0123");
+        // [[peer]] 含口令明文：落盘后须收紧为 0600（审计 LOW 修复）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "含口令的 fabric.toml 须为 0600，实际 {mode:o}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

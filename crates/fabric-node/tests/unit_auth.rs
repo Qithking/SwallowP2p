@@ -130,6 +130,27 @@ fn grant_upsert_updates_expiry_in_place() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 口令凭据落盘权限：tokens.toml / grants.toml 写入后收紧为 0600（审计 LOW 修复）
+#[test]
+fn credential_files_written_owner_only() {
+    let dir = temp_dir("cred-perm");
+    let tpath = dir.join("tokens.toml");
+    let gpath = dir.join("grants.toml");
+    let mut tokens = TokenStore::load(&tpath).unwrap();
+    let (tk, _) = tokens.create("t", false, 3600, Some("tk-perm".into())).unwrap();
+    let mut grants = GrantStore::load(&gpath).unwrap();
+    grants.upsert("peerA", &tk.id, 9_999_999_999, false).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmode = std::fs::metadata(&tpath).unwrap().permissions().mode() & 0o777;
+        let gmode = std::fs::metadata(&gpath).unwrap().permissions().mode() & 0o777;
+        assert_eq!(tmode, 0o600, "tokens.toml 须为 0600，实际 {tmode:o}");
+        assert_eq!(gmode, 0o600, "grants.toml 须为 0600，实际 {gmode:o}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 非法 grants.toml 显式报错
 #[test]
 fn grant_store_rejects_malformed_file() {

@@ -607,7 +607,8 @@ impl FabricNode {
 }
 
 /// 身份密钥：加载或首次生成（PFA 4.2；Ed25519 protobuf 编码落盘）
-fn load_or_create_key(cfg: &NodeConfig) -> Result<identity::Keypair, FabricError> {    let path = cfg
+fn load_or_create_key(cfg: &NodeConfig) -> Result<identity::Keypair, FabricError> {
+    let path = cfg
         .key_file
         .clone()
         .unwrap_or_else(NodeConfig::default_key_file);
@@ -624,6 +625,8 @@ fn load_or_create_key(cfg: &NodeConfig) -> Result<identity::Keypair, FabricError
             .to_protobuf_encoding()
             .map_err(|e| FabricError::Config(format!("密钥编码失败: {e}")))?;
         std::fs::write(&path, bytes)?;
+        // 身份私钥落盘收紧为 0600（敏感凭据不对外可读）
+        crate::config::restrict_sensitive_permissions(&path);
         tracing::info!(key_file = %path.display(), "已生成新身份密钥");
         Ok(kp)
     }

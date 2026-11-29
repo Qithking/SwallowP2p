@@ -190,7 +190,9 @@ impl TokenStore {
         }
         let s = toml::to_string_pretty(&TokenFile { token: self.tokens.clone() })
             .map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, s).map_err(|e| format!("tokens.toml 写入失败: {e}"))
+        std::fs::write(&self.path, s).map_err(|e| format!("tokens.toml 写入失败: {e}"))?;
+        crate::config::restrict_sensitive_permissions(&self.path);
+        Ok(())
     }
 }
 
@@ -302,7 +304,9 @@ impl GrantStore {
         }
         let s = toml::to_string_pretty(&GrantFile { grant: self.grants.clone() })
             .map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, s).map_err(|e| format!("grants.toml 写入失败: {e}"))
+        std::fs::write(&self.path, s).map_err(|e| format!("grants.toml 写入失败: {e}"))?;
+        crate::config::restrict_sensitive_permissions(&self.path);
+        Ok(())
     }
 }
 

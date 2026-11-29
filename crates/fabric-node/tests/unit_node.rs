@@ -42,6 +42,13 @@ fn identity_init_creates_then_reuses() {
     let first = identity_init(&key).expect("首启生成");
     assert!(!first.is_empty());
     assert!(key.exists(), "密钥须落盘");
+    // 身份私钥落盘收紧为 0600（审计 LOW 修复）
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "身份私钥须为 0600，实际 {mode:o}");
+    }
     let second = identity_init(&key).expect("二次加载");
     assert_eq!(first, second, "同一密钥文件须派生同一 PeerId（幂等）");
     let _ = std::fs::remove_dir_all(&dir);

@@ -252,7 +252,22 @@ pub(crate) fn spawn_loop(
                         break;
                     }
                     Some(Command::Dial { addr, resp }) => {
-                        let r = swarm.dial(addr).map_err(|e| e.to_string());
+                        // 幂等拨号（稳定性修复）：对端已连接或连接在建（Dialing/Handshaking/Connected）
+                        // 时跳过重复拨号——否则每次出站会话都新建一条连接且旧连接不关，
+                        // 长期运行连接泄漏，并发场景下活跃连接被杀（churn 测试实证）。
+                        let in_flight = extract_peer_id(&addr)
+                            .and_then(|p| node.peer_state(&p.to_string()))
+                            .is_some_and(|s| {
+                                matches!(
+                                    s,
+                                    ConnState::Dialing | ConnState::Handshaking | ConnState::Connected
+                                )
+                            });
+                        let r = if in_flight {
+                            Ok(())
+                        } else {
+                            swarm.dial(addr).map_err(|e| e.to_string())
+                        };
                         let _ = resp.send(r);
                     }
                     Some(Command::Disconnect { peer }) => {
