@@ -217,8 +217,6 @@ where
 /// 会话计数 guard：并发会话上限（PF 6.2 默认 2）
 pub(crate) struct SessionGuard {
     count: Arc<std::sync::atomic::AtomicUsize>,
-    max: usize,
-    seg: &'static str,
 }
 
 impl SessionGuard {
@@ -233,15 +231,13 @@ impl SessionGuard {
             count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             return Err(FabricError::Config(format!("{seg}-001 会话超限（并发上限 {max}）")));
         }
-        Ok(Self { count: count.clone(), max, seg })
+        Ok(Self { count: count.clone() })
     }
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        let _ = self.max;
-        let _ = self.seg;
     }
 }
 
@@ -315,7 +311,3 @@ pub(crate) fn min_packet_interval(pps: u32) -> Duration {
     Duration::from_secs_f64(1.0 / (pps.max(1) as f64))
 }
 
-#[allow(dead_code)] // 供各转换器统一引用
-pub(crate) fn now() -> Instant {
-    Instant::now()
-}

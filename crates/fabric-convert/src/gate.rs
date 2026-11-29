@@ -7,9 +7,6 @@ use std::time::Duration;
 
 use crate::peer::PeerId;
 
-/// Pending 挂起默认超时（FR-GATE-04：超时即 Deny）
-pub const PENDING_TIMEOUT: Duration = Duration::from_secs(60);
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamRequest {
     /// 对端身份（Noise 握手已验证的 PeerId）

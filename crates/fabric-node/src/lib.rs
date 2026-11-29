@@ -11,11 +11,7 @@ pub mod events;
 pub mod node;
 pub mod runtime;
 
-pub use auth::{
-    short_id_of, AuthRequest, AuthResponse, AuthState, AuthAllowGate, GrantRecord, GrantSource,
-    GrantStore, RateLimiter, TargetEntry, TargetStore, TokenRecord, TokenStore, VerifiedSet,
-    AUTH_ERR_BAD_ENVELOPE, AUTH_ERR_BAD_TOKEN, AUTH_ERR_RATE_LIMITED, AUTH_PROTO,
-};
+pub use auth::{short_id_of, GrantStore, TargetEntry, TokenStore};
 
 pub use behaviour::protos;
 pub use config::{AuthConfig, AuthSection, FileConfig, NodeConfig, PeerSection};

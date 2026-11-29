@@ -376,7 +376,6 @@ pub async fn recv_file<W>(
     io: SessionIo,
     mut sink: W,
     store: Arc<dyn ResumeStore>,
-    _cfg: BlockStreamConfig,
     stats: Arc<crate::converter::SessionStats>,
     abort: Option<Arc<Notify>>,
 ) -> Result<(Begin, W), FabricError>
@@ -557,7 +556,6 @@ mod tests {
             SessionIo::new(Box::new(b)),
             Vec::new(),
             store.clone(),
-            BlockStreamConfig::default(),
             Arc::new(SessionStats::default()),
             None,
         ));
@@ -596,7 +594,6 @@ mod tests {
             SessionIo::new(Box::new(b)),
             Vec::new(),
             store.clone(),
-            cfg.clone(),
             recv_stats.clone(),
             None,
         )
@@ -703,7 +700,6 @@ mod tests {
             SessionIo::new(Box::new(b2)),
             sink,
             store.clone(),
-            cfg.clone(),
             Arc::new(SessionStats::default()),
             None,
         )
@@ -722,14 +718,12 @@ mod tests {
         let source = sample(BLOCK_SIZE);
         let key = ResumeKey::new("job-2", "a.bin").unwrap();
         let store = Arc::new(InMemoryResumeStore::default());
-        let cfg = BlockStreamConfig::default();
         let (a, b) = duplex(1 << 20);
         let mut sio = SessionIo::new(Box::new(a));
         let recv = tokio::spawn(recv_file(
             SessionIo::new(Box::new(b)),
             Vec::new(),
             store.clone(),
-            cfg.clone(),
             Arc::new(SessionStats::default()),
             None,
         ));
@@ -746,14 +740,12 @@ mod tests {
         let source = sample(4096);
         let key = ResumeKey::new("job-3", "a.bin").unwrap();
         let store = Arc::new(InMemoryResumeStore::default());
-        let cfg = BlockStreamConfig::default();
         let (a, b) = duplex(1 << 20);
         let mut sio = SessionIo::new(Box::new(a));
         let recv = tokio::spawn(recv_file(
             SessionIo::new(Box::new(b)),
             Vec::new(),
             store.clone(),
-            cfg.clone(),
             Arc::new(SessionStats::default()),
             None,
         ));
@@ -896,7 +888,6 @@ mod tests {
             SessionIo::new(Box::new(b)),
             Vec::new(),
             store.clone(),
-            cfg.clone(),
             Arc::new(SessionStats::default()),
             None,
         )

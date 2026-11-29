@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use fabric::{
     AllowEntry, AllowFileGate, DefaultDenyGate, FabricNode, FileConfig, Gate, HttpGw, HttpGwConfig,
-    MqttGw, MqttGwConfig, NodeConfig, NodeEvent, PeerSection, Registry, TokenStore,
+    MqttGw, MqttGwConfig, NodeConfig, NodeEvent, PeerSection, PeerView, Registry, TokenStore,
 };
 
 #[derive(Parser)]
@@ -555,65 +555,144 @@ async fn tunnel_open(
         _ => bail!("--token 与 --id 须成对提供"),
     }
 
+    // 镜像循环与 serve 的 [[tunnel]] 拉起共用（mirror_tunnel）：udp 数据报镜像 + 字节流
+    // accept 镜像逻辑同构，仅交互形态差异经 MirrorStyle 注入，两处日志/停机语义如实保留
+    mirror_tunnel(node, local_port, &via, proto, target, timeout, MirrorStyle::Interactive).await
+}
+
+/// 隧道镜像调用形态（差异注入点）：tunnel open 交互形态 vs serve [[tunnel]] 守护形态
+#[derive(Clone, Copy, PartialEq)]
+enum MirrorStyle {
+    /// tunnel open：println 就绪提示、Ctrl-C 优雅停机、管道结束日志带 peer_addr
+    Interactive,
+    /// serve：tracing 就绪日志、无独立停机（外层统一）、连接进入 debug 日志
+    Daemon,
+}
+
+/// 隧道镜像共用骨架（FR-CLI-01 tunnel open / serve [[tunnel]]）：udp 走数据报镜像
+/// （UdpSession 子流 + 失败 1s 重试，PF 6.3），其余走本地 TCP accept 分派
+/// echo_pipe/tunnel_pipe。bind 失败：Interactive 返回 Err（CLI 报错退出），
+/// Daemon 记 error 后结束该隧道任务（serve 原语义，恒返回 Ok）
+async fn mirror_tunnel(
+    node: Arc<FabricNode>,
+    local_port: u16,
+    addr: &str,
+    proto: &str,
+    target: &str,
+    timeout: Duration,
+    style: MirrorStyle,
+) -> Result<()> {
     if proto == "udp" {
         // UDP 数据报镜像：本地 UDP 端口 ↔ UdpSession 子流（PF 6.3）
-        let sock = tokio::net::UdpSocket::bind(("127.0.0.1", local_port))
-            .await
-            .with_context(|| format!("镜像监听 127.0.0.1:{local_port}/udp 失败"))?;
-        let sock = Arc::new(sock);
-        println!("镜像监听 127.0.0.1:{local_port}/udp ⇄ {via}（target={target}；Ctrl-C 停止）");
+        let sock = match tokio::net::UdpSocket::bind(("127.0.0.1", local_port)).await {
+            Ok(s) => Arc::new(s),
+            Err(e) => match style {
+                MirrorStyle::Interactive => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("镜像监听 127.0.0.1:{local_port}/udp 失败")));
+                }
+                MirrorStyle::Daemon => {
+                    tracing::error!(port = local_port, err = %e, "tunnel UDP 镜像监听失败");
+                    return Ok(());
+                }
+            },
+        };
+        match style {
+            MirrorStyle::Interactive => {
+                println!("镜像监听 127.0.0.1:{local_port}/udp ⇄ {addr}（target={target}；Ctrl-C 停止）");
+            }
+            MirrorStyle::Daemon => {
+                tracing::info!(port = local_port, target = %target, "tunnel udp 就绪");
+            }
+        }
         loop {
+            // Interactive 形态独有 Ctrl-C 优雅停机；Daemon 形态由 serve 外层统一停机
+            if style == MirrorStyle::Interactive {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = node.shutdown().await;
+                        println!("已优雅停机，exit 0");
+                        return Ok(());
+                    }
+                    r = node.udp_tunnel_pipe(addr, target, sock.clone(), timeout) => {
+                        if let Err(e) = r {
+                            tracing::warn!(err = %e, "udp tunnel 管道结束，重试中");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+            } else if let Err(e) = node.udp_tunnel_pipe(addr, target, sock.clone(), timeout).await {
+                tracing::warn!(err = %e, "udp tunnel 管道结束，重试中");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+
+    // 字节流镜像（echo/tcp/uds/serial）：本地 TCP 端口 ↔ 子流
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", local_port)).await {
+        Ok(l) => l,
+        Err(e) => match style {
+            MirrorStyle::Interactive => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("镜像监听 127.0.0.1:{local_port} 失败")));
+            }
+            MirrorStyle::Daemon => {
+                tracing::error!(port = local_port, err = %e, "tunnel 镜像监听失败");
+                return Ok(());
+            }
+        },
+    };
+    match style {
+        MirrorStyle::Interactive => {
+            println!("镜像监听 127.0.0.1:{local_port} ⇄ {addr}（proto={proto} target={target}；Ctrl-C 停止）");
+        }
+        MirrorStyle::Daemon => {
+            tracing::info!(proto = %proto, port = local_port, target = %target, "tunnel 就绪");
+        }
+    }
+    loop {
+        let accepted = if style == MirrorStyle::Interactive {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
                     let _ = node.shutdown().await;
                     println!("已优雅停机，exit 0");
                     return Ok(());
                 }
-                r = node.udp_tunnel_pipe(&via, target, sock.clone(), timeout) => {
-                    if let Err(e) = r {
-                        tracing::warn!(err = %e, "udp tunnel 管道结束，重试中");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                a = listener.accept() => a,
+            }
+        } else {
+            listener.accept().await
+        };
+        match accepted {
+            Ok((sock, peer_addr)) => {
+                let node = node.clone();
+                let addr = addr.to_string();
+                let proto = proto.to_string();
+                let target = target.to_string();
+                tokio::spawn(async move {
+                    // Daemon 形态独有连接进入 debug 日志（serve 原语义）
+                    if style == MirrorStyle::Daemon {
+                        tracing::debug!(%peer_addr, "tunnel 连接进入");
                     }
-                }
-            }
-        }
-    }
-
-    // 字节流镜像（echo/tcp/uds/serial）：本地 TCP 端口 ↔ 子流
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
-        .await
-        .with_context(|| format!("镜像监听 127.0.0.1:{local_port} 失败"))?;
-    println!("镜像监听 127.0.0.1:{local_port} ⇄ {via}（proto={proto} target={target}；Ctrl-C 停止）");
-    let proto = proto.to_string();
-    let target = target.to_string();
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                let _ = node.shutdown().await;
-                println!("已优雅停机，exit 0");
-                return Ok(());
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((sock, peer_addr)) => {
-                        let node = node.clone();
-                        let via = via.clone();
-                        let proto = proto.clone();
-                        let target = target.clone();
-                        tokio::spawn(async move {
-                            let r = if proto == "echo" {
-                                node.echo_pipe(&via, sock, timeout).await
-                            } else {
-                                node.tunnel_pipe(&via, &proto, &target, sock, timeout).await
-                            };
-                            if let Err(e) = r {
+                    let r = if proto == "echo" {
+                        node.echo_pipe(&addr, sock, timeout).await
+                    } else {
+                        node.tunnel_pipe(&addr, &proto, &target, sock, timeout).await
+                    };
+                    if let Err(e) = r {
+                        // Interactive 形态管道结束日志带 peer_addr（tunnel open 原语义）
+                        match style {
+                            MirrorStyle::Interactive => {
                                 tracing::warn!(%peer_addr, err = %e, "tunnel 管道结束");
                             }
-                        });
+                            MirrorStyle::Daemon => {
+                                tracing::warn!(err = %e, "tunnel 管道结束");
+                            }
+                        }
                     }
-                    Err(e) => tracing::warn!(err = %e, "tunnel accept 失败"),
-                }
+                });
             }
+            Err(e) => tracing::warn!(err = %e, "tunnel accept 失败"),
         }
     }
 }
@@ -769,56 +848,18 @@ async fn serve(config: PathBuf, force_relay: bool) -> Result<()> {
         let t_proto = t.proto.clone();
         let t_target = t.target.clone();
         tokio::spawn(async move {
-            if t_proto == "udp" {
-                let sock = match tokio::net::UdpSocket::bind(("127.0.0.1", local_port)).await {
-                    Ok(s) => Arc::new(s),
-                    Err(e) => {
-                        tracing::error!(port = local_port, err = %e, "tunnel UDP 镜像监听失败");
-                        return;
-                    }
-                };
-                tracing::info!(port = local_port, target = %t_target, "tunnel udp 就绪");
-                loop {
-                    if let Err(e) = node2
-                        .udp_tunnel_pipe(&t_addr, &t_target, sock.clone(), Duration::from_secs(20))
-                        .await
-                    {
-                        tracing::warn!(err = %e, "udp tunnel 管道结束，重试中");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
-                // 不可达
-            }
-            let listener = match tokio::net::TcpListener::bind(("127.0.0.1", local_port)).await {
-                Ok(l) => l,
-                Err(e) => {
-                    tracing::error!(port = local_port, err = %e, "tunnel 镜像监听失败");
-                    return;
-                }
-            };
-            tracing::info!(proto = %t_proto, port = local_port, target = %t_target, "tunnel 就绪");
-            loop {
-                match listener.accept().await {
-                    Ok((sock, peer_addr)) => {
-                        let node = node2.clone();
-                        let addr = t_addr.clone();
-                        let proto = t_proto.clone();
-                        let target = t_target.clone();
-                        tokio::spawn(async move {
-                            tracing::debug!(%peer_addr, "tunnel 连接进入");
-                            let r = if proto == "echo" {
-                                node.echo_pipe(&addr, sock, Duration::from_secs(20)).await
-                            } else {
-                                node.tunnel_pipe(&addr, &proto, &target, sock, Duration::from_secs(20)).await
-                            };
-                            if let Err(e) = r {
-                                tracing::warn!(err = %e, "tunnel 管道结束");
-                            }
-                        });
-                    }
-                    Err(e) => tracing::warn!(err = %e, "tunnel accept 失败"),
-                }
-            }
+            // 守护形态复用 tunnel open 的镜像骨架：bind 失败内部记 error 后结束本任务，
+            // 恒返回 Ok（与原 spawn 内 return 语义一致）
+            let _ = mirror_tunnel(
+                node2,
+                local_port,
+                &t_addr,
+                &t_proto,
+                &t_target,
+                Duration::from_secs(20),
+                MirrorStyle::Daemon,
+            )
+            .await;
         });
         println!(
             "tunnel {}：127.0.0.1:{} ⇄ {}（target={}）",
@@ -859,44 +900,22 @@ async fn wait_sigterm() {
     std::future::pending::<()>().await;
 }
 
-/// runtime.json 快照结构（PF v1.3 4.6.6：serve 进程原子写的运行态查询通道）
-#[derive(serde::Deserialize)]
-struct RuntimeSnapshot {
-    updated_at: u64,
-    pid: u32,
-    #[serde(default)]
-    peers: Vec<PeerRuntimeView>,
-}
-
-/// peers 查询面单对端视图（与 fabric-node PeerView 字段一致）
-#[derive(serde::Serialize, serde::Deserialize)]
-struct PeerRuntimeView {
-    short_id: String,
-    peer_id: String,
-    direction: String,
-    via_relay: bool,
-    #[serde(default)]
-    sessions: Vec<SessionRuntimeView>,
-    #[serde(default)]
-    grant: Option<String>,
-}
-
-/// peers 查询面单会话视图
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SessionRuntimeView {
-    proto: String,
-    direction: String,
-    #[allow(dead_code)]
-    via_relay: bool,
-    bytes_tx: u64,
-    bytes_rx: u64,
-}
-
-/// 读取 serve 写出的运行态快照（不存在/损坏返回 None）
-fn runtime_snapshot() -> Option<RuntimeSnapshot> {
+/// 读取 serve 写出的运行态快照（不存在/损坏返回 None）：返回（updated_at, pid, peers）。
+/// peers 查询面视图直接复用 fabric-node 的 PeerView/SessionView（PF v1.3 4.6.6），
+/// 不再维护 cli 侧镜像结构体
+fn runtime_snapshot() -> Option<(u64, u32, Vec<PeerView>)> {
+    // 快照顶层壳：仅承载元信息反序列化；peers 数组即 fabric-node PeerView 的序列化形状
+    #[derive(serde::Deserialize)]
+    struct Snap {
+        updated_at: u64,
+        pid: u32,
+        #[serde(default)]
+        peers: Vec<PeerView>,
+    }
     let path = NodeConfig::default_fabric_dir().join("runtime.json");
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let snap: Snap = serde_json::from_str(&raw).ok()?;
+    Some((snap.updated_at, snap.pid, snap.peers))
 }
 
 /// pid 存活检查（Unix kill -0；M2 IPC 前的最小 stale 判定）
@@ -915,25 +934,25 @@ fn pid_alive(pid: u32) -> bool {
 /// fabric peers（PF v1.3 4.6.6）：短 id/方向/relay/会话/授权来源，stale 提示
 fn peers_cmd() -> Result<()> {
     let path = NodeConfig::default_fabric_dir().join("runtime.json");
-    let rt = runtime_snapshot()
+    let (updated_at, pid, peers) = runtime_snapshot()
         .with_context(|| format!("无运行态快照（{}）；服务端未运行（fabric serve）", path.display()))?;
     // stale 判定：pid 不存在 / updated_at 超 3 个快照周期（SNAPSHOT_SECS=60）
     let mut stale: Vec<String> = Vec::new();
-    if !pid_alive(rt.pid) {
-        stale.push(format!("pid={} 不存在", rt.pid));
+    if !pid_alive(pid) {
+        stale.push(format!("pid={} 不存在", pid));
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if rt.updated_at > 0 && now.saturating_sub(rt.updated_at) > 180 {
-        stale.push(format!("updated_at 距今 {}s", now - rt.updated_at));
+    if updated_at > 0 && now.saturating_sub(updated_at) > 180 {
+        stale.push(format!("updated_at 距今 {}s", now - updated_at));
     }
     if !stale.is_empty() {
         println!("注意：快照可能过期 —— {}", stale.join("；"));
     }
-    println!("serve pid={} updated_at={} peers={}", rt.pid, rt.updated_at, rt.peers.len());
-    for p in &rt.peers {
+    println!("serve pid={} updated_at={} peers={}", pid, updated_at, peers.len());
+    for p in &peers {
         println!(
             "  {}  {}  dir={} relay={} grant={}",
             p.short_id,
@@ -963,11 +982,44 @@ fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
             let n = f.to_node_config();
             (n.quic_port, n.tcp_port, n.mdns, n.relay_role)
         }
-        None => (4001, 4001, true, false),
+        None => {
+            // 无 fabric.toml 时与缺省口径同源（NodeConfig::default：4001/4001/mDNS 开/relay 关），
+            // 避免硬编码与 fabric-node 默认值漂移
+            let d = NodeConfig::default();
+            (d.quic_port, d.tcp_port, d.mdns, d.relay_role)
+        }
     };
     if json {
-        // status --json（FR-SRV-05 探活 + PF v1.3 4.6.6 peers 数组：runtime.json 合并）
-        let peers = runtime_snapshot().map(|rt| rt.peers).unwrap_or_default();
+        // status --json（FR-SRV-05 探活 + PF v1.3 4.6.6 peers 数组：runtime.json 合并）。
+        // fabric-node PeerView 的会话对象比重构前 cli 镜像多会话级 via_relay 键；探活
+        // JSON 形状保持既有口径（不含该键），故在此逐键重建剥离
+        let peers: Vec<serde_json::Value> = runtime_snapshot()
+            .map(|(_, _, ps)| {
+                ps.iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "short_id": p.short_id,
+                            "peer_id": p.peer_id,
+                            "direction": p.direction,
+                            "via_relay": p.via_relay,
+                            "sessions": p
+                                .sessions
+                                .iter()
+                                .map(|s| {
+                                    serde_json::json!({
+                                        "proto": s.proto,
+                                        "direction": s.direction,
+                                        "bytes_tx": s.bytes_tx,
+                                        "bytes_rx": s.bytes_rx,
+                                    })
+                                })
+                                .collect::<Vec<_>>(),
+                            "grant": p.grant,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let obj = serde_json::json!({
             "peer_id": peer_id.as_deref().unwrap_or_default(),
             "quic_port": quic_port,
@@ -983,8 +1035,8 @@ fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
         println!("peer_id     : {}", peer_id.as_deref().unwrap_or("（未初始化，运行 fabric id init）"));
         println!("listen      : quic={quic_port} tcp={tcp_port} mdns={mdns} relay={relay_role}");
         println!("key_file    : {}", key_file.display());
-        if let Some(rt) = runtime_snapshot() {
-            println!("serve       : pid={} peers={} updated_at={}", rt.pid, rt.peers.len(), rt.updated_at);
+        if let Some((updated_at, pid, peers)) = runtime_snapshot() {
+            println!("serve       : pid={} peers={} updated_at={}", pid, peers.len(), updated_at);
         }
     }
     Ok(())

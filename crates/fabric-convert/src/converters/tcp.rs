@@ -94,11 +94,9 @@ impl Converter for TcpForward {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::converter::{Registry, SessionStats};
-    use crate::converters::OpenRequest;
+    use crate::converter::SessionStats;
     use crate::frame::FrameCodec;
     use futures::{SinkExt, StreamExt};
-    use std::sync::atomic::AtomicU64;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn ctx(params: &str) -> SessionCtx {
@@ -180,9 +178,6 @@ mod tests {
             .unwrap();
         drop(writer);
         let _ = handle.await;
-        let _ = Registry::new();
-        let _ = OpenRequest::open("x");
-        let _ = AtomicU64::new(0);
     }
 
     /// 占位 IO（白名单失败时 open 不会使用 IO）

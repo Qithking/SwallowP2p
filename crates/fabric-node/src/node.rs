@@ -101,8 +101,8 @@ pub(crate) struct SessionHandle {
     pub(crate) stats: Arc<SessionStats>,
 }
 
-/// peers 查询面单会话视图（status --json / fabric peers）
-#[derive(Debug, Clone, serde::Serialize)]
+/// peers 查询面单会话视图（status --json / fabric peers；cli 反序列化 runtime.json 复用，故补 Deserialize）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionView {
     pub proto: String,
     /// out / in（出站/入站子流方向，PF v1.3 4.6.6）
@@ -113,8 +113,9 @@ pub struct SessionView {
     pub bytes_rx: u64,
 }
 
-/// peers 查询面单对端视图（PF v1.3 4.6.6：短 id / 方向 / 经 relay / 会话 / 授权来源）
-#[derive(Debug, Clone, serde::Serialize)]
+/// peers 查询面单对端视图（PF v1.3 4.6.6：短 id / 方向 / 经 relay / 会话 / 授权来源；
+/// cli 反序列化 runtime.json 复用，故补 Deserialize）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PeerView {
     pub short_id: String,
     pub peer_id: String,
@@ -122,7 +123,7 @@ pub struct PeerView {
     pub direction: String,
     pub via_relay: bool,
     pub sessions: Vec<SessionView>,
-    /// fixed-token / temp-token / manual；None = 未登记授权
+    /// fixed-token / temp-token；None = 未登记授权
     pub grant: Option<String>,
 }
 
@@ -416,7 +417,6 @@ impl FabricNode {
                 grant: grants.get(peer).map(|(src, _, _)| match src {
                     crate::auth::GrantSource::FixedToken => "fixed-token".to_string(),
                     crate::auth::GrantSource::TempToken => "temp-token".to_string(),
-                    crate::auth::GrantSource::Manual => "manual".to_string(),
                 }),
             })
             .collect()
@@ -566,16 +566,6 @@ impl FabricNode {
             .map_err(|e| FabricError::Config(format!("multiaddr 解析失败: {e}")))?;
         runtime::transport_udp_pipe(self, &addr, target, local, timeout).await
     }
-
-    /// Gate 三必问（FR-GATE-01）：基座只问，答案由注入的 Gate 决定
-    pub fn admit(&self, req: &StreamRequest) -> GateDecision {
-        self.convert.gate.admit(req)
-    }
-
-    /// 未注册协议名的入站子流在网络层直接关闭（FR-GATE-05 第二道防线）
-    pub fn proto_registered(&self, proto: &str) -> bool {
-        self.convert.registry.contains(proto)
-    }
 }
 
 /// 身份密钥：加载或首次生成（PFA 4.2；Ed25519 protobuf 编码落盘）
@@ -609,64 +599,9 @@ pub fn identity_init(key_file: &std::path::Path) -> Result<String, FabricError> 
     Ok(kp.public().to_peer_id().to_string())
 }
 
-/// 入站子流准入判定（四道防线串行，FR-GATE-05 / FR-SESS-05）：
-/// 未登记协议名 → 网络层直接关闭；未过 Gate → 不产生任何本机出站连接。
-pub fn inbound_admission(convert: &ConvertComponents, req: &StreamRequest) -> GateDecision {
-    if !convert.registry.contains(&req.proto) {
-        return GateDecision::Deny {
-            reason: format!("未登记协议名 {}（FR-GATE-05：未知协议不可达）", req.proto),
-        };
-    }
-    convert.gate.admit(req)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-
-    fn components() -> ConvertComponents {
-        ConvertComponents {
-            gate: Arc::new(DefaultDenyGate),
-            registry: Registry::new(),
-            budget: UnauthBudget::default(),
-        }
-    }
-
-    #[test]
-    fn unregistered_proto_closed_at_network_layer() {
-        let c = components();
-        let req = StreamRequest::subflow(PeerId::new("12D3KooWPeer"), "/unknown/proto/1.0.0");
-        let d = inbound_admission(&c, &req);
-        assert!(matches!(d, GateDecision::Deny { .. }));
-    }
-
-    #[test]
-    fn registered_proto_but_no_gate_allow_still_denied() {
-        let mut c = components();
-        struct Echo;
-        #[async_trait::async_trait]
-        impl fabric_convert::converter::Converter for Echo {
-            fn proto(&self) -> &str {
-                "/peercap/echo/1.0.0"
-            }
-            fn describe(&self) -> String {
-                "echo".into()
-            }
-            async fn open(
-                &self,
-                _ctx: fabric_convert::converter::SessionCtx,
-                _io: fabric_convert::converter::SessionIo,
-            ) -> Result<(), FabricError> {
-                Ok(())
-            }
-            fn abort(&self, _session_id: &str) {}
-        }
-        c.registry.register(Arc::new(Echo)).unwrap();
-        let req = StreamRequest::subflow(PeerId::new("12D3KooWPeer"), "/peercap/echo/1.0.0");
-        // 已登记 + 默认 Gate 全拒（第一道防线）
-        assert!(matches!(inbound_admission(&c, &req), GateDecision::Deny { .. }));
-    }
 
     #[test]
     fn lan_first_insert_orders_lan_before_public() {

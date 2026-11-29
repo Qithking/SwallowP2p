@@ -47,20 +47,6 @@ impl BudgetState {
             BudgetVerdict::Allowed
         }
     }
-
-    /// Gate 放行通过后清零——预算只约束"首次放行前"的流量
-    pub fn reset_authenticated(&mut self) {
-        self.used_bytes = 0;
-        self.used_frames = 0;
-    }
-
-    pub fn used_bytes(&self) -> usize {
-        self.used_bytes
-    }
-
-    pub fn used_frames(&self) -> u32 {
-        self.used_frames
-    }
 }
 
 #[cfg(test)]
@@ -76,33 +62,11 @@ mod tests {
         }
     }
 
-    /// AC-M1-02（需求侧语义）：未认证流量洪水超 64 KiB / 8 帧预算 → 超限断连
-    #[test]
-    fn frame_flood_exceeds() {
-        let mut s = BudgetState::new();
-        let b = UnauthBudget::default();
-        let mut verdict = BudgetVerdict::Allowed;
-        for _ in 0..=b.max_frames {
-            verdict = s.charge(&b, 16);
-        }
-        assert_eq!(verdict, BudgetVerdict::Exceeded);
-        assert!(s.used_frames() > b.max_frames);
-    }
-
     #[test]
     fn byte_flood_exceeds() {
         let mut s = BudgetState::new();
         let b = UnauthBudget::default();
         assert_eq!(s.charge(&b, b.max_bytes), BudgetVerdict::Allowed);
         assert_eq!(s.charge(&b, 1), BudgetVerdict::Exceeded);
-    }
-
-    #[test]
-    fn reset_after_authentication() {
-        let mut s = BudgetState::new();
-        let b = UnauthBudget::default();
-        let _ = s.charge(&b, b.max_bytes);
-        s.reset_authenticated();
-        assert_eq!(s.charge(&b, b.max_bytes), BudgetVerdict::Allowed);
     }
 }

@@ -23,8 +23,6 @@ pub struct NodeConfig {
     pub dht: bool,
     /// L2 命名空间（现状值挂 D-REQ-01③）
     pub rendezvous_namespace: String,
-    /// 隐藏通告（FR-CONN-02）：mDNS TXT 不携带上层业务标识
-    pub mdns_hidden: bool,
     /// 空闲超时：5min 无活跃子流断开（FR-CONN-07）
     pub idle_timeout_secs: u64,
     /// Offline 重试间隔（FR-CONN-07）
@@ -61,7 +59,6 @@ impl Default for NodeConfig {
             rendezvous: Vec::new(),
             dht: false,
             rendezvous_namespace: "fabric".to_string(),
-            mdns_hidden: true,
             idle_timeout_secs: 300,
             retry_interval_secs: 30,
             pending_timeout_secs: 60,

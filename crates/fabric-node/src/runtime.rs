@@ -453,7 +453,6 @@ fn handle_swarm_event(
             // 对端级清理（remove_conn + verified 复位 + 断连事件）仅在该对端最后一条连接关闭时执行，
             // 避免并发多条连接时第一条关闭就误清 verified（PF v1.3 4.6.2）
             if remove_conn_id(peer_conns, &peer_id.to_string(), connection_id) {
-                node.set_conn(&peer_id.to_string(), ConnState::Closed, crate::node::ConnDirection::Outbound, false);
                 node.remove_conn(&peer_id.to_string());
                 // verified 连接级状态：断连即复位，重连需重新验证（PF v1.3 4.6.2）
                 node.auth.verified.clear(&peer_id.to_string());
@@ -527,11 +526,8 @@ fn maybe_register_rendezvous(
     if !is_rp {
         return;
     }
-    if let (Ok(ns), Ok(ttl)) = (
-        libp2p::rendezvous::Namespace::new(cfg.rendezvous_namespace.clone()),
-        Ok::<u64, ()>(RENDEZVOUS_TTL_SECS),
-    ) {
-        if let Err(e) = swarm.behaviour_mut().rendezvous.register(ns, peer_id, Some(ttl)) {
+    if let Ok(ns) = libp2p::rendezvous::Namespace::new(cfg.rendezvous_namespace.clone()) {
+        if let Err(e) = swarm.behaviour_mut().rendezvous.register(ns, peer_id, Some(RENDEZVOUS_TTL_SECS)) {
             tracing::warn!(%peer_id, err = %e, "rendezvous 注册失败（FR-CONN-01）");
         }
     }

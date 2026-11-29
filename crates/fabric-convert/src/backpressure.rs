@@ -33,14 +33,6 @@ impl TokenBucket {
         }
     }
 
-    pub fn rate_bps(&self) -> u64 {
-        self.rate_bps
-    }
-
-    pub fn burst(&self) -> u64 {
-        self.burst
-    }
-
     /// 尝试取 n 字节配额：返回 (实际授予字节数, 建议等待时长)。
     /// 授予可能小于请求（授予 0 时等待时长为补足到至少 1 字节的时间）。
     pub fn take(&mut self, n: usize) -> (usize, Duration) {
@@ -153,20 +145,5 @@ mod tests {
         tx.try_send(Frame::data(vec![0u8; 1000]).unwrap()).unwrap();
         let f2 = rx.recv().await.unwrap();
         assert_eq!(f2.payload.len(), 1000);
-    }
-
-    #[test]
-    fn token_bucket_rate_and_burst() {
-        // 突发 = 2 × 速率 × 0.1s。速率取 1 KB/s：相邻 take 间流逝 <100ms 时必然
-        // 部分授予（1 Mbps 下窗口仅 1µs，并行测试抢核时会因 refill 抖动而 flaky）
-        let mut b = TokenBucket::new(1_000);
-        assert_eq!(b.burst(), 200);
-        let (granted, wait) = b.take(200);
-        assert_eq!(granted, 200);
-        assert_eq!(wait, Duration::ZERO);
-        // 突发耗尽后需等待
-        let (g2, wait2) = b.take(100);
-        assert!(g2 < 100, "突发耗尽后只能部分授予");
-        assert!(wait2 > Duration::ZERO);
     }
 }

@@ -203,8 +203,6 @@ pub enum GrantSource {
     FixedToken,
     /// 临时口令
     TempToken,
-    /// 手工 allow add
-    Manual,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,11 +271,6 @@ impl GrantStore {
             self.save()?;
         }
         Ok(removed)
-    }
-
-    pub fn remove_by_peer(&mut self, peer: &str) -> Result<(), String> {
-        self.grants.retain(|g| g.peer != peer);
-        self.save()
     }
 
     /// 当前有效授权（peer → (来源, token_id, expires_at)）
@@ -446,14 +439,6 @@ impl TargetStore {
 
     pub fn get(&self, short_id: &str) -> Option<TargetEntry> {
         self.targets.lock().expect("poisoned").get(short_id).cloned()
-    }
-
-    pub fn remove(&self, short_id: &str) -> bool {
-        self.targets.lock().expect("poisoned").remove(short_id).is_some()
-    }
-
-    pub fn list(&self) -> Vec<(String, TargetEntry)> {
-        self.targets.lock().expect("poisoned").iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     /// fabric.toml [[peer]] 载入（非法短 id 条目跳过）

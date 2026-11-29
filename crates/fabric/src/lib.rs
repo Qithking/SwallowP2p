@@ -5,13 +5,22 @@
 
 // 连接域（fabric-node）
 pub use fabric_node::{
-    identity_init, short_id_of, AuthSection, ConnState, FabricNode, FileConfig, NodeConfig,
-    NodeEvent, PeerSection, SharedState, TokenStore,
+    identity_init, short_id_of, ConnState, FabricNode, FileConfig, NodeConfig, NodeEvent,
+    PeerSection, PeerView, SessionView, TokenStore,
 };
 
 // 会话域 + 转换域（fabric-convert）
 pub use fabric_convert::prelude::*;
-pub use fabric_convert::GATE_RECHECK;
+
+// BlockStream 文件块流公开面（FR-CONV-07 / PF 6.7，M3 · AC-M3-03 断点续传）：
+// 上层 /peercap/fs/1.0.0 通道的传输载体——基座只提供帧与校验机制，
+// 不注册进 Registry（PF 附录 B 注）；op 语义（目录浏览/分块传输）由上层定义。
+// 本仓内以 crate 集成测试交付验收，真实消费者为上层项目（PC1 6.5 fs 通道）。
+pub use fabric_convert::blockstream::{
+    encode_ack, encode_block, normalize_path, recv_file, send_file, Begin, BlockStreamConfig,
+    InMemoryResumeStore, ResumeKey, ResumeStore, ACK_WINDOW, BLOCK_SIZE, MAX_TOTAL_LEN,
+    RETRANSMIT_DEFAULT,
+};
 
 // M2 内建传输类转换器约束参数（上层按能力约束注入，PF 6.2~6.5）
 pub use fabric_convert::converters::{

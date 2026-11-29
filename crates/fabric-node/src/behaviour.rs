@@ -23,7 +23,7 @@ pub struct FabricBehaviour {
     /// L3 Kademlia DHT（可选，默认关闭；FR-CONN-01）
     pub kademlia: Toggle<libp2p::kad::Behaviour<libp2p::kad::store::MemoryStore>>,
     /// NAT 状态探测（FR-CONN-04：autonat 定期探测）
-    pub autonat: Toggle<libp2p::autonat::Behaviour>,
+    pub autonat: libp2p::autonat::Behaviour,
     /// 打洞升级（FR-CONN-05：dcutr 打洞，失败保持中继）
     pub dcutr: libp2p::dcutr::Behaviour,
     /// 中继回退（FR-CONN-05：relay client，中继只见密文）
@@ -68,10 +68,10 @@ impl FabricBehaviour {
         } else {
             None
         });
-        let autonat = Toggle::from(Some(libp2p::autonat::Behaviour::new(
+        let autonat = libp2p::autonat::Behaviour::new(
             peer_id,
             libp2p::autonat::Config::default(),
-        )));
+        );
         let dcutr = libp2p::dcutr::Behaviour::new(peer_id);
         let (relay_transport, relay) = libp2p::relay::client::new(peer_id);
         // 服务角色（PF 4.4）：预留限额 2h / 4Mbps / 64 会话；allowed_peers 名单拒绝为 M2（AC-M2-03）
@@ -132,9 +132,5 @@ pub mod protos {
 /// echo 协议名字符串形式（注册表登记 / allow.toml 使用）
 pub const ECHO_PROTO: &str = "/peercap/echo/1.0.0";
 
-/// 隐藏通告（FR-CONN-02）参数占位：mDNS 服务类型现状值挂 D-REQ-01②（PF 4.1）
-pub const MDNS_SERVICE: &str = "_p2p._udp.local.";
 /// L2 命名空间现状值挂 D-REQ-01③（PF 4.1）
 pub const RENDEZVOUS_NAMESPACE: &str = "fabric";
-/// 打洞窗口（FR-CONN-05：punch 窗口 10s）
-pub const PUNCH_WINDOW: Duration = Duration::from_secs(10);

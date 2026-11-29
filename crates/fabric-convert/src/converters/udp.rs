@@ -133,7 +133,7 @@ async fn pump_session_to_udp(
             break Err(FabricError::Udp("UDP-004 会话时长超限（30min）".into()));
         }
         let remain = deadline.saturating_duration_since(Instant::now()).min(idle);
-        let activity = tokio::select! {
+        tokio::select! {
             _ = abort.notified() => break Ok(()),
             item = tokio::time::timeout(remain, reader.next()) => {
                 match item {
@@ -182,7 +182,6 @@ async fn pump_session_to_udp(
                 }
             }
         };
-        let _ = activity;
     };
     outcome
 }

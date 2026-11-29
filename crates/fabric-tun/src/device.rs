@@ -42,6 +42,8 @@ struct MeshState {
     mesh_id: String,
     /// 实际接口名（macOS 为内核分配的 utunN）
     iface: String,
+    /// 诊断字段：mesh 占用的地址段（架构文档 v1.1 状态文件示例口径），
+    /// 供人工排查残留（crash 后定位 utunN 所属网段）；当前清理路径仅消费 iface
     cidr: String,
 }
 

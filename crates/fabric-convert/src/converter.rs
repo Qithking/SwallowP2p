@@ -180,23 +180,13 @@ impl Registry {
         v.sort_unstable();
         v
     }
-
-    pub fn len(&self) -> usize {
-        self.converters.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.converters.is_empty()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::converters::{TcpForward, UdpSession};
+    use crate::converters::TcpForward;
     use crate::frame::{Frame, FrameKind};
-    use crate::peer::PeerId;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn register_and_lookup() {
@@ -261,7 +251,6 @@ mod tests {
         stats.add_tx(10);
         stats.add_rx(3);
         assert_eq!(stats.snapshot(), (10, 3));
-        let _ = Arc::new(AtomicUsize::new(0)); // 编译期核验 atomic 工具可用
     }
 
     /// 会话 IO 帧读写冒烟：经 duplex 管道验证 SessionIo 装配形态
@@ -275,7 +264,5 @@ mod tests {
         codec.encode(f.clone(), &mut buf).unwrap();
         let got = codec.decode(&mut buf).unwrap().unwrap();
         assert_eq!(got.payload, f.payload);
-        let _ = PeerId::new("12D3KooW");
-        let _ = UdpSession::default();
     }
 }
