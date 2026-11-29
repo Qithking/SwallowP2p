@@ -1,0 +1,58 @@
+[package]
+name = "swallowp2p-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+serde_json = "1"
+
+[dependencies.fabric-convert]
+path = "../crates/fabric-convert"
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "FuzzFrame"
+path = "fuzz_targets/FuzzFrame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "FuzzBegin"
+path = "fuzz_targets/FuzzBegin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "FuzzMqttPkt"
+path = "fuzz_targets/FuzzMqttPkt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "FuzzHttpReq"
+path = "fuzz_targets/FuzzHttpReq.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "FuzzCastOp"
+path = "fuzz_targets/FuzzCastOp.rs"
+test = false
+doc = false
+bench = false

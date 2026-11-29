@@ -65,7 +65,7 @@ pub(crate) fn parse_params(params: &str) -> Result<(String, u32), FabricError> {
         Some((path, baud)) => {
             let baud: u32 = baud
                 .parse()
-                .map_err(|_| FabricError::Ser(format!("SER-002 波特率非法: {baud}")))?;
+                .map_err(|_| FabricError::Ser(format!("SER-004 波特率非法: {baud}")))?;
             Ok((path.to_string(), baud))
         }
     }
@@ -89,13 +89,13 @@ impl Converter for SerialTap {
 
     async fn open(&self, ctx: SessionCtx, io: SessionIo) -> Result<(), FabricError> {
         let (path, baud) = parse_params(&ctx.params)?;
-        // 设备白名单 + 波特率集合核对（SER-002 参数非法）
+        // 设备白名单 + 波特率集合核对（SER-002 白名单拒绝 / SER-004 波特率参数非法）
         if !whitelist_allows(&self.cfg.devices, &path) {
             return Err(whitelist_error("SER", &path));
         }
         if !self.cfg.bauds.contains(&baud) {
             return Err(FabricError::Ser(format!(
-                "SER-002 波特率不在允许集合: {baud}（{:?}）",
+                "SER-004 波特率不在允许集合: {baud}（{:?}）",
                 self.cfg.bauds
             )));
         }
@@ -158,7 +158,7 @@ mod tests {
     async fn baud_not_in_set_rejected() {
         let c = SerialTap::default();
         let err = c.open(ctx("/dev/tty.usbserial@1234"), io()).await.unwrap_err();
-        assert!(err.to_string().contains("SER-002"), "实际: {err}");
+        assert!(err.to_string().contains("SER-004"), "实际: {err}");
     }
 
     #[tokio::test]

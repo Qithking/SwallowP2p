@@ -35,6 +35,8 @@ pub struct NodeConfig {
     pub allow_file: Option<PathBuf>,
     /// relay + rendezvous 服务角色（PF 4.4：`fabric relay run` / fabric.toml [relay] role=true）
     pub relay_role: bool,
+    /// 本地 IPC 查询套接字（PF 4.6.6 M2 IPC；None = `~/.fabric/ipc.sock` 缺省布局）
+    pub ipc_sock: Option<PathBuf>,
     /// id+口令连接认证（PF v1.3 4.6：服务端凭据路径等）
     pub auth: AuthConfig,
     /// 持久目标表（[[peer]]：短 id + 地址 + 口令；PF v1.3 4.6.4，FileConfig.peer 透传）
@@ -65,6 +67,7 @@ impl Default for NodeConfig {
             allowed_peers: Vec::new(),
             allow_file: None,
             relay_role: false,
+            ipc_sock: None,
             auth: AuthConfig::default(),
             peers: Vec::new(),
         }

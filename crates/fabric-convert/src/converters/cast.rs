@@ -154,8 +154,10 @@ pub enum CastEvent {
 }
 
 /// 角色信封（子流第二帧 META 承载）
+/// （fuzz 暴露）公开 struct 供 cargo-fuzz 目标解析，生产语义不变。
+#[doc(hidden)]
 #[derive(Debug, Serialize, Deserialize)]
-struct CastOp {
+pub struct CastOp {
     op: String,
 }
 

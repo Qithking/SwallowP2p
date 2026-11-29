@@ -3,3 +3,7 @@
 *.key
 *.log
 .screenshots/
+# cargo-fuzz 运行时产物（fuzz 为独立 workspace）
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts

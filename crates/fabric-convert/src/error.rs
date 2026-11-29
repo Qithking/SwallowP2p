@@ -10,7 +10,7 @@ pub enum FabricError {
     ProtocolViolation(String),
     #[error("NET-004 relay 预留失败: {0}")]
     RelayReservation(String),
-    /// TcpForward 错误段位（PF 6.2：TP-001 会话超限 / TP-002 目标连接失败；TP-003 全仓无产出点，已随段位清单移除）
+    /// TcpForward 错误段位（PF 6.2：TP-001 会话超限 / TP-002 白名单拒绝 / TP-003 目标连接失败）
     #[error("{0}")]
     Tp(String),
     /// UdpSession 错误段位（PF 6.3：UDP-001..；仅出站，禁广播/多播）
@@ -19,7 +19,7 @@ pub enum FabricError {
     /// UdsForward 错误段位（PF 6.4：UDS-001..）
     #[error("{0}")]
     Uds(String),
-    /// SerialTap 错误段位（PF 6.5：SER-001..）
+    /// SerialTap 错误段位（PF 6.5：SER-001 设备打开失败 / SER-002 白名单拒绝 / SER-003 设备忙或无权限 / SER-004 波特率非法）
     #[error("{0}")]
     Ser(String),
     /// BlockStream 错误段位（PF 6.7：FS-001 路径越界 / FS-002 校验失败 / FS-003 块序号非法）

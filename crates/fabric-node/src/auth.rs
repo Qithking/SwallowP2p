@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use fabric_convert::prelude::{
-    AllowEntry, AllowFileGate, BudgetState, BudgetVerdict, Frame, FrameKind, Gate, GateDecision,
+    AllowEntry, AllowFileGate, BudgetVerdict, Frame, FrameKind, Gate, GateDecision,
     SessionIo, StreamRequest,
 };
 
@@ -692,10 +692,9 @@ async fn auth_server_flow(
         Some(Ok(f)) => f,
         _ => return Err((AUTH_ERR_BAD_ENVELOPE.into(), "auth 请求流异常".into(), true)),
     };
-    // 预算 charge（防慢速攻击占资源）
+    // 预算 charge（防慢速攻击占资源；per-peer 台账累计，与业务子流共享额度，FR-SESS-05）
     let charged = frame.payload.len() + fabric_convert::frame::HEADER_LEN;
-    let mut budget = BudgetState::new();
-    if budget.charge(&node.convert.budget, charged) == BudgetVerdict::Exceeded {
+    if node.convert.budget_ledger.charge(&node.convert.budget, peer, charged) == BudgetVerdict::Exceeded {
         return Err((AUTH_ERR_BAD_ENVELOPE.into(), "未认证流量预算超限".into(), true));
     }
     if frame.kind != FrameKind::Meta {

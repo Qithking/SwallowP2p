@@ -87,9 +87,18 @@ const MQTT_RECV_BUF_MAX: usize = 8 * 1024 * 1024;
 
 // ---------- MQTT 3.1.1 最小编解码（手写；仅覆盖网关透传所需报文形态） ----------
 
+/// MQTT 报文编码畸形（varint 续位超 4 字节 / 剩余长度非法）——协议违规语义。
+/// 以显式错误类型替代 `()`，满足 clippy::result_unit_err（pub 解析面），
+/// 并让"畸形(Err)"与"字节不足(Ok(None))"在类型层可区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct MalformedPacket;
+
 /// 剩余长度 varint 解码：Ok(Some((值, 消费字节数))) = 完整；
-/// Ok(None) = 字节不足（跨帧 varint，等待后续数据）；Err(()) = 4 字节仍续位，编码畸形
-fn decode_varint(buf: &[u8]) -> Result<Option<(u32, usize)>, ()> {
+/// Ok(None) = 字节不足（跨帧 varint，等待后续数据）；Err(MalformedPacket) = 4 字节仍续位，编码畸形
+/// （fuzz 暴露）剩余长度 varint 解码。生产逻辑不变，仅为 cargo-fuzz 目标提供公开解析面。
+#[doc(hidden)]
+pub fn decode_varint(buf: &[u8]) -> Result<Option<(u32, usize)>, MalformedPacket> {
     let mut v: u32 = 0;
     let mut mul: u32 = 1;
     for i in 0..4 {
@@ -101,7 +110,7 @@ fn decode_varint(buf: &[u8]) -> Result<Option<(u32, usize)>, ()> {
         }
         mul *= 128;
     }
-    Err(())
+    Err(MalformedPacket)
 }
 
 /// 剩余长度 varint 编码
@@ -138,8 +147,10 @@ fn encode_str(s: &str) -> Vec<u8> {
 }
 
 /// 从累积缓冲提取一个完整报文（已从缓冲移除）：
-/// Ok(Some((byte1, body))) = 完整；Ok(None) = 不完整等待；Err(()) = 剩余长度编码畸形（协议违规）
-fn extract_packet(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
+/// Ok(Some((byte1, body))) = 完整；Ok(None) = 不完整等待；Err(MalformedPacket) = 剩余长度编码畸形（协议违规）
+/// （fuzz 暴露）从累积缓冲提取完整报文。生产逻辑不变，仅为 cargo-fuzz 目标提供公开解析面。
+#[doc(hidden)]
+pub fn extract_packet(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, MalformedPacket> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -147,7 +158,7 @@ fn extract_packet(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
     let (rl, hdr) = match decode_varint(&buf[1..]) {
         Ok(Some(v)) => v,
         Ok(None) => return Ok(None), // varint 跨帧字节不足：等待补齐，不断连
-        Err(()) => return Err(()),   // 4 字节续位：编码畸形，协议违规
+        Err(_) => return Err(MalformedPacket),   // 4 字节续位：编码畸形，协议违规
     };
     let total = 1 + hdr + rl as usize;
     if buf.len() < total {
@@ -183,7 +194,9 @@ fn rewrite_connect(body: &[u8], new_id: &str) -> Option<Vec<u8>> {
 }
 
 /// SUBSCRIBE body：pid(2) + [(filter, qos)]*（至少一条，MQTT 规范）
-fn parse_subscribe(body: &[u8]) -> Option<(u16, Vec<(String, u8)>)> {
+/// （fuzz 暴露）SUBSCRIBE body 解析。生产逻辑不变，仅为 cargo-fuzz 目标提供公开解析面。
+#[doc(hidden)]
+pub fn parse_subscribe(body: &[u8]) -> Option<(u16, Vec<(String, u8)>)> {
     if body.len() < 3 {
         return None;
     }
@@ -201,7 +214,9 @@ fn parse_subscribe(body: &[u8]) -> Option<(u16, Vec<(String, u8)>)> {
 }
 
 /// UNSUBSCRIBE body：pid(2) + filter*（至少一条）
-fn parse_unsubscribe(body: &[u8]) -> Option<(u16, Vec<String>)> {
+/// （fuzz 暴露）UNSUBSCRIBE body 解析。生产逻辑不变，仅为 cargo-fuzz 目标提供公开解析面。
+#[doc(hidden)]
+pub fn parse_unsubscribe(body: &[u8]) -> Option<(u16, Vec<String>)> {
     if body.len() < 3 {
         return None;
     }
@@ -217,7 +232,9 @@ fn parse_unsubscribe(body: &[u8]) -> Option<(u16, Vec<String>)> {
 }
 
 /// PUBLISH body：topic(2+n) + [pid(2)](qos>0) + payload；返回 (topic, qos)
-fn parse_publish(byte1: u8, body: &[u8]) -> Option<(String, u8)> {
+/// （fuzz 暴露）PUBLISH body 解析。生产逻辑不变，仅为 cargo-fuzz 目标提供公开解析面。
+#[doc(hidden)]
+pub fn parse_publish(byte1: u8, body: &[u8]) -> Option<(String, u8)> {
     let (topic, _) = decode_str(body, 0)?;
     Some((topic, (byte1 >> 1) & 0b11))
 }
@@ -392,7 +409,7 @@ impl MqttGw {
             // 对端报文逐包处理（违规断连 / 白名单拒绝不转发 / 合规转发 broker）
             loop {
                 let (b1, body) = match extract_packet(&mut peer_buf) {
-                    Err(()) => {
+                    Err(_) => {
                         return Err(FabricError::ProtocolViolation(
                             "NET-003 MQTT 剩余长度编码畸形".into(),
                         ))
@@ -557,7 +574,7 @@ impl MqttGw {
             // broker → 对端：纯透传（订阅侧已白名单管控）；大报文按 1 MiB 帧上限分片
             loop {
                 let (b1, body) = match extract_packet(&mut bro_buf) {
-                    Err(()) => {
+                    Err(_) => {
                         return Err(FabricError::ProtocolViolation(
                             "NET-003 MQTT 剩余长度编码畸形".into(),
                         ))

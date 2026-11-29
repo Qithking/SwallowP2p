@@ -132,6 +132,40 @@ pub struct ConvertComponents {
     pub gate: Arc<dyn Gate>,
     pub registry: Registry,
     pub budget: UnauthBudget,
+    /// per-peer 未认证预算台账（跨子流累计；auth/session_entry 共享记账）
+    pub(crate) budget_ledger: BudgetLedger,
+}
+
+/// per-peer 未认证预算台账（PF v1.3 §5.3 / FR-SESS-05）：对端在首次 Gate 放行通过前，
+/// 累计解码信封 ≤64KiB 或 ≤8 帧，超限直接断连（NET-003）。
+/// 键粒度：libp2p-stream 的 accept 流不回报 ConnectionId（Item=(PeerId, Stream)），无法做
+/// 连接级键；以 peer 为键与 auth.verified 同粒度——同一对端多条并发连接共享台账（只严不松），
+/// 首次 Gate 放行后停止计费（discharge），对端最后一条连接关闭时清理（runtime 关闭分支）。
+pub(crate) struct BudgetLedger {
+    inner: Mutex<HashMap<String, BudgetState>>,
+}
+
+impl BudgetLedger {
+    pub(crate) fn new() -> Self {
+        Self { inner: Mutex::new(HashMap::new()) }
+    }
+
+    /// 记账：无台账则惰性建立（实现连接生命周期内跨子流累计，而非单帧重置）
+    pub(crate) fn charge(&self, budget: &UnauthBudget, peer: &str, bytes: usize) -> BudgetVerdict {
+        let mut g = self.inner.lock().expect("poisoned");
+        let st = g.entry(peer.to_string()).or_default();
+        st.charge(budget, bytes)
+    }
+
+    /// 首次 Gate 放行后停止计费（PF §5.3：预算只在放行前生效）
+    pub(crate) fn discharge(&self, peer: &str) {
+        self.inner.lock().expect("poisoned").remove(peer);
+    }
+
+    /// 对端最后一条连接关闭时清理（与 auth.verified 复位同口径；重连获得全新预算）
+    pub(crate) fn clear(&self, peer: &str) {
+        self.inner.lock().expect("poisoned").remove(peer);
+    }
 }
 
 /// 连接域核心
@@ -209,13 +243,17 @@ impl FabricNode {
                 gate,
                 registry,
                 budget: UnauthBudget::default(),
+                budget_ledger: BudgetLedger::new(),
             }),
             auth,
         });
 
-        // 5. 事件循环 + 入站子流接受循环
+        // 5. 事件循环 + 入站子流接受循环 + 本地 IPC 查询通道（PF 4.6.6：M2 IPC 上线，
+        //    runtime.json 快照退役为诊断口径；非 unix 平台无此通道）
         runtime::spawn_loop(node.clone(), swarm, event_tx.clone(), cmd_rx);
         runtime::spawn_accept(node.clone(), control, event_tx);
+        #[cfg(unix)]
+        crate::ipc::spawn_ipc(node.clone());
 
         Ok((node, event_rx))
     }

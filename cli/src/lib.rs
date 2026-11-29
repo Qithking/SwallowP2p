@@ -312,8 +312,8 @@ pub async fn run() -> Result<()> {
             };
             serve(config, true).await?
         }
-        Cmd::Status { json, config } => status(json, config)?,
-        Cmd::Peers => peers_cmd()?,
+        Cmd::Status { json, config } => status(json, config).await?,
+        Cmd::Peers => peers_cmd().await?,
     }
     Ok(())
 }
@@ -926,40 +926,73 @@ fn runtime_snapshot() -> Option<(u64, u32, Vec<PeerView>)> {
     Some((snap.updated_at, snap.pid, snap.peers))
 }
 
-/// pid 存活检查（Unix kill -0；M2 IPC 前的最小 stale 判定）
-fn pid_alive(pid: u32) -> bool {
-    use std::process::{Command, Stdio};
-    Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// 探活 JSON 的 peers 形状（TC-F-AUTH-09 口径）：fabric-node PeerView 的会话对象
+/// 含会话级 via_relay 键，探活 JSON 形状保持既有口径（不含该键），故逐键重建剥离
+fn probe_peers(ps: &[PeerView]) -> Vec<serde_json::Value> {
+    ps.iter()
+        .map(|p| {
+            serde_json::json!({
+                "short_id": p.short_id,
+                "peer_id": p.peer_id,
+                "direction": p.direction,
+                "via_relay": p.via_relay,
+                "sessions": p
+                    .sessions
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "proto": s.proto,
+                            "direction": s.direction,
+                            "bytes_tx": s.bytes_tx,
+                            "bytes_rx": s.bytes_rx,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                "grant": p.grant,
+            })
+        })
+        .collect()
 }
 
-/// fabric peers（PF v1.3 4.6.6）：短 id/方向/relay/会话/授权来源，stale 提示
-fn peers_cmd() -> Result<()> {
-    let path = NodeConfig::default_fabric_dir().join("runtime.json");
-    let (updated_at, pid, peers) = runtime_snapshot()
-        .with_context(|| format!("无运行态快照（{}）；服务端未运行（fabric serve）", path.display()))?;
-    // stale 判定：pid 不存在 / updated_at 超 3 个快照周期（SNAPSHOT_SECS=60）
-    let mut stale: Vec<String> = Vec::new();
-    if !pid_alive(pid) {
-        stale.push(format!("pid={} 不存在", pid));
+/// 本地 IPC 实时查询（PF v1.3 4.6.6 M2 IPC）：UDS + JSON 行协议——请求一行
+/// `{"op":"query"}`，应答一行 JSON（pid / 身份 / 端口 / 连接与会话水位 / peers 视图，
+/// 与 runtime.json 快照同口径）。连接失败返回 None（服务未运行；非 unix 平台无此通道）
+#[cfg(unix)]
+async fn ipc_query(sock: &std::path::Path) -> Option<serde_json::Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(sock).await.ok()?;
+    stream.write_all(b"{\"op\":\"query\"}\n").await.ok()?;
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut line = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), reader.read_line(&mut line))
+        .await
+        .ok()?
+        .ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+/// 非 unix 平台无 IPC 通道（Windows 后续以 Named Pipe 对齐；查询一律失败）
+#[cfg(not(unix))]
+async fn ipc_query(_sock: &std::path::Path) -> Option<serde_json::Value> {
+    None
+}
+
+/// fabric peers（PF v1.3 4.6.6）：短 id/方向/relay/会话/授权来源。M2 IPC 实时查询
+/// 取自 serve 进程内存态，无文件快照的 stale 问题（文件通道退役为诊断口径）
+async fn peers_cmd() -> Result<()> {
+    let sock = NodeConfig::default_fabric_dir().join(fabric::IPC_SOCK_NAME);
+    let v = ipc_query(&sock)
+        .await
+        .with_context(|| format!("服务未运行或无响应（IPC {}）；先启动 fabric serve", sock.display()))?;
+    if let Some(e) = v.get("error").and_then(|x| x.as_str()) {
+        anyhow::bail!("IPC 查询被拒绝：{e}");
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if updated_at > 0 && now.saturating_sub(updated_at) > 180 {
-        stale.push(format!("updated_at 距今 {}s", now - updated_at));
-    }
-    if !stale.is_empty() {
-        println!("注意：快照可能过期 —— {}", stale.join("；"));
-    }
-    println!("serve pid={} updated_at={} peers={}", pid, updated_at, peers.len());
+    let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    let peers: Vec<PeerView> = v
+        .get("peers")
+        .and_then(|p| serde_json::from_value(p.clone()).ok())
+        .unwrap_or_default();
+    println!("serve pid={} peers={} (IPC 实时)", pid, peers.len());
     for p in &peers {
         println!(
             "  {}  {}  dir={} relay={} grant={}",
@@ -976,8 +1009,10 @@ fn peers_cmd() -> Result<()> {
     Ok(())
 }
 
-/// status（FR-SRV-05 最小口径）：本地身份与配置快照；--json 供探活
-fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
+/// status（FR-SRV-05 最小口径）：本地身份与配置快照；--json 供探活。
+/// serve 运行态 M2 IPC 实时查询优先（PF v1.3 4.6.6）；IPC 无响应/错误应答时回落
+/// runtime.json 快照（文件通道退役为诊断口径），输出明确标注避免探活误判
+async fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
     let key_file = NodeConfig::default_key_file();
     let peer_id = if key_file.exists() {
         fabric::identity_init(&key_file).ok()
@@ -997,37 +1032,33 @@ fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
             (d.quic_port, d.tcp_port, d.mdns, d.relay_role)
         }
     };
+    // serve 运行态：IPC 实时查询；错误应答（{"error":...}）与连接失败同视为 serve 不在
+    let sock = NodeConfig::default_fabric_dir().join(fabric::IPC_SOCK_NAME);
+    let ipc = ipc_query(&sock).await.filter(|v| v.get("error").is_none());
     if json {
-        // status --json（FR-SRV-05 探活 + PF v1.3 4.6.6 peers 数组：runtime.json 合并）。
-        // fabric-node PeerView 的会话对象比重构前 cli 镜像多会话级 via_relay 键；探活
-        // JSON 形状保持既有口径（不含该键），故在此逐键重建剥离
-        let peers: Vec<serde_json::Value> = runtime_snapshot()
-            .map(|(_, _, ps)| {
-                ps.iter()
-                    .map(|p| {
-                        serde_json::json!({
-                            "short_id": p.short_id,
-                            "peer_id": p.peer_id,
-                            "direction": p.direction,
-                            "via_relay": p.via_relay,
-                            "sessions": p
-                                .sessions
-                                .iter()
-                                .map(|s| {
-                                    serde_json::json!({
-                                        "proto": s.proto,
-                                        "direction": s.direction,
-                                        "bytes_tx": s.bytes_tx,
-                                        "bytes_rx": s.bytes_rx,
-                                    })
-                                })
-                                .collect::<Vec<_>>(),
-                            "grant": p.grant,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // status --json（FR-SRV-05 探活 + PF v1.3 4.6.6 peers 数组）：IPC 命中时
+        // serve_alive=true 附实时水位；未命中回落快照，serve_alive=false 水位为 null。
+        // peers 经 probe_peers 剥离会话级 via_relay（TC-F-AUTH-09 探活形状口径）
+        let (serve_alive, conn, sess, peers) = match ipc {
+            Some(v) => {
+                let ps: Vec<PeerView> = v
+                    .get("peers")
+                    .and_then(|p| serde_json::from_value(p.clone()).ok())
+                    .unwrap_or_default();
+                (
+                    true,
+                    v.get("connections_active").and_then(|x| x.as_u64()),
+                    v.get("sessions_active").and_then(|x| x.as_u64()),
+                    probe_peers(&ps),
+                )
+            }
+            None => (
+                false,
+                None,
+                None,
+                runtime_snapshot().map(|(_, _, ps)| probe_peers(&ps)).unwrap_or_default(),
+            ),
+        };
         let obj = serde_json::json!({
             "peer_id": peer_id.as_deref().unwrap_or_default(),
             "quic_port": quic_port,
@@ -1035,6 +1066,9 @@ fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
             "mdns": mdns,
             "relay_role": relay_role,
             "version": fabric::VERSION,
+            "serve_alive": serve_alive,
+            "connections_active": conn,
+            "sessions_active": sess,
             "peers": peers,
         });
         println!("{obj}");
@@ -1043,8 +1077,25 @@ fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
         println!("peer_id     : {}", peer_id.as_deref().unwrap_or("（未初始化，运行 fabric id init）"));
         println!("listen      : quic={quic_port} tcp={tcp_port} mdns={mdns} relay={relay_role}");
         println!("key_file    : {}", key_file.display());
-        if let Some((updated_at, pid, peers)) = runtime_snapshot() {
-            println!("serve       : pid={} peers={} updated_at={}", pid, peers.len(), updated_at);
+        match ipc {
+            // M2 IPC 实时行：取自 serve 进程内存态，无快照 stale 问题（PF 4.6.6）
+            Some(v) => {
+                let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let peers = v.get("peers").and_then(|p| p.as_array()).map_or(0, |a| a.len());
+                let conn = v.get("connections_active").and_then(|x| x.as_u64()).unwrap_or(0);
+                let sess = v.get("sessions_active").and_then(|x| x.as_u64()).unwrap_or(0);
+                println!("serve       : pid={pid} peers={peers} conn={conn} sess={sess}（IPC 实时）");
+            }
+            // 快照诊断行：serve 不在时以最近 runtime.json 提示，标注诊断口径
+            // （TC-F-AUTH-09：stale 运行态有提示，不作存活依据）
+            None => {
+                if let Some((updated_at, pid, ps)) = runtime_snapshot() {
+                    println!(
+                        "serve       : pid={pid} peers={} updated_at={updated_at}（快照诊断：serve 未运行）",
+                        ps.len()
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -1114,5 +1165,16 @@ mod tests {
                 _ => panic!("应为 Tunnel open 命令"),
             }
         }
+    }
+
+    /// IPC 负路径（PF 4.6.6）：sock 不存在（serve 未运行）→ 查询返回 None，
+    /// 上层据此走快照回落 / 报“服务未运行”，不得 panic
+    #[tokio::test]
+    async fn ipc_query_missing_sock_returns_none() {
+        let dir = std::env::temp_dir().join(format!("fabric-cli-ipc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("absent-ipc.sock");
+        assert!(ipc_query(&sock).await.is_none(), "不存在的 sock 须返回 None");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

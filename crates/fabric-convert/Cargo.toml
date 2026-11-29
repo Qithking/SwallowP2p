@@ -33,3 +33,9 @@ usb = ["dep:nusb"]
 
 [dev-dependencies]
 serde_json.workspace = true
+# 回环吞吐基线（M4 性能加固与基线入库）：Frame/FrameCodec 编码-解码-往返吞吐
+criterion = "0.5"
+
+[[bench]]
+name = "frame_throughput"
+harness = false

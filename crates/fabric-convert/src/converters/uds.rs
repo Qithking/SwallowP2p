@@ -43,6 +43,16 @@ impl Default for UdsForward {
 
 impl UdsForward {
     pub fn new(cfg: UdsForwardConfig) -> Self {
+        // unix 下白名单条目须为绝对路径目录前缀（PF 6.4："path 先 realpath 再对白名单核对"）；
+        // 空前缀通配（"*.sock"/"*"）或相对路径无目录可 realpath，path_allows 会 fail-safe 拒绝。
+        // 此处构造期一次性告警，把这类非法条目从"静默失效"转为可见提示，不改变拒绝语义。
+        #[cfg(unix)]
+        for p in &cfg.paths {
+            let prefix = p.split('*').next().unwrap_or(p);
+            if !prefix.starts_with('/') {
+                tracing::warn!(entry = %p, "UDS 白名单条目缺少绝对路径目录前缀（PF 6.4 先 realpath 再核对），将被忽略");
+            }
+        }
         Self { cfg, aborts: Default::default(), active: Arc::new(0.into()) }
     }
 }
@@ -206,6 +216,27 @@ mod tests {
         let msg = err.to_string();
         assert!(!msg.contains("UDS-002"), "规范化后不应误拒，实际: {msg}");
         assert!(msg.contains("UDS-001"), "应放行到连接阶段（UDS-001），实际: {msg}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 空前缀通配条目（"*.sock"）unix 下无目录可 realpath → fail-safe 拒绝（不静默放行），
+    /// 且同列表中合法绝对路径前缀条目仍可命中（空前缀条目不破坏整体 any 匹配）。
+    #[cfg(unix)]
+    #[test]
+    fn path_allows_rejects_empty_prefix_wildcard() {
+        let base = std::env::temp_dir().join(format!("fabric-uds-prefix-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let sock = base.join("x.sock");
+        std::fs::write(&sock, b"").unwrap();
+        let path = sock.to_str().unwrap();
+        // 空前缀条目 "*.sock"：canonicalize("") 失败 → 拒绝
+        assert!(!path_allows(&["*.sock".into()], path), "空前缀通配应 fail-safe 拒绝");
+        // 混合列表：合法绝对路径前缀条目仍命中（空前缀条目不短路破坏 any）
+        let ok = format!("{}/*.sock", base.display());
+        assert!(
+            path_allows(&["*.sock".into(), ok], path),
+            "合法绝对路径前缀条目不应被空前缀条目干扰"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

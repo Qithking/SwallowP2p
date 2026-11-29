@@ -76,7 +76,7 @@ impl Converter for TcpForward {
         // Gate 已通过（调度器保证）——此刻才允许连接目标
         let target = TcpStream::connect(&ctx.params)
             .await
-            .map_err(|e| FabricError::Tp(format!("TP-002 目标连接失败 {}: {e}", ctx.params)))?;
+            .map_err(|e| FabricError::Tp(format!("TP-003 目标连接失败 {}: {e}", ctx.params)))?;
         target.set_nodelay(true).ok();
 
         let abort = abort_register(&self.aborts, &ctx.session_id.to_string());

@@ -456,6 +456,8 @@ fn handle_swarm_event(
                 node.remove_conn(&peer_id.to_string());
                 // verified 连接级状态：断连即复位，重连需重新验证（PF v1.3 4.6.2）
                 node.auth.verified.clear(&peer_id.to_string());
+                // 未认证预算台账：最后一条连接关闭即清理，重连获得全新预算（PF §5.3 连接生命周期语义）
+                node.convert.budget_ledger.clear(&peer_id.to_string());
                 let _ = event_tx.try_send(NodeEvent::PeerDisconnected(PeerId::new(peer_id.to_string())));
             }
         }
@@ -724,8 +726,15 @@ async fn session_entry(
             Ok(Some(Ok(f))) => f,
         };
         let charged = frame.payload.len() + fabric_convert::frame::HEADER_LEN;
-        let mut budget = BudgetState::new();
-        if budget.charge(&node.convert.budget, charged) == BudgetVerdict::Exceeded {
+        // 预算先于一切策略执行（FR-SESS-05）：per-peer 台账跨子流累计（PF §5.3），超限断连（NET-003）
+        if node
+            .convert
+            .budget_ledger
+            .charge(&node.convert.budget, &peer.to_string(), charged)
+            == BudgetVerdict::Exceeded
+        {
+            // 超限直接断连整条连接（NET-003），而非仅丢弃子流
+            let _ = node.cmd_tx.send(Command::Disconnect { peer: peer_lp.to_string() }).await;
             return Err(FabricError::ProtocolViolation(
                 "未认证流量预算超限（FR-SESS-05 / NET-003）".into(),
             ));
@@ -745,7 +754,10 @@ async fn session_entry(
     };
     let pending_timeout = Duration::from_secs(node.config().pending_timeout_secs);
     match resolve_gate(&node.convert.gate, &req, pending_timeout).await {
-        GateDecision::Allow => {}
+        GateDecision::Allow => {
+            // 首次 Gate 放行后停止未认证计费（PF §5.3：预算只在放行前生效）
+            node.convert.budget_ledger.discharge(&peer.to_string());
+        }
         GateDecision::Deny { reason } => {
             tracing::info!(peer = %peer, %proto, %reason, "入站子流被拒绝（零出站连接，AC-M2-04）");
             if let Ok(f) = Frame::close(format!("denied: {reason}")) {

@@ -8,6 +8,7 @@ pub mod auth;
 pub mod behaviour;
 pub mod config;
 pub mod events;
+pub mod ipc;
 pub mod node;
 pub mod runtime;
 
