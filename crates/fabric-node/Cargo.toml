@@ -26,3 +26,5 @@ serde_json.workspace = true
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 tracing-subscriber.workspace = true
+# 测试用：stability_soak RSS 采样（macOS mach task_info / Linux sysconf）
+libc = "0.2"
