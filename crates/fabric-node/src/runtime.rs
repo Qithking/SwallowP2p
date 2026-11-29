@@ -3,7 +3,7 @@
 //!
 //! 约束：全基座唯一 libp2p 消费面；Swarm 由本模块事件循环独占轮询（FD-4）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -236,6 +236,8 @@ pub(crate) fn spawn_loop(
         let mut retry_tick = interval(Duration::from_secs(1));
         retry_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut offline_retry: HashMap<String, (Instant, Multiaddr)> = HashMap::new();
+        // per-peer 活跃连接登记（同一对端可有多条并发连接：最后一条关闭才执行对端级清理）
+        let mut peer_conns: HashMap<String, HashSet<libp2p::swarm::ConnectionId>> = HashMap::new();
 
         loop {
             tokio::select! {
@@ -261,7 +263,7 @@ pub(crate) fn spawn_loop(
                     }
                 },
                 ev = swarm.select_next_some() => {
-                    handle_swarm_event(ev, &node, &mut swarm, &event_tx, &mut offline_retry);
+                    handle_swarm_event(ev, &node, &mut swarm, &event_tx, &mut offline_retry, &mut peer_conns);
                 }
                 _ = retry_tick.tick() => {
                     // Offline 重试：到期且仍未 Connected 的对端按已知地址重新拨号
@@ -294,7 +296,10 @@ pub(crate) fn spawn_loop(
                     );
                     // 过期连带撤销（PF v1.3 4.6.3）+ 运行态快照文件（4.6.6，M2 IPC 前过渡通道）
                     for peer in node.auth.sweep_expired() {
-                        let _ = node.cmd_tx.send(Command::Disconnect { peer }).await;
+                        // try_send 非阻塞：通道满时告警并跳过本 tick 该目标，不阻塞 sweep 主循环
+                        if let Err(e) = node.cmd_tx.try_send(Command::Disconnect { peer }) {
+                            tracing::warn!(err = %e, "sweep 断连命令发送失败，跳过本 tick 该目标");
+                        }
                     }
                     write_runtime_snapshot(&node);
                 }
@@ -368,22 +373,52 @@ async fn graceful_close(node: &Arc<FabricNode>) {
     }
 }
 
+/// 移除 per-peer 活跃连接登记；返回是否为该对端最后一条活跃连接。
+/// 无登记记录时防御性视为最后一条（避免事件错序时对端级清理被永久跳过）。
+fn remove_conn_id(
+    peer_conns: &mut HashMap<String, HashSet<libp2p::swarm::ConnectionId>>,
+    peer: &str,
+    conn_id: libp2p::swarm::ConnectionId,
+) -> bool {
+    match peer_conns.get_mut(peer) {
+        Some(set) => {
+            set.remove(&conn_id);
+            if set.is_empty() {
+                peer_conns.remove(peer);
+                true
+            } else {
+                false
+            }
+        }
+        None => true,
+    }
+}
+
 fn handle_swarm_event(
     ev: SwarmEvent<FabricBehaviourEvent>,
     node: &Arc<FabricNode>,
     swarm: &mut Swarm<FabricBehaviour>,
     event_tx: &mpsc::Sender<NodeEvent>,
     offline_retry: &mut HashMap<String, (Instant, Multiaddr)>,
+    peer_conns: &mut HashMap<String, HashSet<libp2p::swarm::ConnectionId>>,
 ) {
     match ev {
-        SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+        SwarmEvent::ConnectionEstablished { peer_id, endpoint, connection_id, .. } => {
             offline_retry.remove(&peer_id.to_string());
-            // /p2p-circuit 路径判定（中继回退事实，NFR-SEC-01 抓包口径）
+            // per-peer 活跃连接登记（多条并发连接场景）
+            peer_conns
+                .entry(peer_id.to_string())
+                .or_default()
+                .insert(connection_id);
+            // /p2p-circuit 路径判定（中继回退事实，NFR-SEC-01 抓包口径）：
+            // Listener 与 Dialer 统一口径，按对端回送地址是否含 /p2p-circuit 判断（relay 被动接受方）
             let via_relay = match &endpoint {
                 libp2p::core::ConnectedPoint::Dialer { address, .. } => {
                     address.iter().any(|p| matches!(p, Protocol::P2pCircuit))
                 }
-                libp2p::core::ConnectedPoint::Listener { .. } => false,
+                libp2p::core::ConnectedPoint::Listener { send_back_addr, .. } => {
+                    send_back_addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
+                }
             };
             // 连接方向（PF v1.3 4.6.6 查询面）+ 连接状态机（PF 4.3）：Handshaking → Connected
             let direction = match &endpoint {
@@ -404,19 +439,26 @@ fn handle_swarm_event(
                 });
             }
         }
-        SwarmEvent::ConnectionClosed { peer_id, endpoint, .. } => {
-            node.set_conn(&peer_id.to_string(), ConnState::Closed, crate::node::ConnDirection::Outbound, false);
-            node.remove_conn(&peer_id.to_string());
+        SwarmEvent::ConnectionClosed { peer_id, endpoint, connection_id, .. } => {
             let via_relay = match &endpoint {
                 libp2p::core::ConnectedPoint::Dialer { address, .. } => {
                     address.iter().any(|p| matches!(p, Protocol::P2pCircuit))
                 }
-                libp2p::core::ConnectedPoint::Listener { .. } => false,
+                libp2p::core::ConnectedPoint::Listener { send_back_addr, .. } => {
+                    send_back_addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
+                }
             };
+            // 连接级计数每条关闭都递减（与建链口径对称）
             node.conn_closed(via_relay);
-            // verified 连接级状态：断连即复位，重连需重新验证（PF v1.3 4.6.2）
-            node.auth.verified.clear(&peer_id.to_string());
-            let _ = event_tx.try_send(NodeEvent::PeerDisconnected(PeerId::new(peer_id.to_string())));
+            // 对端级清理（remove_conn + verified 复位 + 断连事件）仅在该对端最后一条连接关闭时执行，
+            // 避免并发多条连接时第一条关闭就误清 verified（PF v1.3 4.6.2）
+            if remove_conn_id(peer_conns, &peer_id.to_string(), connection_id) {
+                node.set_conn(&peer_id.to_string(), ConnState::Closed, crate::node::ConnDirection::Outbound, false);
+                node.remove_conn(&peer_id.to_string());
+                // verified 连接级状态：断连即复位，重连需重新验证（PF v1.3 4.6.2）
+                node.auth.verified.clear(&peer_id.to_string());
+                let _ = event_tx.try_send(NodeEvent::PeerDisconnected(PeerId::new(peer_id.to_string())));
+            }
         }
         SwarmEvent::NewListenAddr { address, .. } => {
             node.add_listen_addr(address.to_string());
@@ -436,7 +478,7 @@ fn handle_swarm_event(
             if let Some(p) = peer_id {
                 node.set_conn(&p.to_string(), ConnState::Offline, crate::node::ConnDirection::Outbound, false);
                 // Offline 重试调度（FR-CONN-07：retry_interval 30s 后按已知地址重拨）
-                let interval_secs = node.config().retry_interval_secs.max(1) as u64;
+                let interval_secs = node.config().retry_interval_secs.max(1);
                 if let Some(addrs) = node.known_peers().get(&p.to_string()) {
                     if let Some(addr) = addrs.first().and_then(|a| a.parse::<Multiaddr>().ok()) {
                         offline_retry
@@ -559,7 +601,7 @@ fn handle_behaviour_event(
             // 协议协商完成事实（PF 4.1）：/rendezvous/1.0.0 协商通过后才注册——
             // ConnectionEstablished 时刻协议升级未完成，register 会 NoConnection
             if let libp2p::identify::Event::Received { peer_id, info, .. } = identify_ev {
-                if info.protocols.iter().any(|p| p.to_string() == "/rendezvous/1.0.0") {
+                if info.protocols.iter().any(|p| *p == "/rendezvous/1.0.0") {
                     maybe_register_rendezvous(node, swarm, peer_id);
                 }
             }
@@ -1230,4 +1272,29 @@ pub(crate) async fn transport_udp_pipe(
     let (tx, rx) = stats.snapshot();
     node.add_bytes(tx, rx);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ⑫ per-peer 活跃连接登记：两条连接关一条不触发对端级清理，全关才触发
+    #[test]
+    fn peer_cleanup_only_after_all_connections_closed() {
+        let mut conns: HashMap<String, HashSet<libp2p::swarm::ConnectionId>> = HashMap::new();
+        let c1 = libp2p::swarm::ConnectionId::new_unchecked(1);
+        let c2 = libp2p::swarm::ConnectionId::new_unchecked(2);
+
+        // 两条并发连接建立登记
+        conns.entry("peerA".to_string()).or_default().insert(c1);
+        conns.entry("peerA".to_string()).or_default().insert(c2);
+
+        // 关第一条：仍有活跃连接，不应触发对端级清理（verified 保留）
+        assert!(!remove_conn_id(&mut conns, "peerA", c1));
+        assert!(conns.contains_key("peerA"), "仍有活跃连接，登记不得清空");
+
+        // 关第二条：全关，触发对端级清理
+        assert!(remove_conn_id(&mut conns, "peerA", c2));
+        assert!(!conns.contains_key("peerA"), "全关后登记应清空");
+    }
 }

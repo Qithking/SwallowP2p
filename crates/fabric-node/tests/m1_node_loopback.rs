@@ -38,7 +38,7 @@ async fn two_nodes_echo_over_loopback() {
     std::fs::create_dir_all(&dir).unwrap();
     // 回环端口（进程内散列，避免并发测试冲突）
     let base = 41000u16 + ((std::process::id() % 500) as u16) * 4;
-    let _ = std::fs::remove_dir_all(&dir.join("old"));
+    let _ = std::fs::remove_dir_all(dir.join("old"));
 
     // A 端预签发服务端口令（PF v1.3 4.6.3：哈希落盘，明文仅此一次；先于节点装配）
     let a_tokens_file = dir.join(format!("tokens-{}.toml", base + 1));
@@ -51,7 +51,7 @@ async fn two_nodes_echo_over_loopback() {
         FabricNode::new(test_config(&dir, base, base + 1), Some(Arc::new(AllowAll)), Registry::new())
             .expect("节点 A 创建");
     // 节点 B：客户端（只出站，不监听）
-    let (b, mut b_events) =
+    let (b, b_events) =
         FabricNode::new(test_config(&dir, 0, 0), Some(Arc::new(AllowAll)), Registry::new())
             .expect("节点 B 创建");
 

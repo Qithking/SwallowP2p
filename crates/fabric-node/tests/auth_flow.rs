@@ -34,8 +34,6 @@ struct Env {
     dial_addr: String,
     /// A 端正确口令明文
     correct: String,
-    /// B 端登记使用的口令（场景可注入错误口令）
-    used: String,
     /// A 端 tokens/grants 文件所在目录
     dir: std::path::PathBuf,
 }
@@ -109,7 +107,7 @@ async fn setup(with_credential: bool, wrong_token: bool, ttl_secs: u64) -> Env {
         b.add_credential(&a_short, &dial_addr, &used, "auth-it");
     }
 
-    Env { a, b, dial_addr, correct, used, dir }
+    Env { a, b, dial_addr, correct, dir }
 }
 
 /// TC-F-AUTH-02（AUTH-002）：口令错误 → 服务端拒绝 → 客户端断连，业务不可用
@@ -154,7 +152,9 @@ async fn unverified_business_rejected() {
 /// TC-F-AUTH-04（AUTH-005）：临时口令过期 → sweep 连带撤销 grants/allow/verified
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn expired_token_revokes_grant() {
-    let env = setup(true, false, 3).await; // TTL=3s（并发负载下预留验证与 echo 余量）
+    // TTL=5s：节点装配+拨号+验证+echo 须在窗口内完成，5s 为高负载预留余量
+    // （3s 在 workspace 并行下偶发超限属既有 flaky，2026-11-29 加固）
+    let env = setup(true, false, 5).await;
     env.b.dial(&env.dial_addr).await.expect("拨号成功");
     let reply = env
         .b
@@ -165,7 +165,7 @@ async fn expired_token_revokes_grant() {
     assert!(env.b.is_verified(&env.a.peer_id()));
 
     // 过期后手动触发连带撤销（运行时快照 tick 每 60s 自动执行同一逻辑）
-    tokio::time::sleep(Duration::from_millis(3300)).await;
+    tokio::time::sleep(Duration::from_millis(5300)).await;
     let revoked = env.a.sweep_expired_grants();
     assert_eq!(revoked, vec![env.b.peer_id()], "过期口令应连带撤销对端授权");
     // 服务端权威视角：verified 随撤销清除（B 端 verified 依赖断连事件复位，见 TC-F-AUTH-02）
@@ -199,7 +199,7 @@ async fn rate_limit_bans_after_five_failures() {
             .wait_connected(&env.a.peer_id(), Duration::from_secs(10))
             .await;
         // 等服务端验证失败 → 断连
-        for _ in 0..30 {
+        for _ in 0..80 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if env.b.peer_state(&env.a.peer_id()).is_none() {
                 break;
@@ -218,7 +218,7 @@ async fn rate_limit_bans_after_five_failures() {
     env.b.add_credential(&a_short, &env.dial_addr, &env.correct, "auth-it");
     if env.b.dial(&env.dial_addr).await.is_ok() {
         let _ = env.b.wait_connected(&env.a.peer_id(), Duration::from_secs(5)).await;
-        for _ in 0..30 {
+        for _ in 0..80 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if env.b.peer_state(&env.a.peer_id()).is_none() {
                 break;

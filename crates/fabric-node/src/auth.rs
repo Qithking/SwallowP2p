@@ -92,7 +92,7 @@ fn hash_token(plaintext: &str) -> String {
     let mut salt = [0u8; 16];
     fill_random(&mut salt);
     let mut h = Sha256::new();
-    h.update(&salt);
+    h.update(salt);
     h.update(plaintext.as_bytes());
     format!("{}${:x}", hex_str(&salt), h.finalize())
 }
@@ -139,7 +139,7 @@ impl TokenStore {
         let plaintext = random_token();
         let expires_at = if fixed { 0 } else { now + ttl_secs };
         let rec = TokenRecord {
-            id: token_id.unwrap_or_else(|| format!("tk-{}", &random_hex(4))),
+            id: token_id.unwrap_or_else(|| format!("tk-{}", random_hex(4))),
             name: name.to_string(),
             hash: hash_token(&plaintext),
             fixed,

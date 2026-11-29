@@ -76,13 +76,17 @@ impl FabricBehaviour {
         let (relay_transport, relay) = libp2p::relay::client::new(peer_id);
         // 服务角色（PF 4.4）：预留限额 2h / 4Mbps / 64 会话；allowed_peers 名单拒绝为 M2（AC-M2-03）
         let relay_server = Toggle::from(if cfg.relay_role {
-            let mut rc = libp2p::relay::Config::default();
-            rc.max_reservations = 64;
-            rc.max_reservations_per_peer = 1;
-            rc.reservation_duration = Duration::from_secs(2 * 3600);
-            rc.max_circuits = 64;
-            rc.max_circuits_per_peer = 8;
-            Some(libp2p::relay::Behaviour::new(peer_id, rc))
+            Some(libp2p::relay::Behaviour::new(
+                peer_id,
+                libp2p::relay::Config {
+                    max_reservations: 64,
+                    max_reservations_per_peer: 1,
+                    reservation_duration: Duration::from_secs(2 * 3600),
+                    max_circuits: 64,
+                    max_circuits_per_peer: 8,
+                    ..Default::default()
+                },
+            ))
         } else {
             None
         });

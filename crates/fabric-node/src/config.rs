@@ -199,7 +199,7 @@ pub struct AuthSection {
 }
 
 /// [[peer]] 持久目标表条目（PF v1.3 4.6.4：`fabric peer add` 写入）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PeerSection {
     /// 目标短 id（16 hex；防冒充前缀比对键）
@@ -210,12 +210,6 @@ pub struct PeerSection {
     pub token: String,
     /// 备注名
     pub name: String,
-}
-
-impl Default for PeerSection {
-    fn default() -> Self {
-        Self { id: String::new(), addr: String::new(), token: String::new(), name: String::new() }
-    }
 }
 
 impl FileConfig {

@@ -209,10 +209,10 @@ async fn tcp_forward_loopback_and_event_facts() {
                         saw_inbound = true;
                     }
                 }
-                fabric_node::NodeEvent::SessionClosed { proto, bytes_tx, bytes_rx, .. } => {
-                    if proto == "/peercap/tcp/1.0.0" {
-                        closed = Some((bytes_tx, bytes_rx));
-                    }
+                fabric_node::NodeEvent::SessionClosed { proto, bytes_tx, bytes_rx, .. }
+                    if proto == "/peercap/tcp/1.0.0" =>
+                {
+                    closed = Some((bytes_tx, bytes_rx));
                 }
                 _ => {}
             }

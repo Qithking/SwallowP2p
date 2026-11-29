@@ -80,6 +80,12 @@ impl MqttGw {
     }
 }
 
+/// 对端/broker 接收缓冲硬上限（8 MiB，与 HTTP 网关请求体上限同口径）：
+/// 恶意超大报文持续累积超限按协议违规断连（防内存被撑爆）
+/// （设计预留常量，接收缓冲接线后启用）
+#[allow(dead_code)]
+const MQTT_RECV_BUF_MAX: usize = 8 * 1024 * 1024;
+
 // ---------- MQTT 3.1.1 最小编解码（手写；仅覆盖网关透传所需报文形态） ----------
 
 /// 剩余长度 varint 解码：Ok(Some((值, 消费字节数))) = 完整；
@@ -357,6 +363,12 @@ impl MqttGw {
                         FrameKind::Data => {
                             ctx.stats.add_rx(f.payload.len() as u64);
                             peer_buf.extend_from_slice(&f.payload);
+                            // 接收缓冲硬上限：恶意超大报文累积超限按协议违规断连
+                            if peer_buf.len() > MQTT_RECV_BUF_MAX {
+                                return Err(FabricError::ProtocolViolation(
+                                    "NET-003 MQTT 接收缓冲超限（对端报文累积 > 8 MiB）".into(),
+                                ));
+                            }
                         }
                         _ => {} // ACK/PING 无对位
                     },
@@ -367,7 +379,15 @@ impl MqttGw {
                     Ok(Err(_)) | Ok(Ok(0)) => {
                         return Err(FabricError::Mqtt("MQTT-001 broker 连接中断".into()))
                     }
-                    Ok(Ok(n)) => bro_buf.extend_from_slice(&rbuf[..n]),
+                    Ok(Ok(n)) => {
+                        bro_buf.extend_from_slice(&rbuf[..n]);
+                        // broker 方向同样设缓冲硬上限（防累积超限）
+                        if bro_buf.len() > MQTT_RECV_BUF_MAX {
+                            return Err(FabricError::ProtocolViolation(
+                                "NET-003 MQTT broker 接收缓冲超限（累积 > 8 MiB）".into(),
+                            ));
+                        }
+                    }
                 },
             }
             // 对端报文逐包处理（违规断连 / 白名单拒绝不转发 / 合规转发 broker）
@@ -422,7 +442,15 @@ impl MqttGw {
                             }
                         }
                         if denied.is_empty() {
-                            if broker.write_all(&packet_bytes(b1, &body)).await.is_err() {
+                            // 转发前把各 filter 请求 QoS 钳制为 min(qos,1)（与本地 SUBACK
+                            // 授予口径一致）：qos=2 会被 broker 授予 exactly-once，后续
+                            // PUBREC/PUBREL 在本端 parse 被当未知报文导致断连
+                            let mut clamped = pid.to_be_bytes().to_vec();
+                            for (f, q) in &subs {
+                                clamped.extend(encode_str(f));
+                                clamped.push((*q).min(1));
+                            }
+                            if broker.write_all(&packet_bytes(b1, &clamped)).await.is_err() {
                                 return Err(FabricError::Mqtt("MQTT-001 broker 连接中断".into()));
                             }
                         } else {
@@ -926,6 +954,52 @@ mod tests {
         assert_eq!(body, [0x00, 0x09, 0x01]); // pid=9 授予 qos1
         assert_eq!(rec.lock().unwrap().packets.len(), 1); // SUBSCRIBE 已达 broker
         close(w, h).await;
+    }
+
+    /// SUBSCRIBE 转发前 granted QoS 钳制回归（评审①）：请求 qos=2 → 转达 broker 的
+    /// SUBSCRIBE 中 qos 被钳为 1（与本地 SUBACK min(qos,1) 口径一致；否则 broker 授
+    /// exactly-once 后 PUBREC/PUBREL 在本端 parse 被当未知报文断连）
+    #[tokio::test]
+    async fn e2e_subscribe_qos2_clamped_before_forward() {
+        let (addr, rec) = spawn_broker(vec![]).await;
+        let g = gw(&addr.to_string(), &[], &["sensors/#"]);
+        let (mut w, mut r, h) = drive(g, ctx(11)).await;
+        send_pkt(&mut w, &connect_pkt("c11")).await;
+        let _ = read_packet(&mut r).await; // CONNACK
+        send_pkt(&mut w, &subscribe_pkt(21, &[("sensors/t", 2)])).await;
+        // broker 原样回显请求 qos 作为授予码 → 应为钳制后的 1
+        let (b1, body) = read_packet(&mut r).await;
+        assert_eq!(b1, 0x90);
+        assert_eq!(body, [0x00, 0x15, 0x01], "SUBACK 授予应为钳制后的 qos1");
+        // broker 收到的 SUBSCRIBE 中 qos 字节应为 1（而非 2）
+        let pkts = rec.lock().unwrap().packets.clone();
+        assert_eq!(pkts.len(), 1);
+        let subs = parse_subscribe(&pkts[0].1).unwrap().1;
+        assert_eq!(subs, vec![("sensors/t".into(), 1)], "转发前应钳制为 min(qos,1)");
+        close(w, h).await;
+    }
+
+    /// 接收缓冲硬上限回归（评审②）：恶意对端发送"声明超大剩余长度 + 持续 DATA 帧"
+    /// 使 peer_buf 累积超 8 MiB → 协议违规断连（防内存被撑爆）
+    #[tokio::test]
+    async fn e2e_recv_buffer_over_limit_disconnects() {
+        let (addr, _) = spawn_broker(vec![]).await;
+        let g = gw(&addr.to_string(), &["s/#"], &["s/#"]);
+        let (mut w, _r, h) = drive(g, ctx(10)).await;
+        send_pkt(&mut w, &connect_pkt("c10")).await;
+        // 报文头：PUBLISH + 剩余长度声明 268435455（永不完整，数据持续留在缓冲）
+        let head = vec![0x30u8, 0xFF, 0xFF, 0xFF, 0x7F];
+        w.send(Frame::new(FrameKind::Data, 0, head).unwrap()).await.unwrap();
+        // 持续灌 1 MiB DATA 帧，累计 9 MiB 超过上限；网关断连后发送失败即停
+        let chunk = vec![0x41u8; MAX_PAYLOAD_BYTES];
+        for _ in 0..9 {
+            if w.send(Frame::new(FrameKind::Data, 0, chunk.clone()).unwrap()).await.is_err() {
+                break; // 网关已超限断连
+            }
+        }
+        let err = h.await.unwrap().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("接收缓冲超限"), "got: {msg}");
     }
 
     /// $SYS / 白名单外订阅：本地 SUBACK 0x80、不达 broker、违规记录 MQTT-002、会话继续

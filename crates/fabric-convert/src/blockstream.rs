@@ -37,6 +37,8 @@ pub const ACK_WINDOW: u32 = 4;
 const MSG_BLK: u8 = 0x01;
 /// 无进展重传间隔默认值（发送端按块重传）
 pub const RETRANSMIT_DEFAULT: Duration = Duration::from_secs(1);
+/// BEGIN total_len 合理上限（1 TiB）：防恶意超大声明撑爆块数/水位计算（FS-001 拒绝）
+pub const MAX_TOTAL_LEN: u64 = 1024 * 1024 * 1024 * 1024;
 
 /// 块流参数（PF 6.7 现状值；上层可调重传间隔）
 #[derive(Debug, Clone)]
@@ -138,8 +140,26 @@ impl Begin {
     }
 
     pub fn parse(payload: &[u8]) -> Result<Self, FabricError> {
-        serde_json::from_slice(payload)
-            .map_err(|e| FabricError::ProtocolViolation(format!("BEGIN 信封非法: {e}")))
+        let b: Self = serde_json::from_slice(payload)
+            .map_err(|e| FabricError::ProtocolViolation(format!("BEGIN 信封非法: {e}")))?;
+        // op 必须为 fs-begin（BEGIN 报文标识；防其他 META 信封误入块流）
+        if b.op != "fs-begin" {
+            return Err(FabricError::Fs(format!("FS-001 BEGIN op 非法: {}", b.op)));
+        }
+        // path 必须已过 normalize_path（重校验幂等：拒绝 .. 穿越与空路径，FS-001）
+        normalize_path(&b.path)?;
+        // job-id 须由上层生成且非空（续传键第一段）
+        if b.job_id.is_empty() {
+            return Err(FabricError::Fs("FS-001 job-id 为空（续传键须由上层生成）".into()));
+        }
+        // total_len 合理上限（防恶意超大声明）
+        if b.total_len > MAX_TOTAL_LEN {
+            return Err(FabricError::Fs(format!(
+                "FS-001 total_len 超上限（{} > {MAX_TOTAL_LEN}）",
+                b.total_len
+            )));
+        }
+        Ok(b)
     }
 }
 
@@ -182,9 +202,12 @@ fn decode_ack(frame: &Frame) -> Result<u32, FabricError> {
 
 // ---------- 内部工具 ----------
 
-fn total_blocks(total_len: u64) -> u32 {
-    // 向上取整块数（std div_ceil，避免手写 (n + size - 1) / size）
-    (total_len.div_ceil(BLOCK_SIZE as u64)) as u32
+/// 总块数（向上取整）。块数超 u32 上限按 FS-001 拒绝——禁用 `as u32` 强转
+/// （如 2^56 块会被截为 0，导致接收端把续传水位误判为越界而清空续传集合）
+fn total_blocks(total_len: u64) -> Result<u32, FabricError> {
+    let blocks = total_len.div_ceil(BLOCK_SIZE as u64);
+    u32::try_from(blocks)
+        .map_err(|_| FabricError::Fs(format!("FS-001 total_len 过大（块数 {blocks} 超 u32 上限）")))
 }
 
 /// 第 seq 块的期望字节数（末块可为部分块）
@@ -230,7 +253,7 @@ where
     S: AsyncRead + Unpin + Send,
 {
     let SessionIo { mut reader, mut writer } = io;
-    let total = total_blocks(begin.total_len);
+    let total = total_blocks(begin.total_len)?;
 
     // BEGIN
     writer.send(begin.encode()?).await?;
@@ -374,7 +397,7 @@ where
         }
     };
     let key = ResumeKey { job_id: begin.job_id.clone(), path: begin.path.clone() };
-    let total = total_blocks(begin.total_len);
+    let total = total_blocks(begin.total_len)?;
 
     // 2. 续传高水位（记录矛盾或超界按全新处理）
     let mut expected = store.watermark(&key).unwrap_or(0);
@@ -443,12 +466,27 @@ mod tests {
     use super::*;
     use crate::converter::SessionStats;
     use std::io::Cursor;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use tokio::io::duplex;
     use tokio::time::timeout;
 
     /// 确定性伪随机样本
     fn sample(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// 永不就绪的源（poll_read 恒 Pending）：供"恶意超进度 ACK"测试消除
+    /// tokio::select! 竞态——源挂起后发块分支不再执行，恶意 ACK 必在 next=0 时被处理
+    struct PendingSrc;
+    impl AsyncRead for PendingSrc {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
     }
 
     fn cfg(retransmit_ms: u64) -> BlockStreamConfig {
@@ -464,6 +502,75 @@ mod tests {
         assert_eq!(normalize_path("docs/./report//final.bin").unwrap(), "docs/report/final.bin");
         assert_eq!(normalize_path("a/b.txt").unwrap(), "a/b.txt");
         assert!(matches!(ResumeKey::new("", "x"), Err(FabricError::Fs(m)) if m.contains("FS-001")));
+    }
+
+    /// BEGIN 守卫回归（评审⑤⑥）：op 非法 / path 未规范化 / job_id 为空 / total_len 超上限
+    /// 一律按 FS-001 拒绝
+    #[test]
+    fn begin_parse_guards_fs001() {
+        let ok = Begin {
+            op: "fs-begin".into(),
+            job_id: "j".into(),
+            path: "a/b.bin".into(),
+            total_len: 1024,
+        };
+        assert!(Begin::parse(&serde_json::to_vec(&ok).unwrap()).is_ok());
+
+        let bad_op = Begin { op: "other-op".into(), ..ok.clone() };
+        assert!(matches!(Begin::parse(&serde_json::to_vec(&bad_op).unwrap()),
+            Err(FabricError::Fs(m)) if m.contains("FS-001")));
+
+        let bad_path = Begin { path: "../etc".into(), ..ok.clone() };
+        assert!(matches!(Begin::parse(&serde_json::to_vec(&bad_path).unwrap()),
+            Err(FabricError::Fs(m)) if m.contains("FS-001")));
+
+        let empty_job = Begin { job_id: "".into(), ..ok.clone() };
+        assert!(matches!(Begin::parse(&serde_json::to_vec(&empty_job).unwrap()),
+            Err(FabricError::Fs(m)) if m.contains("FS-001")));
+
+        let huge_len = Begin { total_len: MAX_TOTAL_LEN + 1, ..ok.clone() };
+        assert!(matches!(Begin::parse(&serde_json::to_vec(&huge_len).unwrap()),
+            Err(FabricError::Fs(m)) if m.contains("FS-001")));
+    }
+
+    /// total_blocks 强转截断回归（评审⑤）：块数超 u32 用 try_from 拒绝（FS-001），
+    /// 不再静默截断（如 2^32 块截为 0 会清空续传集合）
+    #[test]
+    fn total_blocks_rejects_u32_overflow() {
+        assert_eq!(total_blocks(0).unwrap(), 0);
+        assert_eq!(total_blocks(BLOCK_SIZE as u64 - 1).unwrap(), 1);
+        // 块数 2^32 超 u32 上限 → FS-001 拒绝
+        let huge = (u32::MAX as u64 + 1) * BLOCK_SIZE as u64;
+        assert!(matches!(total_blocks(huge), Err(FabricError::Fs(m)) if m.contains("FS-001")));
+    }
+
+    /// 恶意超大 BEGIN 回归（评审⑤）：total_len 超上限的 BEGIN 在接收端按 FS-001 拒绝，
+    /// 且不清空既有续传水位（强转截断为 0 时的旧缺陷会把续传集合清掉）
+    #[tokio::test]
+    async fn begin_total_len_over_limit_rejected_fs001() {
+        let key = ResumeKey::new("job-huge", "a.bin").unwrap();
+        let store = Arc::new(InMemoryResumeStore::default());
+        store.set_watermark(&key, 3); // 既有未完成水位
+        let (a, b) = duplex(4096);
+        let mut sio = SessionIo::new(Box::new(a));
+        let recv = tokio::spawn(recv_file(
+            SessionIo::new(Box::new(b)),
+            Vec::new(),
+            store.clone(),
+            BlockStreamConfig::default(),
+            Arc::new(SessionStats::default()),
+            None,
+        ));
+        let huge = Begin {
+            op: "fs-begin".into(),
+            job_id: key.job_id.clone(),
+            path: key.path.clone(),
+            total_len: MAX_TOTAL_LEN + 1,
+        };
+        sio.writer.send(huge.encode().unwrap()).await.unwrap();
+        let err = recv.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("FS-001"), "实际: {err}");
+        assert_eq!(store.watermark(&key), Some(3), "恶意 BEGIN 不得清空既有续传水位");
     }
 
     /// 正常传输（3 块含部分末块）：内容一致、逐块校验通过、完成即清键
@@ -528,6 +635,7 @@ mod tests {
 
     /// 恶意 ACK 防御（P1-2 回归）：主循环水位超发送进度 → 协议违规拒绝
     /// （否则 next-acked u32 下溢：debug panic / release 回绕卡死重传判定）
+    /// 源用 PendingSrc 挂起发块分支，确保 ACK(2) 一定在发送进度推进前被读取
     #[tokio::test]
     async fn malicious_ack_over_progress_rejected() {
         let source = sample(BLOCK_SIZE * 2);
@@ -535,7 +643,7 @@ mod tests {
         let (a, b) = duplex(2 << 20);
         let sender = tokio::spawn(send_file(
             SessionIo::new(Box::new(a)),
-            Cursor::new(source.clone()),
+            PendingSrc,
             Begin::new(&key, source.len() as u64),
             BlockStreamConfig::default(),
             Arc::new(SessionStats::default()),

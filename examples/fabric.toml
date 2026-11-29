@@ -21,7 +21,3 @@ dht = false                     # L3 Kademlia（可选，默认关闭 FR-CONN-01
 [relay]
 role = false        # true 时随 serve 一并拉起 relay + rendezvous 服务角色
 # limits 预设与 PF 4.4 一致：reserve_ttl=2h / bandwidth=4Mbps / sessions=64 / allowed_peers
-
-[observability]
-log_format = "json"             # tracing 结构化 JSON（NFR-OBS-01）
-snapshot_interval = "60s"       # 流量快照（NFR-OBS-02）

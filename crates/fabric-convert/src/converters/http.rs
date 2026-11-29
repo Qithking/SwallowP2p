@@ -2,8 +2,9 @@
 //!
 //! 语义：对端以"方法 + 路径"调用本机（或本机可达）HTTP 服务，基座做代理与出站目标收敛。
 //! 线上契约（META + DATA 帧承载，续用 EOM 标志）：
-//! - 请求 = META 帧 JSON `HttpApiRequest{method,path,headers,body_len}` + body DATA 帧序列（末帧 EOM）
-//! - 响应 = META 帧 JSON `HttpApiResponse{status,headers,body_len,truncated,error}` + body DATA 帧序列
+//! 请求 = META 帧 JSON `HttpApiRequest{method,path,headers,body_len}` + body DATA 帧序列（末帧 EOM）；
+//! 响应 = META 帧 JSON `HttpApiResponse{status,headers,body_len,truncated,error}` + body DATA 帧序列。
+//!
 //! 错误路径：信封非法/乱序 → NET-003 协议违规（断连）；ACL 未命中 → error 信封 "HTTP-002 ..."（会话
 //! 继续）；SSRF/解析漂移 → "HTTP-003 ..."；上游失败/超时 → 502；请求体超限 → 413。
 //!
@@ -112,7 +113,7 @@ enum Seg {
 /// 编译路径模板：按段分词；`*` 仅单段且仅末段；`**` 一律拒绝（PF 6.8）
 fn compile_template(t: &str) -> Result<Vec<Seg>, FabricError> {
     let segs: Vec<&str> = t.trim_matches('/').split('/').collect();
-    if segs.iter().any(|s| *s == "**") {
+    if segs.contains(&"**") {
         return Err(FabricError::Config(format!("HTTP 模板含 '**'（一律拒绝）: {t}")));
     }
     let star_pos = segs.iter().position(|s| *s == "*");
@@ -354,21 +355,17 @@ impl HttpGw {
         let mut buf: Vec<u8> = Vec::new();
         let mut truncated = false;
         let mut body = body;
-        loop {
-            match tokio::time::timeout(self.cfg.upstream_timeout, body.frame()).await {
-                Ok(Some(Ok(frame))) => {
-                    if let Some(data) = frame.data_ref() {
-                        let over = buf.len() + data.len() > self.cfg.max_resp_bytes;
-                        if over {
-                            let take = self.cfg.max_resp_bytes - buf.len();
-                            buf.extend_from_slice(&data[..take]);
-                            truncated = true;
-                            break;
-                        }
-                        buf.extend_from_slice(data);
-                    }
+        // 逐帧收集；结束 / 错误 / 停滞超时退出循环：以已收字节回给对端
+        while let Ok(Some(Ok(frame))) = tokio::time::timeout(self.cfg.upstream_timeout, body.frame()).await {
+            if let Some(data) = frame.data_ref() {
+                let over = buf.len() + data.len() > self.cfg.max_resp_bytes;
+                if over {
+                    let take = self.cfg.max_resp_bytes - buf.len();
+                    buf.extend_from_slice(&data[..take]);
+                    truncated = true;
+                    break;
                 }
-                _ => break, // 结束 / 错误 / 停滞超时：以已收字节回给对端
+                buf.extend_from_slice(data);
             }
         }
         (
@@ -434,14 +431,18 @@ async fn read_frame(
     }
 }
 
-/// 读取请求体：DATA 帧序列累计 body_len 字节（提前 EOM / 超量均计违规）
+/// 读取请求体：DATA 帧序列累计 body_len 字节（提前 EOM / 超量均计违规）。
+/// 缓冲硬上限 max：超出部分不进缓冲（丢弃）但继续收完声明长度，保持帧流同步，
+/// 供调用方按信封声明回 413（防恶意超大 body_len 无上限累积内存）。
 async fn read_body(
     reader: &mut FramedRead<ReadHalf<RawStream>, FrameCodec>,
     body_len: usize,
+    max: usize,
     idle: Duration,
 ) -> Result<Vec<u8>, FabricError> {
-    let mut body = Vec::with_capacity(body_len.min(64 * 1024));
-    while body.len() < body_len {
+    let mut body = Vec::with_capacity(body_len.min(max).min(64 * 1024));
+    let mut total: usize = 0; // 实收字节总数（含被上限钳制丢弃的部分）
+    while total < body_len {
         let Some(f) = read_frame(reader, idle).await? else {
             return Err(FabricError::ProtocolViolation(
                 "NET-003 body 未收完对端即关闭".into(),
@@ -449,13 +450,16 @@ async fn read_body(
         };
         match f.kind {
             FrameKind::Data => {
-                body.extend_from_slice(&f.payload);
-                if body.len() > body_len {
+                total += f.payload.len();
+                if total > body_len {
                     return Err(FabricError::ProtocolViolation(
                         "NET-003 请求体超信封 body_len".into(),
                     ));
                 }
-                if f.is_eom() && body.len() < body_len {
+                // 缓冲硬上限：超出 max 的载荷不进缓冲（丢弃），流继续收完保持同步
+                let room = max.saturating_sub(body.len());
+                body.extend_from_slice(&f.payload[..f.payload.len().min(room)]);
+                if f.is_eom() && total < body_len {
                     return Err(FabricError::ProtocolViolation(
                         "NET-003 提前 EOM（body 不完整）".into(),
                     ));
@@ -540,18 +544,15 @@ impl Converter for HttpGw {
                     "NET-003 HTTP 请求信封非法".into(),
                 ));
             };
-            // 读请求体
-            let body = match read_body(&mut io.reader, req.body_len, idle).await {
+            // 读请求体（缓冲硬上限 = max_req_bytes：超出部分丢弃但收完流，保持帧同步）
+            let body = match read_body(&mut io.reader, req.body_len, self.cfg.max_req_bytes, idle)
+                .await
+            {
                 Ok(b) => b,
-                Err(e) => {
-                    if e.to_string().contains("NET-003") {
-                        return Err(e);
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             };
-            // 请求体上限 → 413（会话继续）
-            if body.len() > self.cfg.max_req_bytes {
+            // 请求体超限（按信封声明判定，缓冲已被钳制）→ 413（会话继续）
+            if req.body_len > self.cfg.max_req_bytes {
                 let r = HttpApiResponse::err(413, "HTTP-001 请求体超限");
                 write_response(&mut io.writer, &r, &[]).await?;
                 continue;
@@ -832,9 +833,9 @@ mod tests {
         (resp, body)
     }
 
-    async fn close_session(w: &mut TestW, handle: tokio::task::JoinHandle<Result<(), FabricError>>) {
+    async fn close_session(mut w: TestW, handle: tokio::task::JoinHandle<Result<(), FabricError>>) {
         w.send(Frame::close("test done").unwrap()).await.unwrap();
-        drop(w);
+        drop(w); // 释放 writer 半边，网关读到 EOF
         handle.await.unwrap().unwrap();
     }
 
@@ -872,7 +873,7 @@ mod tests {
         assert!(up_header(&rec, "x-custom").is_some(), "自定义头透传");
         assert_eq!(up_header(&rec, "x-peercap-jti"), Some("42"), "受控头=会话ID");
         assert_eq!(rec.body, b"hello-upstream");
-        close_session(&mut w, handle).await;
+        close_session(w, handle).await;
     }
 
     #[tokio::test]
@@ -892,7 +893,7 @@ mod tests {
         assert_eq!(up_header_of(&resp, "location").as_deref(), Some("http://169.254.169.254/latest"));
         assert!(body.is_empty());
         assert_eq!(recs.lock().unwrap().len(), 1, "不跟随：仅一次上游请求");
-        close_session(&mut w, handle).await;
+        close_session(w, handle).await;
     }
 
     fn up_header_of(resp: &HttpApiResponse, name: &str) -> Option<String> {
@@ -911,7 +912,7 @@ mod tests {
         assert!(resp.truncated, "截断标志置位");
         assert_eq!(resp.body_len, 100);
         assert_eq!(body.len(), 100);
-        close_session(&mut w, handle).await;
+        close_session(w, handle).await;
     }
 
     #[tokio::test]
@@ -931,7 +932,7 @@ mod tests {
         let (resp2, body2) = read_response(&mut r).await;
         assert_eq!(resp2.status, 200);
         assert_eq!(body2, b"ok");
-        close_session(&mut w, handle).await;
+        close_session(w, handle).await;
     }
 
     #[tokio::test]
@@ -960,7 +961,7 @@ mod tests {
         assert_eq!(resp2.status, 502);
         assert!(resp2.error.unwrap().contains("HTTP-003"), "漂移拒绝");
         assert_eq!(recs.lock().unwrap().len(), 1, "漂移后不产生新上游请求");
-        close_session(&mut w, handle).await;
+        close_session(w, handle).await;
     }
 
     #[tokio::test]
@@ -973,7 +974,41 @@ mod tests {
         assert_eq!(resp.status, 413);
         assert!(body.is_empty());
         assert_eq!(recs.lock().unwrap().len(), 0, "超限不转发");
-        close_session(&mut w, handle).await;
+        close_session(w, handle).await;
+    }
+
+    /// read_body 缓冲硬上限回归（评审③）：多帧累计超限（声明 body_len 4096 > 上限 1024，
+    /// DATA 帧逐帧到达）→ 缓冲被钳制、按信封声明回 413，且会话继续、后续请求正常服务
+    #[tokio::test]
+    async fn e2e_req_body_multi_frame_over_limit_413_session_continues() {
+        let (addr, recs) = spawn_upstream(vec![(200, vec![], b"ok".to_vec())]).await;
+        let g = gw(&format!("http://{addr}"), &["/*"], |c| c.max_req_bytes = 1024);
+        let (mut w, mut r, handle) = drive(g, 4).await;
+        // META 声明 body_len=4096，分 4 帧 × 1 KiB 发送（末帧 EOM）
+        let env = HttpApiRequest {
+            method: "POST".into(),
+            path: "/upload".into(),
+            headers: BTreeMap::new(),
+            body_len: 4096,
+        };
+        w.send(Frame::new(FrameKind::Meta, 0, serde_json::to_vec(&env).unwrap()).unwrap())
+            .await
+            .unwrap();
+        for i in 0..4u8 {
+            let last = i == 3;
+            let flags = if last { crate::frame::FLAG_EOM } else { 0 };
+            w.send(Frame::new(FrameKind::Data, flags, vec![i; 1024]).unwrap()).await.unwrap();
+        }
+        let (resp, body) = read_response(&mut r).await;
+        assert_eq!(resp.status, 413, "累计超限应回 413");
+        assert!(body.is_empty());
+        assert_eq!(recs.lock().unwrap().len(), 0, "超限不转发");
+        // 会话继续：合法请求仍可服务（/* 单段通配 → 用单段路径）
+        send_request(&mut w, "GET", "/data", b"", &[]).await;
+        let (resp2, body2) = read_response(&mut r).await;
+        assert_eq!(resp2.status, 200);
+        assert_eq!(body2, b"ok");
+        close_session(w, handle).await;
     }
 
     #[tokio::test]
@@ -998,6 +1033,6 @@ mod tests {
         send_request(&mut w, "GET", "/c", b"", &[]).await;
         let _ = read_response(&mut r).await;
         assert!(t0.elapsed() >= Duration::from_millis(380), "第 3 请求被限速延迟: {:?}", t0.elapsed());
-        close_session(&mut w, handle).await;
+        close_session(w, handle).await;
     }
 }

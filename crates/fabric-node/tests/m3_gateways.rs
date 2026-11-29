@@ -207,6 +207,10 @@ async fn httpapi_end_to_end() {
     b.dial(&dial_addr).await.expect("消费端拨号失败");
     b.wait_connected(&a.peer_id(), Duration::from_secs(10)).await.expect("连接未建立");
     assert_eq!(b.peer_state(&a.peer_id()), Some(ConnState::Connected), "连接态须为 Connected");
+    // 强制首协议（PF v1.3 4.6.4）：open_stream 前置等待口令验证通过（与生产口径一致）
+    b.wait_verified(&a.peer_id(), DIAL_TIMEOUT)
+        .await
+        .expect("口令验证应通过（open_stream 前置条件）");
 
     // open 握手（target 为空：HttpGw 的资源由自身 ACL 管控，Gate target "*" 全放行）
     let mut io = b
@@ -470,6 +474,10 @@ async fn mqtt_end_to_end() {
     b.dial(&dial_addr).await.expect("消费端拨号失败");
     b.wait_connected(&a.peer_id(), Duration::from_secs(10)).await.expect("连接未建立");
     assert_eq!(b.peer_state(&a.peer_id()), Some(ConnState::Connected), "连接态须为 Connected");
+    // 强制首协议（PF v1.3 4.6.4）：open_stream 前置等待口令验证通过（与生产口径一致）
+    b.wait_verified(&a.peer_id(), DIAL_TIMEOUT)
+        .await
+        .expect("口令验证应通过（open_stream 前置条件）");
 
     let mut io = b
         .open_stream(&dial_addr, MQTT_PROTO, DIAL_TIMEOUT)
@@ -574,6 +582,10 @@ async fn cast_end_to_end() {
     b.dial(&dial_addr).await.expect("消费端拨号失败");
     b.wait_connected(&a.peer_id(), Duration::from_secs(10)).await.expect("连接未建立");
     assert_eq!(b.peer_state(&a.peer_id()), Some(ConnState::Connected), "连接态须为 Connected");
+    // 强制首协议（PF v1.3 4.6.4）：open_stream 前置等待口令验证通过（与生产口径一致）
+    b.wait_verified(&a.peer_id(), DIAL_TIMEOUT)
+        .await
+        .expect("口令验证应通过（open_stream 前置条件）");
 
     // open 握手：target = channel 名（Gate target "*" 放行）
     let mut io = b

@@ -10,7 +10,7 @@ pub enum FabricError {
     ProtocolViolation(String),
     #[error("NET-004 relay 预留失败: {0}")]
     RelayReservation(String),
-    /// TcpForward 错误段位（PF 6.2：TP-001 会话超限 / TP-002 目标连接失败 / TP-003 目标不在白名单）
+    /// TcpForward 错误段位（PF 6.2：TP-001 会话超限 / TP-002 目标连接失败；TP-003 全仓无产出点，已随段位清单移除）
     #[error("{0}")]
     Tp(String),
     /// UdpSession 错误段位（PF 6.3：UDP-001..；仅出站，禁广播/多播）
@@ -26,6 +26,8 @@ pub enum FabricError {
     #[error("{0}")]
     Fs(String),
     /// HttpGw 错误段位（PF 6.8：HTTP-001 会话超限 / HTTP-002 ACL 未命中 / HTTP-003 出站目标校验失败）
+    /// HTTP-001 复用语义清单（HTTP 会话级错误统一登记）：method 非法、请求构造失败、
+    /// 请求体超限（413）、上游失败（502）、上游超时（504）
     #[error("{0}")]
     Http(String),
     /// MqttGw 错误段位（PF 6.9：MQTT-001 连接类 / MQTT-002 主题白名单拒绝 / MQTT-003 QoS 超限）

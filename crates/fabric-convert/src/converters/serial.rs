@@ -129,7 +129,6 @@ impl Converter for SerialTap {
 mod tests {
     use super::*;
     use crate::converter::SessionStats;
-    use crate::frame::FrameCodec;
 
     fn ctx(params: &str) -> SessionCtx {
         SessionCtx {

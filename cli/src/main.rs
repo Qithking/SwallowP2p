@@ -63,11 +63,14 @@ enum Cmd {
         #[command(subcommand)]
         op: GwOp,
     },
-    /// 自建中继/登记点角色（PF 4.4：relay + rendezvous 同进程）
+    /// 自建中继/登记点角色（PF 4.4：relay + rendezvous 同进程；PFR-S3-06① 统一子命令口径）
     Relay {
-        /// relay 配置（fabric.toml 同构；[relay] role=true 生效）
+        /// relay 配置（fabric.toml 同构；[relay] role=true 生效）——旧口径 fallback：
+        /// 无子命令时使用（保持 fabric relay --config relay.toml 直跑可用）
         #[arg(long, default_value = "relay.toml")]
         config: PathBuf,
+        #[command(subcommand)]
+        op: Option<RelayOp>,
     },
     /// 声明式常驻形态：一份配置启动全部角色（FR-SRV-01，PFA 4.2）
     Serve {
@@ -104,7 +107,7 @@ enum TokenOp {
         /// 固定口令（不过期；与 --ttl 互斥语义，fixed 优先）
         #[arg(long)]
         fixed: bool,
-        /// 临时口令有效期（如 24h / 30m / 纯数字秒；缺省 24h）
+        /// 临时口令有效期（如 24h / 30m / 30s / 纯数字秒；缺省 24h）
         #[arg(long, default_value = "24h")]
         ttl: String,
         /// fabric.toml 路径（读 [auth].tokens_file；缺省 ~/.fabric/tokens.toml）
@@ -180,9 +183,10 @@ enum TunnelOp {
     Open {
         /// 本机镜像监听端口（默认仅绑定 127.0.0.1，FR-GATE-05）
         local_port: u16,
-        /// 对端地址（须携带 /p2p/<PeerId> 段；可用 discover 输出）
-        #[arg(long)]
-        addr: String,
+        /// 对端地址（须携带 /p2p/<PeerId> 段；可用 discover 输出；架构文档命令树口径为 --via，
+        /// --addr 为旧用法别名保持兼容）
+        #[arg(long, alias = "addr")]
+        via: String,
         /// 隧道协议：echo（联调）/ tcp / udp / uds / serial（M2 传输类转换器）
         #[arg(long, default_value = "echo")]
         proto: String,
@@ -204,6 +208,17 @@ enum TunnelOp {
         token: Option<String>,
         /// 配置文件路径（缺省读 [[peer]] 持久目标表作凭据来源，PF v1.3 4.6.4）
         #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+}
+
+/// relay 子命令（PFR-S3-06① 统一口径：fabric relay run --config relay.toml）
+#[derive(Subcommand)]
+enum RelayOp {
+    /// 启动 relay + rendezvous 服务角色（配置 [relay] role=true 生效）
+    Run {
+        /// relay 配置（fabric.toml 同构；[relay] role=true 生效）
+        #[arg(long, default_value = "relay.toml")]
         config: PathBuf,
     },
 }
@@ -270,9 +285,9 @@ async fn main() -> Result<()> {
         Cmd::Discover { config, timeout } => discover(config, timeout).await?,
         Cmd::Allow { op } => allow(op)?,
         Cmd::Tunnel {
-            op: TunnelOp::Open { local_port, addr, proto, target, timeout, key_file, id, token, config },
+            op: TunnelOp::Open { local_port, via, proto, target, timeout, key_file, id, token, config },
         } => {
-            tunnel_open(local_port, &addr, &proto, &target, timeout, key_file, id, token, &config)
+            tunnel_open(local_port, &via, &proto, &target, timeout, key_file, id, token, &config)
                 .await?
         }
         Cmd::Gw { op } => match op {
@@ -280,7 +295,15 @@ async fn main() -> Result<()> {
             GwOp::Mqtt { broker, sub, for_peers, config } => gw_mqtt(&broker, sub, &for_peers, &config).await?,
         },
         Cmd::Serve { config } => serve(config, false).await?,
-        Cmd::Relay { config } => serve(config, true).await?,
+        Cmd::Relay { config, op } => {
+            // PFR-S3-06① 子命令口径优先：relay run --config x；无子命令时回退顶层
+            // --config 直跑（旧口径兼容，两者最终同走 serve(force_relay=true)）
+            let config = match op {
+                Some(RelayOp::Run { config }) => config,
+                None => config,
+            };
+            serve(config, true).await?
+        }
         Cmd::Status { json, config } => status(json, config)?,
         Cmd::Peers => peers_cmd()?,
     }
@@ -300,16 +323,23 @@ fn tokens_file_of(config: &PathBuf) -> Result<PathBuf> {
         .unwrap_or_else(|| NodeConfig::default_fabric_dir().join("tokens.toml")))
 }
 
-/// TTL 解析（PF 4.6.3 CLI 口径）：24h / 30m / 纯数字（秒）
+/// TTL 解析（PF 4.6.3 CLI 口径）：24h / 30m / 30s / 纯数字（秒）；
+/// h/m 换算统一 checked 乘法，溢出显式报错（替代普通乘法 debug panic / release 回绕）
 fn parse_ttl(s: &str) -> Result<u64> {
     let secs = if let Some(h) = s.strip_suffix('h') {
-        h.parse::<u64>().map(|n| n * 3600)
+        h.parse::<u64>().map(|n| n.checked_mul(3600))
     } else if let Some(m) = s.strip_suffix('m') {
-        m.parse::<u64>().map(|n| n * 60)
+        m.parse::<u64>().map(|n| n.checked_mul(60))
+    } else if let Some(sec) = s.strip_suffix('s') {
+        sec.parse::<u64>().map(Some)
     } else {
-        s.parse::<u64>()
+        s.parse::<u64>().map(Some)
     };
-    secs.with_context(|| format!("非法 ttl {s}（示例：24h / 30m / 86400）"))
+    // 解析失败（非法格式）与换算溢出（checked 乘法返回 None）分别报清晰错误
+    match secs.with_context(|| format!("非法 ttl {s}（示例：24h / 30m / 30s / 86400）"))? {
+        Some(n) => Ok(n),
+        None => bail!("ttl 溢出（{s}）：换算秒数超出 u64 上限"),
+    }
 }
 
 /// 短 id 轻校验（16 hex；权威校验在 auth 模块短 id 比对）
@@ -471,9 +501,11 @@ fn allow(op: AllowOp) -> Result<()> {
 
 /// tunnel open（FR-CLI-01）：本地镜像端口 ↔ 加密子流。
 /// echo 联调形态（M1）；tcp/uds/serial 字节流镜像 + udp 数据报镜像（M2 传输类转换器）。
+// 参数与 tunnel open 命令树参数一一对应（9 个），保持直传形态，显式豁免参数数上限告警
+#[allow(clippy::too_many_arguments)]
 async fn tunnel_open(
     local_port: u16,
-    addr: &str,
+    via: &str,
     proto: &str,
     target: &str,
     timeout_secs: u64,
@@ -508,7 +540,7 @@ async fn tunnel_open(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     println!("本端 PeerId: {}", node.peer_id());
     let timeout = Duration::from_secs(timeout_secs);
-    let addr = addr.to_string();
+    let via = via.to_string();
 
     // 临时凭据直传（PF v1.3 4.6.4：--token/--id 成对提供，仅本进程内存登记，不落盘）
     match (&id, &token) {
@@ -516,7 +548,7 @@ async fn tunnel_open(
             if !valid_short_id(i) {
                 bail!("--id 须为 16 位十六进制短 id（服务端 fabric id init 输出 ShortId）");
             }
-            node.add_credential(i, &addr, t, "tunnel-open");
+            node.add_credential(i, &via, t, "tunnel-open");
             println!("已登记临时凭据：目标短 id {i}");
         }
         (None, None) => {}
@@ -529,7 +561,7 @@ async fn tunnel_open(
             .await
             .with_context(|| format!("镜像监听 127.0.0.1:{local_port}/udp 失败"))?;
         let sock = Arc::new(sock);
-        println!("镜像监听 127.0.0.1:{local_port}/udp ⇄ {addr}（target={target}；Ctrl-C 停止）");
+        println!("镜像监听 127.0.0.1:{local_port}/udp ⇄ {via}（target={target}；Ctrl-C 停止）");
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
@@ -537,7 +569,7 @@ async fn tunnel_open(
                     println!("已优雅停机，exit 0");
                     return Ok(());
                 }
-                r = node.udp_tunnel_pipe(&addr, target, sock.clone(), timeout) => {
+                r = node.udp_tunnel_pipe(&via, target, sock.clone(), timeout) => {
                     if let Err(e) = r {
                         tracing::warn!(err = %e, "udp tunnel 管道结束，重试中");
                         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -551,7 +583,7 @@ async fn tunnel_open(
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
         .await
         .with_context(|| format!("镜像监听 127.0.0.1:{local_port} 失败"))?;
-    println!("镜像监听 127.0.0.1:{local_port} ⇄ {addr}（proto={proto} target={target}；Ctrl-C 停止）");
+    println!("镜像监听 127.0.0.1:{local_port} ⇄ {via}（proto={proto} target={target}；Ctrl-C 停止）");
     let proto = proto.to_string();
     let target = target.to_string();
     loop {
@@ -565,14 +597,14 @@ async fn tunnel_open(
                 match accepted {
                     Ok((sock, peer_addr)) => {
                         let node = node.clone();
-                        let addr = addr.clone();
+                        let via = via.clone();
                         let proto = proto.clone();
                         let target = target.clone();
                         tokio::spawn(async move {
                             let r = if proto == "echo" {
-                                node.echo_pipe(&addr, sock, timeout).await
+                                node.echo_pipe(&via, sock, timeout).await
                             } else {
-                                node.tunnel_pipe(&addr, &proto, &target, sock, timeout).await
+                                node.tunnel_pipe(&via, &proto, &target, sock, timeout).await
                             };
                             if let Err(e) = r {
                                 tracing::warn!(%peer_addr, err = %e, "tunnel 管道结束");
@@ -596,10 +628,18 @@ fn gw_gate(for_peers: &[String], proto: &str, config: &PathBuf) -> Result<Arc<dy
             .collect();
         return Ok(Arc::new(AllowFileGate::from_entries(entries)));
     }
-    if let Ok(fc) = FileConfig::load(config) {
-        if let Some(f) = fc.gate.allow_file {
-            let gate = AllowFileGate::load(&f).map_err(|e| anyhow::anyhow!("{e}"))?;
-            return Ok(Arc::new(gate));
+    // config 读取/解析失败不静默吞错：显式警告后回退默认拒绝 Gate（FR-GATE-02），
+    // 保证 gw 启动行为确定；此处 tracing 尚未初始化（run_gw 内才 init），警告走 stdout
+    match FileConfig::load(config) {
+        Ok(fc) => {
+            if let Some(f) = fc.gate.allow_file {
+                let gate = AllowFileGate::load(&f).map_err(|e| anyhow::anyhow!("{e}"))?;
+                return Ok(Arc::new(gate));
+            }
+        }
+        Err(e) => {
+            println!("警告：读取 {} 失败（{e}），回退默认拒绝 Gate（一切共享被拒——FR-GATE-02）", config.display());
+            return Ok(Arc::new(DefaultDenyGate));
         }
     }
     println!("警告：未提供 --for 且 config 无 gate.allow_file，使用默认拒绝 Gate（一切共享被拒——FR-GATE-02）");
@@ -948,4 +988,71 @@ fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ttl_normal_values() {
+        assert_eq!(parse_ttl("30s").unwrap(), 30);
+        assert_eq!(parse_ttl("5m").unwrap(), 300);
+        assert_eq!(parse_ttl("24h").unwrap(), 86400);
+        assert_eq!(parse_ttl("86400").unwrap(), 86400);
+    }
+
+    #[test]
+    fn parse_ttl_overflow_returns_err_not_panic() {
+        // 未知后缀 'd' + 超出 u64 位数的数值 → Err 而非 panic
+        assert!(parse_ttl("999999999999999999999d").is_err());
+        // h/m 换算乘法溢出（普通乘法在 debug 构建会 panic，release 会回绕）
+        assert!(parse_ttl("9999999999999999999h").is_err());
+        assert!(parse_ttl("999999999999999999m").is_err());
+    }
+
+    #[test]
+    fn relay_run_subcommand_parses_config() {
+        let cli = Cli::try_parse_from(["fabric", "relay", "run", "--config", "relay.toml"]).unwrap();
+        match cli.cmd {
+            Cmd::Relay { config, op } => {
+                // 顶层 --config 保持默认值兜底
+                assert_eq!(config, PathBuf::from("relay.toml"));
+                match op {
+                    Some(RelayOp::Run { config }) => assert_eq!(config, PathBuf::from("relay.toml")),
+                    None => panic!("op 应为 Some(RelayOp::Run)"),
+                }
+            }
+            _ => panic!("应为 Relay 命令"),
+        }
+    }
+
+    #[test]
+    fn relay_without_subcommand_op_is_none() {
+        // 旧口径 fallback：无子命令时 op=None，走顶层 --config 直跑
+        let cli = Cli::try_parse_from(["fabric", "relay", "--config", "relay.toml"]).unwrap();
+        match cli.cmd {
+            Cmd::Relay { config, op } => {
+                assert!(op.is_none());
+                assert_eq!(config, PathBuf::from("relay.toml"));
+            }
+            _ => panic!("应为 Relay 命令"),
+        }
+    }
+
+    #[test]
+    fn tunnel_open_accepts_via_and_legacy_addr_alias() {
+        // 新口径 --via 与旧用法别名 --addr 均可解析（兼容承诺）
+        let cases = [
+            ["fabric", "tunnel", "open", "8080", "--via", "/ip4/10.0.0.1/tcp/4001/p2p/12D3KooWTEST"],
+            ["fabric", "tunnel", "open", "8080", "--addr", "/ip4/10.0.0.1/tcp/4001/p2p/12D3KooWTEST"],
+        ];
+        for args in cases {
+            let cli = Cli::try_parse_from(args).unwrap();
+            match cli.cmd {
+                Cmd::Tunnel { op: TunnelOp::Open { via, .. } } => assert!(via.contains("/p2p/")),
+                _ => panic!("应为 Tunnel open 命令"),
+            }
+        }
+    }
 }

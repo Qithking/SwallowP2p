@@ -59,6 +59,37 @@ async fn connect_path(path: &str) -> std::io::Result<tokio::net::windows::named_
     tokio::net::windows::named_pipe::ClientOptions::new().open(path)
 }
 
+/// 白名单路径核对（unix 强化）：请求路径与白名单条目两侧均先做 std::fs::canonicalize
+/// 规范化再比较，防 /tmp 与 /private/tmp（macOS 符号链接）、相对路径、软链别名等绕过；
+/// canonicalize 失败（路径不存在）视为不匹配（拒绝）。
+/// 含 '*' 通配的条目：对 '*' 之前的目录前缀 canonicalize 后重写条目，再按原 glob 语义匹配。
+#[cfg(unix)]
+fn path_allows(rules: &[String], path: &str) -> bool {
+    let Ok(real) = std::fs::canonicalize(path) else { return false };
+    let real = real.to_string_lossy();
+    rules.iter().any(|r| {
+        let (prefix, wild) = match r.find('*') {
+            Some(i) => (&r[..i], Some(&r[i..])),
+            None => (r.as_str(), None),
+        };
+        // 条目规范化失败（目录不存在）→ 该条目不匹配（默认拒绝）
+        let Ok(dir) = std::fs::canonicalize(prefix.trim_end_matches('/')) else { return false };
+        let dir = dir.to_string_lossy();
+        match wild {
+            // 无通配：规范化后精确比较（保留原语义）
+            None => real == dir,
+            // 有通配：目录前缀规范化后重写条目，复用单段通配语义
+            Some(w) => whitelist_allows(&[format!("{dir}{w}")], &real),
+        }
+    })
+}
+
+/// 非 unix（Named Pipe `\\.\pipe\name` 非文件系统实体）：保持原字符串匹配语义
+#[cfg(not(unix))]
+fn path_allows(rules: &[String], path: &str) -> bool {
+    whitelist_allows(rules, path)
+}
+
 #[async_trait]
 impl Converter for UdsForward {
     fn proto(&self) -> &str {
@@ -70,7 +101,7 @@ impl Converter for UdsForward {
     }
 
     async fn open(&self, ctx: SessionCtx, io: SessionIo) -> Result<(), FabricError> {
-        if !whitelist_allows(&self.cfg.paths, &ctx.params) {
+        if !path_allows(&self.cfg.paths, &ctx.params) {
             return Err(whitelist_error("UDS", &ctx.params));
         }
         let _guard =
@@ -99,7 +130,6 @@ mod tests {
     use crate::converter::SessionStats;
     use crate::frame::FrameCodec;
     use futures::{SinkExt, StreamExt};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn ctx(params: &str) -> SessionCtx {
         SessionCtx {
@@ -123,6 +153,60 @@ mod tests {
         let c = UdsForward::default();
         let err = c.open(ctx("/var/run/docker.sock"), io()).await.unwrap_err();
         assert!(err.to_string().contains("UDS-002"), "实际: {err}");
+    }
+
+    /// canonicalize 强化回归：经白名单目录内的符号链接别名指向白名单外目标 → 拒绝（UDS-002）
+    /// （旧字符串直比会放行 dir_in/alias，实际连接到白名单外的 secret.sock）
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn whitelist_rejects_symlink_alias_escape() {
+        let base = std::env::temp_dir().join(format!("fabric-uds-alias-{}", std::process::id()));
+        let dir_in = base.join("in"); // 白名单目录
+        let dir_out = base.join("out"); // 白名单外目录
+        std::fs::create_dir_all(&dir_in).unwrap();
+        std::fs::create_dir_all(&dir_out).unwrap();
+        // 白名单外真实文件 + 白名单目录内的别名符号链接
+        let secret = dir_out.join("secret.sock");
+        std::fs::write(&secret, b"").unwrap();
+        let alias = dir_in.join("alias");
+        let _ = std::fs::remove_file(&alias);
+        std::os::unix::fs::symlink(&secret, &alias).unwrap();
+
+        let c = UdsForward::new(crate::converters::UdsForwardConfig {
+            paths: vec![format!("{}*", dir_in.display())],
+            ..Default::default()
+        });
+        let err = c.open(ctx(alias.to_str().unwrap()), io()).await.unwrap_err();
+        assert!(err.to_string().contains("UDS-002"), "符号链接穿越应被拒绝，实际: {err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// canonicalize 强化不误拒合法路径：别名目录（符号链接指向白名单目录）内的真实文件
+    /// 规范化后命中白名单 → 白名单通过，错误发生在连接阶段（UDS-001）
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn whitelist_allows_canonicalized_real_path() {
+        let base = std::env::temp_dir().join(format!("fabric-uds-canon-{}", std::process::id()));
+        let dir_real = base.join("real");
+        std::fs::create_dir_all(&dir_real).unwrap();
+        let real = dir_real.join("real.sock");
+        std::fs::write(&real, b"").unwrap(); // 普通文件：白名单可过、connect 必失败
+        let link_dir = base.join("link");
+        let _ = std::fs::remove_file(&link_dir);
+        std::os::unix::fs::symlink(&dir_real, &link_dir).unwrap();
+
+        let c = UdsForward::new(crate::converters::UdsForwardConfig {
+            paths: vec![format!("{}*", dir_real.display())],
+            ..Default::default()
+        });
+        let err = c
+            .open(ctx(link_dir.join("real.sock").to_str().unwrap()), io())
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("UDS-002"), "规范化后不应误拒，实际: {msg}");
+        assert!(msg.contains("UDS-001"), "应放行到连接阶段（UDS-001），实际: {msg}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
@@ -170,13 +254,12 @@ mod tests {
             .unwrap();
         let mut reader = tokio_util::codec::FramedRead::new(ar, FrameCodec);
         let mut got = Vec::new();
-        for _ in 0..20 {
-            match tokio::time::timeout(std::time::Duration::from_secs(3), reader.next()).await {
-                Ok(Some(Ok(f))) if f.kind == crate::frame::FrameKind::Data => {
-                    got.extend_from_slice(&f.payload);
-                    break;
-                }
-                _ => break,
+        // 原循环两分支均 break（clippy never_loop）：等价改写为单次超时读取
+        if let Ok(Some(Ok(f))) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), reader.next()).await
+        {
+            if f.kind == crate::frame::FrameKind::Data {
+                got.extend_from_slice(&f.payload);
             }
         }
         assert_eq!(got, b"hello-uds");

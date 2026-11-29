@@ -527,6 +527,8 @@ impl FabricNode {
             .to_string();
         self.dial(&addr.to_string()).await?;
         self.wait_connected(&peer, timeout).await?;
+        // 强制首协议（PF v1.3 4.6.4）：出站业务子流前置等待口令验证通过（与 echo/tunnel 口径一致）
+        self.wait_verified(&peer, timeout).await?;
         let proto = libp2p::StreamProtocol::try_from_owned(proto.to_string())
             .map_err(|e| FabricError::Config(format!("协议名非法: {e}")))?;
         let stream =

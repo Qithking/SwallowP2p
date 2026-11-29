@@ -152,7 +152,7 @@ mod tests {
         let (a, b) = tokio::io::duplex(64 * 1024);
         let io = SessionIo::new(Box::new(b));
         let handle = tokio::spawn(async move { c.open(ctx(&addr), io).await });
-        let (ar, mut aw) = tokio::io::split(a);
+        let (ar, aw) = tokio::io::split(a);
         // 用 FrameCodec 写 open 后直写载荷（converter 收到帧即搬运）
         let mut writer = tokio_util::codec::FramedWrite::new(aw, FrameCodec);
         writer

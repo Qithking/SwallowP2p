@@ -181,6 +181,12 @@ pub struct CastHub {
     watches: std::sync::Mutex<HashMap<String, (mpsc::Sender<CastEvent>, FeedbackSlot)>>,
 }
 
+impl Default for CastHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CastHub {
     pub fn new() -> Self {
         Self { channels: Default::default(), watches: Default::default() }
@@ -323,8 +329,21 @@ impl Converter for StreamCast {
 }
 
 impl StreamCast {
-    /// 向对端发送 CLOSE（拒绝语义：CAST-002/004 对端需立即得知，FR-CAST-05 断流口径）
+    /// 向对端发送 CLOSE（拒绝语义：CAST-002/004 对端需立即得知，FR-CAST-05 断流口径）。
+    /// msg 可能携带对端可控内容（如未知 op 回显），先按 UTF-8 字符边界截断到安全长度，
+    /// 避免超过 MAX_PAYLOAD_BYTES 时 Frame::close 构造失败触发 unwrap panic。
     async fn send_close(io: &mut SessionIo, msg: &str) {
+        /// CLOSE 消息安全长度上限（远小于 MAX_PAYLOAD_BYTES）
+        const MAX_CLOSE_MSG: usize = 512;
+        let msg = if msg.len() > MAX_CLOSE_MSG {
+            let mut end = MAX_CLOSE_MSG;
+            while !msg.is_char_boundary(end) {
+                end -= 1;
+            }
+            &msg[..end]
+        } else {
+            msg
+        };
         let _ = io.writer.send(Frame::close(msg).unwrap()).await;
     }
 
@@ -707,6 +726,23 @@ mod tests {
         let (mut r, _w, h) = dial(cast.clone(), "ch2", "listen", 4).await;
         assert!(h.await.unwrap().unwrap_err().to_string().contains("CAST-002"));
         let _ = expect_close(&mut r).await;
+    }
+
+    /// send_close 截断回归：对端可控超长 op（约 1 MiB）回显进 CLOSE 消息后超
+    /// MAX_PAYLOAD_BYTES，修复前 Frame::close(...).unwrap() 会 panic；现在按 UTF-8
+    /// 字符边界截断到安全长度，正常发出 CLOSE（消息含 CAST-002 前缀）
+    #[tokio::test]
+    async fn e2e_cast002_oversize_op_close_truncated_no_panic() {
+        let hub = Arc::new(CastHub::new());
+        let cast = Arc::new(StreamCast::with_hub(cfg(), hub.clone()));
+        let _ = hub.provide("ch-oversize").unwrap();
+        // 约 1 MiB 的未知 op：JSON 信封仍 < MAX_PAYLOAD_BYTES，但回显后超限
+        let long_op = "x".repeat(MAX_PAYLOAD_BYTES - 64);
+        let (mut r, _w, h) = dial(cast.clone(), "ch-oversize", &long_op, 5).await;
+        let msg = expect_close(&mut r).await;
+        assert!(msg.contains("CAST-002"), "实际: {msg}");
+        assert!(msg.len() <= 512, "CLOSE 消息应被截断，实际长度 {}", msg.len());
+        assert!(h.await.unwrap().unwrap_err().to_string().contains("CAST-002"));
     }
 
     #[tokio::test]
