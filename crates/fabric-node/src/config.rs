@@ -115,6 +115,11 @@ impl NodeConfig {
             .clone()
             .unwrap_or_else(|| Self::default_fabric_dir().join("group_pool.toml"))
     }
+
+    /// 使用统计目录（缺省 `~/.fabric/usage/`；PF v1.4 7.4.2 / FR-STAT-01）
+    pub fn usage_dir(&self) -> PathBuf {
+        Self::default_fabric_dir().join("usage")
+    }
 }
 
 // ---------- fabric.toml 声明式模型（PFA 4.2） ----------

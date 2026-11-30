@@ -85,7 +85,21 @@ async fn dispatch(node: &Arc<FabricNode>, v: &serde_json::Value) -> serde_json::
                 "total_bytes_tx": st.total_bytes_tx,
                 "total_bytes_rx": st.total_bytes_rx,
                 "peers": node.peers_snapshot(),
+                // 权限维度使用统计（FR-STAT-04）：聚合明细，CLI 按源端/消费端视图呈现
+                "usage": node.usage.aggs(),
             })
+        }
+        // 组视图使用统计（FR-STAT-04 三视图之组视图）：G 角色 = 池汇聚权威；成员角色暂不支持远程查询
+        Some("group_usage") => {
+            if node.group.enabled() {
+                json!({
+                    "ok": true,
+                    "role": "g",
+                    "usage": serde_json::to_value(node.group.usage_view()).unwrap_or_default(),
+                })
+            } else {
+                json!({ "ok": false, "error": "组视图在 G 节点汇聚，请于分组角色节点查询" })
+            }
         }
         // 组权限池视图：G = 池权威视图；成员 serve = 本地快照缓存
         Some("group_view") => {

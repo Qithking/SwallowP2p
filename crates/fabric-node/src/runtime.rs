@@ -834,6 +834,14 @@ async fn session_entry(
     }
 
     // 准入通过：传输类回 META ok 应答（握手完成；此后为纯数据帧）
+    // 使用统计准入记账（FR-STAT-01：登记方 Gate 放行时本地记账）+ 会话起点（时长口径，FR-STAT-03）
+    node.usage.record_admit(
+        crate::node::ConnDirection::Inbound,
+        &peer.to_string(),
+        &proto,
+        &params,
+    );
+    let started = std::time::Instant::now();
     if needs_open_meta {
         if let Ok(f) = OpenRequest::ok().encode() {
             let _ = io.writer.send(f).await;
@@ -931,6 +939,25 @@ async fn session_entry(
     node.unregister_session(sid);
     let (bytes_tx, bytes_rx) = stats.snapshot();
     node.add_bytes(bytes_tx, bytes_rx);
+    // 使用统计关闭记账（FR-STAT-01：时长/字节事实，源端视角）+ 组场景实时上报（FR-STAT-02）
+    let secs = started.elapsed().as_secs();
+    node.usage.record_close(
+        crate::node::ConnDirection::Inbound,
+        &peer.to_string(),
+        &proto,
+        &params,
+        bytes_tx,
+        bytes_rx,
+        secs,
+    );
+    crate::usage::report_group_usage_if_group(
+        &node,
+        &peer.to_string(),
+        &proto,
+        &params,
+        bytes_tx + bytes_rx,
+        secs,
+    );
     let _ = event_tx.try_send(NodeEvent::SessionClosed {
         peer,
         proto,
@@ -1033,10 +1060,21 @@ pub(crate) async fn echo_once(
     let stream = open_stream_with_retry(&node.control, peer_id, protos::ECHO, timeout).await?;
     let stats = Arc::new(SessionStats::default());
     let sid = register_outbound_session(node, &peer, crate::behaviour::ECHO_PROTO, stats.clone());
+    let started = std::time::Instant::now();
     let r = echo_exchange(stream, msg, timeout).await;
     node.unregister_session(sid);
     let (tx, rx) = stats.snapshot();
     node.add_bytes(tx, rx);
+    // 使用统计关闭记账（FR-STAT-01：消费端视角；echo 联调无资源参数，target 空）
+    node.usage.record_close(
+        crate::node::ConnDirection::Outbound,
+        &peer,
+        crate::behaviour::ECHO_PROTO,
+        "",
+        tx,
+        rx,
+        started.elapsed().as_secs(),
+    );
     r
 }
 
@@ -1060,6 +1098,7 @@ pub(crate) async fn echo_pipe(
     let stream = open_stream_with_retry(&node.control, peer_id, protos::ECHO, timeout).await?;
     let stats = Arc::new(SessionStats::default());
     let sid = register_outbound_session(node, &peer, crate::behaviour::ECHO_PROTO, stats.clone());
+    let started = std::time::Instant::now();
 
     let (mut local_r, mut local_w) = local.into_split();
     let compat = stream.compat();
@@ -1111,6 +1150,16 @@ pub(crate) async fn echo_pipe(
     node.unregister_session(sid);
     let (tx, rx) = stats.snapshot();
     node.add_bytes(tx, rx);
+    // 使用统计关闭记账（FR-STAT-01：消费端视角）
+    node.usage.record_close(
+        crate::node::ConnDirection::Outbound,
+        &peer,
+        crate::behaviour::ECHO_PROTO,
+        "",
+        tx,
+        rx,
+        started.elapsed().as_secs(),
+    );
     Ok(())
 }
 
@@ -1250,7 +1299,9 @@ pub(crate) async fn transport_stream_pipe(
         .ok_or_else(|| FabricError::Config("地址须携带 /p2p/<PeerId> 段".into()))?
         .to_string();
     let stats = Arc::new(SessionStats::default());
-    let sid = register_outbound_session(node, &peer, &full_proto(proto), stats.clone());
+    let proto_full = full_proto(proto);
+    let sid = register_outbound_session(node, &peer, &proto_full, stats.clone());
+    let started = std::time::Instant::now();
     let (mut local_r, mut local_w) = local.into_split();
 
     // 上行：本地字节 → DATA 帧（payload ≤ 1 MiB，FR-SESS-02）
@@ -1296,6 +1347,16 @@ pub(crate) async fn transport_stream_pipe(
     node.unregister_session(sid);
     let (tx, rx) = stats.snapshot();
     node.add_bytes(tx, rx);
+    // 使用统计关闭记账（FR-STAT-01：消费端视角）
+    node.usage.record_close(
+        crate::node::ConnDirection::Outbound,
+        &peer,
+        &proto_full,
+        target,
+        tx,
+        rx,
+        started.elapsed().as_secs(),
+    );
     Ok(())
 }
 
@@ -1316,6 +1377,7 @@ pub(crate) async fn transport_udp_pipe(
         .to_string();
     let stats = Arc::new(SessionStats::default());
     let sid = register_outbound_session(node, &peer, "/peercap/udp/1.0.0", stats.clone());
+    let started = std::time::Instant::now();
     let mut buf = vec![0u8; 64 * 1024];
     let mut last_sender: Option<SocketAddr> = None;
 
@@ -1348,6 +1410,16 @@ pub(crate) async fn transport_udp_pipe(
     node.unregister_session(sid);
     let (tx, rx) = stats.snapshot();
     node.add_bytes(tx, rx);
+    // 使用统计关闭记账（FR-STAT-01：消费端视角）
+    node.usage.record_close(
+        crate::node::ConnDirection::Outbound,
+        &peer,
+        "/peercap/udp/1.0.0",
+        target,
+        tx,
+        rx,
+        started.elapsed().as_secs(),
+    );
     Ok(())
 }
 

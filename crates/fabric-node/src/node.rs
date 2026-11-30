@@ -117,7 +117,7 @@ pub struct SessionView {
 }
 
 /// peers 查询面单对端视图（PF v1.3 4.6.6：短 id / 方向 / 经 relay / 会话 / 授权来源；
-/// cli 反序列化 runtime.json 复用，故补 Deserialize）
+/// cli 反序列化 runtime.json 复用，故补 Deserialize；usage = 权限维度用量汇总，FR-STAT-04）
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PeerView {
     pub short_id: String,
@@ -128,6 +128,9 @@ pub struct PeerView {
     pub sessions: Vec<SessionView>,
     /// fixed-token / temp-token；None = 未登记授权
     pub grant: Option<String>,
+    /// 权限维度用量汇总（源端/消费端双视角四元组；None = 无记账事实，FR-STAT-04）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::PeerUsageSummary>,
 }
 
 /// 会话域组件包（fabric-node 装配时注入；调度器在 runtime 层）
@@ -191,6 +194,8 @@ pub struct FabricNode {
     pub(crate) auth: Arc<AuthState>,
     /// 分组域组件（PF v1.4 4.7：组权限池 + 协调协议；G 角色持池，成员角色持本地快照缓存）
     pub(crate) group: Arc<GroupState>,
+    /// 使用统计账本（PF v1.4 7.4.2 / FR-STAT-01：明细滚动日志 + 聚合持久化）
+    pub(crate) usage: Arc<crate::usage::UsageLog>,
 }
 
 impl FabricNode {
@@ -212,6 +217,12 @@ impl FabricNode {
 
         // 2.1 组域组件装配（PF v1.4 4.7：G 角色加载/新建组权限池；创建者 = 管理员成员首条）
         let group = Arc::new(crate::group::GroupState::new(&config, &lp_peer_id));
+
+        // 2.2 使用统计账本装配（PF v1.4 7.4.2 / FR-STAT-01：~/.fabric/usage/ 明细滚动 + 聚合持久化）
+        let usage = Arc::new(crate::usage::UsageLog::new(
+            config.usage_dir(),
+            &lp_peer_id.to_string(),
+        ));
 
         // 3. Gate：显式注入 > auth 管理的 allow 视图（FR-GATE-06；验证通过自动登记后立即生效）> 缺省空 allow（全拒，FR-GATE-02）
         let gate: Arc<dyn Gate> = match gate {
@@ -255,6 +266,7 @@ impl FabricNode {
             }),
             auth,
             group,
+            usage,
         });
 
         // 5. 事件循环 + 入站子流接受循环 + 本地 IPC 查询通道（PF 4.6.6：M2 IPC 上线，
@@ -558,6 +570,11 @@ impl FabricNode {
                     crate::auth::GrantSource::FixedToken => "fixed-token".to_string(),
                     crate::auth::GrantSource::TempToken => "temp-token".to_string(),
                 }),
+                // 权限维度用量汇总（FR-STAT-04；无记账事实时省略字段）
+                usage: {
+                    let s = self.usage.peer_summary(peer);
+                    (s.as_source.count > 0 || s.as_consumer.count > 0).then_some(s)
+                },
             })
             .collect()
     }
@@ -604,7 +621,8 @@ impl FabricNode {
     }
 
     /// 按权限条目匹配断开在建会话（PF v1.4 7.4.1 双 TTL 到期回收）：
-    /// peer/proto 精确或 "*" 通配；target 走单段通配（glob_single_star，与 allow 条目同语义）。
+    /// 仅入站会话（登记方承载的消费端会话）；peer/proto 精确或 "*" 通配；
+    /// target 走单段通配（glob_single_star，与 allow 条目同语义）。
     /// 返回断开的会话数（CLOSE 发送尽力而为，会话闭合同步通道满则由超时 abort 兜底）。
     pub(crate) fn close_sessions_matching(&self, peer: &str, proto: &str, target: &str) -> usize {
         let hits: Vec<mpsc::Sender<()>> = self
@@ -613,7 +631,8 @@ impl FabricNode {
             .expect("poisoned")
             .values()
             .filter(|h| {
-                (peer == "*" || h.peer == peer)
+                h.direction == ConnDirection::Inbound
+                    && (peer == "*" || h.peer == peer)
                     && (proto == "*" || h.proto == proto)
                     && fabric_convert::allowfile::glob_single_star(target, &h.target)
             })

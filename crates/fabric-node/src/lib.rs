@@ -12,6 +12,7 @@ pub mod group;
 pub mod ipc;
 pub mod node;
 pub mod runtime;
+pub mod usage;
 
 pub use auth::{short_id_of, GrantStore, TargetEntry, TokenStore};
 
@@ -26,6 +27,7 @@ pub use group::{
 };
 pub use node::{identity_init, ConnDirection, FabricNode, PeerView, SessionView, SharedState};
 pub use runtime::EchoConverter;
+pub use usage::{PeerUsageSummary, UsageLog, UsageQuad};
 
 /// 对端连接状态机（PF 4.3，FR-CONN-07）：基座只维护传输层事实，
 /// 是否放行某条子流始终是 Gate 的答案，不是连接状态的一部分。

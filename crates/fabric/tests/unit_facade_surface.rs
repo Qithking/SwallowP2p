@@ -73,6 +73,7 @@ fn peer_view_serde_roundtrip_via_facade() {
             bytes_rx: 22,
         }],
         grant: Some("fixed-token".to_string()),
+        usage: None,
     };
     let back: PeerView = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
     assert_eq!(back.short_id, "0123456789abcdef");
@@ -82,6 +83,7 @@ fn peer_view_serde_roundtrip_via_facade() {
     assert_eq!(back.sessions[0].bytes_tx, 11);
     assert_eq!(back.sessions[0].bytes_rx, 22);
     assert_eq!(back.grant.as_deref(), Some("fixed-token"), "授权来源应原样还原");
+    assert!(back.usage.is_none(), "无记账事实时 usage 字段省略（FR-STAT-04）");
 }
 
 /// allow Gate 公开面经 facade 可达：peer × proto × 资源模式三维匹配、

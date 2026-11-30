@@ -162,6 +162,11 @@ pub enum GroupOp {
         #[arg(long, default_value = "fabric.toml")]
         config: PathBuf,
     },
+    /// 组视图使用统计（4.7.5 usage 动作汇聚：成员贡献/消耗四元组；仅分组角色端 serve 可查）
+    Usage {
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
     /// 成员表（短 id / 角色位 / 加入时间）
     Members {
         #[arg(long, default_value = "fabric.toml")]
@@ -1180,6 +1185,21 @@ async fn peers_cmd() -> Result<()> {
         for s in &p.sessions {
             println!("      {} dir={} tx={}B rx={}B", s.proto, s.direction, s.bytes_tx, s.bytes_rx);
         }
+        // 权限维度用量汇总（FR-STAT-04：peers 查询面）；仅打印有记账事实的对端
+        if let Some(u) = &p.usage {
+            let fmt = |tag: &str, q: &fabric::UsageQuad, mark: bool| {
+                if mark {
+                    format!("{tag} {}笔/{}B/{}s", q.count, q.bytes, q.secs)
+                } else {
+                    format!("{tag} -")
+                }
+            };
+            println!(
+                "      usage {}  {}",
+                fmt("源端", &u.as_source, u.as_source.count > 0),
+                fmt("消费端", &u.as_consumer, u.as_consumer.count > 0),
+            );
+        }
     }
     Ok(())
 }
@@ -1204,6 +1224,7 @@ async fn group_op(op: GroupOp) -> Result<()> {
         }
         GroupOp::Revoke { proto, target, config } => group_revoke_cmd(&proto, &target, &config).await,
         GroupOp::Pool { config } => group_pool(&config).await,
+        GroupOp::Usage { config } => group_usage_cmd(&config).await,
         GroupOp::Members { config } => group_members(&config).await,
         GroupOp::Remove { member_short_id, config } => group_remove(&member_short_id, &config).await,
         GroupOp::Leave { config } => group_leave_cmd(&config).await,
@@ -1507,6 +1528,32 @@ async fn group_members(config: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// `group usage`：组视图使用统计（FR-STAT-04 三视图之组视图；4.7.5 usage 动作汇聚，
+/// 登记方实时上报 → G 汇聚"成员贡献/消耗"；仅分组角色端 serve 可查）
+async fn group_usage_cmd(config: &PathBuf) -> Result<()> {
+    let v = group_ipc(config, "group_usage", serde_json::json!({})).await?;
+    let list = v["usage"].as_array();
+    println!(
+        "组视图使用统计（角色 {}）{} 项：",
+        v["role"].as_str().unwrap_or("g"),
+        list.map_or(0, |a| a.len())
+    );
+    for a in list.into_iter().flatten() {
+        println!(
+            "  owner={} consumer={} proto={} target={} 次数={} 字节={}B 时长={}s last_at={}",
+            a["owner"].as_str().unwrap_or(""),
+            a["consumer"].as_str().unwrap_or(""),
+            a["proto"].as_str().unwrap_or(""),
+            a["target"].as_str().unwrap_or(""),
+            a["count"].as_u64().unwrap_or(0),
+            a["bytes"].as_u64().unwrap_or(0),
+            a["secs"].as_u64().unwrap_or(0),
+            a["last_at"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
 /// `group remove`：管理员移除成员（条目整批回收 + 在建会话断开）；仅分组角色端（serve 运行中）
 async fn group_remove(short_id: &str, config: &PathBuf) -> Result<()> {
     let fc = load_config(config)?;
@@ -1579,6 +1626,24 @@ async fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
         // status --json（FR-SRV-05 探活 + PF v1.3 4.6.6 peers 数组）：IPC 命中时
         // serve_alive=true 附实时水位；未命中回落快照，serve_alive=false 水位为 null。
         // peers 经 probe_peers 剥离会话级 via_relay（TC-F-AUTH-09 探活形状口径）
+        // 权限维度使用统计（FR-STAT-04）：源端（开放权限→被用）/ 消费端（可用权限→我的用量）双视图；
+        // serve 不在时无数据（usage 为 null）
+        let usage = ipc.as_ref().and_then(|v| {
+            let self_pid = peer_id.as_deref().unwrap_or("");
+            let aggs = v.get("usage")?.as_array()?;
+            let split = |owner_side: bool| -> serde_json::Value {
+                serde_json::Value::Array(
+                    aggs.iter()
+                        .filter(|a| {
+                            let owner_eq = a.get("owner").and_then(|x| x.as_str()) == Some(self_pid);
+                            (owner_eq == owner_side) && !self_pid.is_empty()
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            };
+            Some(serde_json::json!({ "source": split(true), "consumer": split(false) }))
+        });
         let (serve_alive, conn, sess, peers) = match ipc {
             Some(v) => {
                 let ps: Vec<PeerView> = v
@@ -1610,6 +1675,7 @@ async fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
             "connections_active": conn,
             "sessions_active": sess,
             "peers": peers,
+            "usage": usage,
         });
         println!("{obj}");
     } else {
@@ -1625,6 +1691,16 @@ async fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
                 let conn = v.get("connections_active").and_then(|x| x.as_u64()).unwrap_or(0);
                 let sess = v.get("sessions_active").and_then(|x| x.as_u64()).unwrap_or(0);
                 println!("serve       : pid={pid} peers={peers} conn={conn} sess={sess}（IPC 实时）");
+                // 权限维度使用统计概览（FR-STAT-04：明细见 status --json / group usage）
+                if let Some(list) = v.get("usage").and_then(|u| u.as_array()) {
+                    let src = list.iter().filter(|a| {
+                        a.get("owner").and_then(|x| x.as_str()) == peer_id.as_deref()
+                    }).count();
+                    let con = list.iter().filter(|a| {
+                        a.get("consumer").and_then(|x| x.as_str()) == peer_id.as_deref()
+                    }).count();
+                    println!("usage       : 源端 {src} 项 / 消费端 {con} 项（明细见 --json）");
+                }
             }
             // 快照诊断行：serve 不在时以最近 runtime.json 提示，标注诊断口径
             // （TC-F-AUTH-09：stale 运行态有提示，不作存活依据）
