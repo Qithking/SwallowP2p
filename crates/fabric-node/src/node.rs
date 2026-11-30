@@ -20,7 +20,7 @@ use crate::auth::{AuthAllowGate, AuthState};
 use crate::behaviour::ECHO_PROTO;
 use crate::config::NodeConfig;
 use crate::events::NodeEvent;
-use crate::group::{GroupEntry, GroupError, GroupMember, GroupState, LocalSnapshot};
+use crate::group::{GroupEntry, GroupError, GroupMember, GroupState, GroupUsageAgg, LocalSnapshot};
 use crate::{runtime, ConnState};
 
 /// 事件通道深度
@@ -435,6 +435,11 @@ impl FabricNode {
     /// 成员端本地快照缓存视图（补拉观测；未拉取时 revision=0 且 g_addr=None）
     pub fn group_local_view(&self) -> LocalSnapshot {
         self.group.local_snapshot()
+    }
+
+    /// 组视图使用聚合（G 侧组视图汇聚，4.7.5；TC-F-GROUP-11 对拍 / 后续 CLI usage 数据源）
+    pub fn group_usage_view(&self) -> Vec<GroupUsageAgg> {
+        self.group.usage_view()
     }
 
     /// 管理员移除成员（G 本机动作，CLI `group remove` 数据面；目标以短 id 指定）。
