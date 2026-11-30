@@ -13,8 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use crate::FabricNode;
 
-/// IPC 套接字文件名（`~/.fabric/` 下；cli 客户端与 node 服务端共用，防路径漂移）
-pub const IPC_SOCK_NAME: &str = "ipc.sock";
+pub(crate) use crate::config::IPC_SOCK_NAME;
 
 /// 读行超时（防客户端 connect 后不发数据悬挂占任务）
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);

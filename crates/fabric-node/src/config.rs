@@ -328,6 +328,10 @@ impl FileConfig {
     }
 }
 
+/// IPC 套接字文件名（`~/.fabric/` 下；cli 客户端与 node 服务端共用，防路径漂移）。
+/// 跨平台常量（通道本身仅 unix，见 ipc 模块）：cli 引用与 fabric re-export 不断链
+pub const IPC_SOCK_NAME: &str = "ipc.sock";
+
 /// 敏感凭据落盘收口（口令/授权/身份密钥文件共用）：Unix 下收紧为 0600。
 /// 非 Unix 平台无 POSIX 权限位，跳过（依赖目录隔离）。
 pub(crate) fn restrict_sensitive_permissions(path: &Path) {

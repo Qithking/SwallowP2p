@@ -1,4 +1,6 @@
 //! 本地 IPC 查询通道集成测试（PF v1.3 4.6.6 M2 IPC）
+//! 仅 unix 平台：UDS + JSON 行协议（Windows 无此通道，整文件不编译）
+#![cfg(unix)]
 //!
 //! 覆盖：query 应答水位口径（未建链基线）与建链后 peers 视图 / 水位实时性。
 //! sock 路径随节点配置进临时目录，避免并行测试对 `~/.fabric/ipc.sock` 的争用。

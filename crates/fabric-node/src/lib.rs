@@ -9,6 +9,8 @@ pub mod behaviour;
 pub mod config;
 pub mod events;
 pub mod group;
+/// 本地 IPC 查询通道（UDS，PF 4.6.6）：仅 unix 平台（Windows 首版不含，见 ipc.rs 模块注释）
+#[cfg(unix)]
 pub mod ipc;
 pub mod node;
 pub mod runtime;

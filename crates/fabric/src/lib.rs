@@ -12,7 +12,7 @@ pub use fabric_node::{
 };
 
 // 本地 IPC 查询通道（PF 4.6.6 M2 IPC：cli 查询 serve 运行态水位；套接字文件名防路径漂移）
-pub use fabric_node::ipc::IPC_SOCK_NAME;
+pub use fabric_node::config::IPC_SOCK_NAME;
 
 // 会话域 + 转换域（fabric-convert）
 pub use fabric_convert::prelude::*;

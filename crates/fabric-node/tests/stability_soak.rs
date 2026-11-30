@@ -79,7 +79,9 @@ async fn wait_listen(node: &FabricNode) -> String {
     panic!("节点监听未就绪（wait_listen 超时）");
 }
 
-/// 本进程 RSS（KB）：原生采样优先（ps 口径在部分沙箱环境恒报 0，仅兜底）
+/// 本进程 RSS（KB）：原生采样优先（ps 口径在部分沙箱环境恒报 0，仅兜底）。
+/// 仅 macos/linux：Windows 无 ps 与 /proc，恒 0——soak 断言按 0 增长自然通过（fd 同理 unwrap_or(0)）
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn rss_kb() -> u64 {
     let native = rss_kb_native();
     if native > 0 {
@@ -90,6 +92,11 @@ fn rss_kb() -> u64 {
         .output()
         .expect("ps 调用失败");
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn rss_kb() -> u64 {
+    0
 }
 
 /// macOS：mach task_info 采样 RSS；Linux：/proc/self/statm 常驻页数换算；其它平台返回 0 走 ps 兜底

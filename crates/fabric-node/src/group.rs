@@ -179,10 +179,16 @@ fn now_secs() -> u64 {
 /// 组子流等待窗口（读帧/响应/补拉统一；与 auth AUTH_WAIT 同量级）
 pub(crate) const GROUP_WAIT: Duration = Duration::from_secs(10);
 
-/// 敏感文件权限（0600；与 tokens.toml/grants.toml 同口径）
+/// 敏感文件权限（0600；与 tokens.toml/grants.toml 同口径）；
+/// 非 unix 平台无 POSIX 权限位，跳过（对齐 config::restrict_sensitive_permissions 口径）
 fn restrict(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 impl GroupState {
@@ -1190,13 +1196,16 @@ mod tests {
         let b = libp2p::PeerId::random().to_string();
         g.on_verified(&b, GroupRole::Member);
         let rev = g.register(&b, "/peercap/tcp/1.0.0", "1.2.3.4:5", 111, 222).unwrap();
-        // 权限须为 0600
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.join("group_pool.toml"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600, "group_pool.toml 须 0600");
+        // 权限须为 0600（unix 权限位断言；Windows 无 POSIX 位跳过）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("group_pool.toml"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "group_pool.toml 须 0600");
+        }
         // 重启恢复（G 重启：同 cfg 重新加载）
         let mut cfg = NodeConfig::default();
         cfg.group.enabled = true;
