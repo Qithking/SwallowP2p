@@ -849,6 +849,15 @@ async fn session_entry(
     }
     let _ = event_tx.try_send(NodeEvent::StreamInbound { peer: peer.clone(), proto: proto.clone() });
 
+    // PF v1.5 6.14 / FD-13：ssh = tcp 端口特例——Gate 已按保留字 target="ssh" 裁决，
+    // 此处解析真实出站目标 = 本机 sshd（fabric.toml [ssh] port，默认 22），TcpForward
+    // 同款搬运与限速；簿记/使用统计仍记保留字 "ssh"（授权语义单元口径）
+    let converter_params = if proto == "/peercap/tcp/1.0.0" && params == "ssh" {
+        format!("127.0.0.1:{}", node.config().ssh_port)
+    } else {
+        params.clone()
+    };
+
     // 会话簿记 + converter open（open 返回即会话结束，PF 6.1）
     let sid = node.next_session_id();
     let stats = Arc::new(SessionStats::default());
@@ -890,7 +899,7 @@ async fn session_entry(
         session_id: sid,
         peer: peer.clone(),
         proto: proto.clone(),
-        params: params.clone(),
+        params: converter_params,
         limits: Limits::default(),
         stats,
         on_violation: Some(on_violation),
@@ -1229,9 +1238,22 @@ fn full_proto(name: &str) -> String {
         "udp" => "/peercap/udp/1.0.0".into(),
         "uds" => "/peercap/uds/1.0.0".into(),
         "serial" => "/peercap/serial/1.0.0".into(),
+        // PF v1.5 6.14 / FD-13：ssh = tcp 端口特例——线上复用 tcp 协议名，不新增协议名
+        "ssh" => "/peercap/tcp/1.0.0".into(),
         "socks" => "/peercap/socks/1.0.0".into(),
         "echo" => crate::behaviour::ECHO_PROTO.into(),
         other => other.into(),
+    }
+}
+
+/// 子流短名全量解析：短名 → (线上协议名, open 信封 target)。
+/// socks（PF 6.13）动态目标由本地握手后填入；ssh（PF v1.5 6.14 / FD-13）target 固定
+/// 保留字 "ssh"，CLI / serve 均无需 --target——提供端 Gate 按保留字裁决后解析为
+/// 本机 sshd 地址（[ssh] port，默认 22）。
+fn resolve_short_name(name: &str, target: &str) -> (String, String) {
+    match name {
+        "ssh" => (full_proto("ssh"), "ssh".into()),
+        _ => (full_proto(name), target.into()),
     }
 }
 
@@ -1251,7 +1273,8 @@ pub(crate) async fn open_transport_stream(
     // 强制首协议（PF v1.3 4.6.4）：出站业务子流前置等待口令验证通过
     node.wait_verified(&peer, timeout).await?;
 
-    let proto_full = full_proto(proto);
+    // 短名解析（PF v1.5 6.14）：ssh → tcp 协议名 + target 保留字（CLI/serve 免 --target）
+    let (proto_full, target) = resolve_short_name(proto, target);
     let peer_id: libp2p::PeerId = peer.parse().expect("peer 已校验");
     let protocol = StreamProtocol::try_from_owned(proto_full)
         .map_err(|e| FabricError::Config(e.to_string()))?;
@@ -1259,7 +1282,7 @@ pub(crate) async fn open_transport_stream(
     let mut io = SessionIo::new(Box::new(stream.compat()));
 
     // 发送 open 信封（PF 6.2：Gate 准入前对端不产生任何出站连接）
-    let envelope = OpenRequest::open(target).encode()?;
+    let envelope = OpenRequest::open(&target).encode()?;
     io.writer
         .send(envelope)
         .await
@@ -1292,14 +1315,15 @@ pub(crate) async fn transport_stream_pipe(
     local: tokio::net::TcpStream,
     timeout: Duration,
 ) -> Result<(), FabricError> {
+    // 短名解析（PF v1.5 6.14）：ssh 簿记/统计与信封同口径（proto=tcp 全名，target=保留字）
+    let (proto_full, target) = resolve_short_name(proto, target);
     let SessionIo { reader, mut writer } =
-        open_transport_stream(node, addr, proto, target, timeout).await?;
+        open_transport_stream(node, addr, proto, &target, timeout).await?;
     // 出站会话登记 + 字节统计（PF v1.3 4.6.6 查询面）
     let peer = extract_peer_id(addr)
         .ok_or_else(|| FabricError::Config("地址须携带 /p2p/<PeerId> 段".into()))?
         .to_string();
     let stats = Arc::new(SessionStats::default());
-    let proto_full = full_proto(proto);
     let sid = register_outbound_session(node, &peer, &proto_full, stats.clone());
     let started = std::time::Instant::now();
     let (mut local_r, mut local_w) = local.into_split();
@@ -1352,7 +1376,7 @@ pub(crate) async fn transport_stream_pipe(
         crate::node::ConnDirection::Outbound,
         &peer,
         &proto_full,
-        target,
+        &target,
         tx,
         rx,
         started.elapsed().as_secs(),

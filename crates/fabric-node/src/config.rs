@@ -44,6 +44,8 @@ pub struct NodeConfig {
     /// 分组角色（PF v1.4 4.7：G = 分组角色节点；crate 层内部参数，
     /// fabric.toml [group] 段映射与 serve [group] 形态属批次②）
     pub group: GroupConfig,
+    /// SSH 授权语义出站目标端口（PF v1.5 6.14 / FD-13：target=ssh 保留字授权时连接本机 sshd）
+    pub ssh_port: u16,
 }
 
 /// [auth] 段（PF v1.3 4.6.3；None 路径 = ~/.fabric/ 缺省布局）
@@ -62,6 +64,20 @@ pub struct GroupConfig {
     pub enabled: bool,
     /// 组权限池持久化文件；None = `~/.fabric/group_pool.toml`（0600，4.7.3）
     pub pool_file: Option<PathBuf>,
+}
+
+/// [ssh] 段（PF v1.5 6.14 / FD-13：ssh = tcp 端口特例纯授权语义）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshSection {
+    /// 本机 sshd 端口（target=ssh 保留字授权时的真实出站目标；缺省 22）
+    pub port: u16,
+}
+
+impl Default for SshSection {
+    fn default() -> Self {
+        Self { port: 22 }
+    }
 }
 
 impl Default for NodeConfig {
@@ -85,6 +101,7 @@ impl Default for NodeConfig {
             auth: AuthConfig::default(),
             peers: Vec::new(),
             group: GroupConfig::default(),
+            ssh_port: 22,
         }
     }
 }
@@ -142,18 +159,20 @@ pub struct FileConfig {
     pub peer: Vec<PeerSection>,
     /// 虚拟房间分组域（[group]：role / pool_file；PF v1.4 4.7）
     pub group: GroupSection,
+    /// SSH 授权语义（[ssh]：target=ssh 保留字授权时的本机 sshd 端口；PF v1.5 6.14 / FD-13）
+    pub ssh: SshSection,
 }
 
-/// [[tunnel]] 节（PFA 4.2；M1 支持 proto="echo" 联调隧道）
+/// [[tunnel]] 节（PFA 4.2；M1 支持 proto="echo" 联调隧道；v1.3 增 socks / ssh 免 --target 短名）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TunnelSection {
     pub local_port: u16,
     /// 对端 PeerId
     pub via: String,
-    /// M1 仅 "echo"（联调）；"tcp" 由 TcpForward M2 交付
+    /// M1 仅 "echo"（联调）；"tcp" 由 TcpForward M2 交付；v1.3 增 "socks"（PF 6.13）/ "ssh"（PF v1.5 6.14）
     pub proto: String,
-    /// 资源目标（echo 联调隧道忽略；tcp 形态为 host:port）
+    /// 资源目标（echo 联调隧道忽略；tcp 形态为 host:port；socks / ssh 免 --target）
     pub target: String,
     /// 可选对端 multiaddr 提示（含 /p2p/ 段；缺省走发现）
     #[serde(default)]
@@ -279,6 +298,7 @@ impl FileConfig {
             auth: AuthConfig { tokens_file: self.auth.tokens_file.clone() },
             peers: self.peer.clone(),
             group: GroupConfig { enabled: self.group.role, pool_file: self.group.pool_file.clone() },
+            ssh_port: self.ssh.port,
             ..NodeConfig::default()
         }
     }

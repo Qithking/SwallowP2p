@@ -138,3 +138,13 @@ fn peer_section_default_is_blank() {
     let p = PeerSection::default();
     assert!(p.id.is_empty() && p.addr.is_empty() && p.token.is_empty() && p.name.is_empty());
 }
+
+/// [ssh] 段（PF v1.5 6.14 / FD-13）：缺省 port=22（本机 sshd），可显式覆盖；
+/// target=ssh 保留字授权时的真实出站目标来源。
+#[test]
+fn ssh_section_defaults_to_22_and_maps_to_node_config() {
+    let cfg = load_str("ssh-default", "").unwrap();
+    assert_eq!(cfg.to_node_config().ssh_port, 22, "缺省 [ssh] port = 22（本机 sshd）");
+    let cfg2 = load_str("ssh-custom", "[ssh]\nport = 2222\n").unwrap();
+    assert_eq!(cfg2.to_node_config().ssh_port, 2222, "[ssh] port 应可覆盖");
+}

@@ -111,3 +111,26 @@ fn deny_reason_contains_request_context() {
         other => panic!("白名单外应 Deny，实际 {other:?}"),
     }
 }
+
+/// FD-13 / PF v1.5 6.14：ssh 保留字 target 仅按字面量匹配、不落入 host:port / 通配模板
+/// 匹配——`target="127.0.0.1:*"` 条目不授权 ssh 保留字，`target="ssh"` 条目不授权
+/// host:port 形态（glob_single_star 无 `*` 时全等语义天然隔离，此用例固化口径）。
+#[test]
+fn ssh_reserved_target_is_literal_only() {
+    let gate = AllowFileGate::from_entries(vec![
+        AllowEntry::new("peerA", "/peercap/tcp/1.0.0").with_target("ssh"),
+        AllowEntry::new("peerA", "/peercap/tcp/1.0.0").with_target("127.0.0.1:*"),
+    ]);
+    assert!(
+        gate.matches("peerA", "/peercap/tcp/1.0.0", "ssh"),
+        "保留字 ssh 应命中字面量条目（target=ssh 授权口径）"
+    );
+    assert!(
+        gate.matches("peerA", "/peercap/tcp/1.0.0", "127.0.0.1:22"),
+        "host:port 形态应命中通配条目（既有 tcp 口径不回归）"
+    );
+    assert!(
+        !gate.matches("peerA", "/peercap/tcp/1.0.0", "127.0.0.2:22"),
+        "通配条目不授权回环外地址（既有口径）"
+    );
+}

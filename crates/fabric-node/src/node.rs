@@ -746,7 +746,8 @@ impl FabricNode {
     }
 
     /// 传输类隧道管道（M2 `tunnel open` / serve [[tunnel]]）：本地 TCP 镜像端口 ↔ 加密子流。
-    /// 支持 proto ∈ {tcp, uds, serial}（字节流镜像）。
+    /// 支持 proto ∈ {tcp, uds, serial}（字节流镜像）；v1.3 增 "ssh"（PF v1.5 6.14：
+    /// tcp 端口特例，免 --target，target 由短名映射取保留字 "ssh"）。
     pub async fn tunnel_pipe(
         &self,
         addr: &str,

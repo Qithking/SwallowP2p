@@ -296,11 +296,11 @@ pub enum TunnelOp {
         /// --addr 为旧用法别名保持兼容）
         #[arg(long, alias = "addr")]
         via: String,
-        /// 隧道协议：echo（联调）/ tcp / udp / uds / serial（M2 传输类转换器）
+        /// 隧道协议：echo（联调）/ tcp / udp / uds / serial（M2 传输类转换器）/ socks（PF 6.13 动态代理）/ ssh（PF v1.5 6.14 授权语义 tcp 特例）
         #[arg(long, default_value = "echo")]
         proto: String,
         /// 资源目标（tcp: host:port / uds: path / serial: path[@baud] / udp: host:port；
-        /// 须在对端白名单内，echo 联调忽略）
+        /// 须在对端白名单内，echo 联调忽略；socks / ssh 免 --target）
         #[arg(long, default_value = "")]
         target: String,
         /// 子流建连超时（秒）
@@ -683,12 +683,19 @@ async fn tunnel_open(
                 bail!("--proto socks 无需 --target（目标由 SOCKS5 客户端 CONNECT 动态决定，授权走对端 Gate 白名单）");
             }
         }
+        // PF v1.5 6.14 / FD-13：ssh = tcp 端口特例——open 信封 target 取保留字 "ssh"，
+        // 出站目标 = 提供端本机 sshd（[ssh] port，默认 22），授权走对端 Gate target=ssh 保留字
+        "ssh" => {
+            if !target.is_empty() {
+                bail!("--proto ssh 无需 --target（出站目标 = 提供端本机 sshd，授权走对端 Gate target=ssh 保留字）");
+            }
+        }
         "tcp" | "udp" | "uds" | "serial" => {
             if target.is_empty() {
                 bail!("--proto {proto} 需要 --target（对端白名单内资源）");
             }
         }
-        other => bail!("不支持的协议 {other}（echo/tcp/udp/uds/serial/socks）"),
+        other => bail!("不支持的协议 {other}（echo/tcp/udp/uds/serial/socks/ssh）"),
     }
     // [[peer]] 持久目标表接线（PF v1.3 4.6.4）：fabric.toml 存在则读入（凭据/身份/发现参数
     // 一并生效），缺失时回退纯临时凭据形态；隧道客户端强制关闭监听传输（FR-CONN-08）
@@ -1011,10 +1018,10 @@ async fn serve(config: PathBuf, force_relay: bool, force_group: bool) -> Result<
         issue_group_token(&tokens_file)?;
     }
 
-    // 共享面：[[tunnel]] 拉起（M2 支持 echo/tcp/udp/uds/serial；v1.3 增 socks 动态代理）
+    // 共享面：[[tunnel]] 拉起（M2 支持 echo/tcp/udp/uds/serial；v1.3 增 socks 动态代理、ssh 授权语义 tcp 特例 PF v1.5 6.14）
     for t in &fc.tunnel {
         match t.proto.as_str() {
-            "echo" | "tcp" | "udp" | "uds" | "serial" | "socks" => {}
+            "echo" | "tcp" | "udp" | "uds" | "serial" | "socks" | "ssh" => {}
             other => {
                 tracing::warn!(proto = %other, "不支持的隧道协议，该隧道跳过");
                 continue;
