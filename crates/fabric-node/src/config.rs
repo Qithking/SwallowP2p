@@ -134,6 +134,8 @@ pub struct FileConfig {
     pub auth: AuthSection,
     /// 持久目标表（[[peer]]：短 id + 地址 + 口令；PF v1.3 4.6.4）
     pub peer: Vec<PeerSection>,
+    /// 虚拟房间分组域（[group]：role / pool_file；PF v1.4 4.7）
+    pub group: GroupSection,
 }
 
 /// [[tunnel]] 节（PFA 4.2；M1 支持 proto="echo" 联调隧道）
@@ -220,6 +222,16 @@ pub struct AuthSection {
     pub tokens_file: Option<PathBuf>,
 }
 
+/// [group] 节（PF v1.4 4.7：虚拟房间分组域；role 形态复用 [relay] role）
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupSection {
+    /// true 时以分组角色（G）运行：持组权限池目录，创建者 = 管理员（4.7.1）
+    pub role: bool,
+    /// 组权限池持久化文件；缺省 `~/.fabric/group_pool.toml`（0600）
+    pub pool_file: Option<PathBuf>,
+}
+
 /// [[peer]] 持久目标表条目（PF v1.3 4.6.4：`fabric peer add` 写入）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -259,6 +271,7 @@ impl FileConfig {
             relay_role: self.relay.role,
             auth: AuthConfig { tokens_file: self.auth.tokens_file.clone() },
             peers: self.peer.clone(),
+            group: GroupConfig { enabled: self.group.role, pool_file: self.group.pool_file.clone() },
             ..NodeConfig::default()
         }
     }

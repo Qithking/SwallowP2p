@@ -424,7 +424,8 @@ impl FabricNode {
     }
 
     /// 管理员移除成员（G 本机动作，CLI `group remove` 数据面；目标以短 id 指定）。
-    /// 成员被移除 → 其登记条目整批回收 + revision+1 广播在线成员（PF v1.4 4.7.4）。
+    /// 成员被移除 → 其登记条目整批回收 + revision+1 广播在线成员（PF v1.4 4.7.4），
+    /// 并断开该成员连接（第 9 章 remove 口径：条目整批回收 + 在建会话断开）。
     pub fn group_remove_member(&self, target_short_id: &str) -> Result<Option<u64>, GroupError> {
         let target = self
             .group
@@ -432,9 +433,77 @@ impl FabricNode {
             .ok_or(GroupError::BadRole)?;
         let changed = self.group.remove_member(&target.peer_id)?;
         if changed.is_some() {
+            self.auth.verified.clear(&target.peer_id);
+            let _ = self
+                .cmd_tx
+                .try_send(runtime::Command::Disconnect { peer: target.peer_id.clone() });
             crate::group::group_push_notify(self);
         }
         Ok(changed)
+    }
+
+    /// 管理员登记条目入组池（G 本机动作，CLI `group grant` 池侧；同 owner×proto×target 幂等覆盖）
+    pub fn group_grant(
+        &self,
+        proto: &str,
+        target: &str,
+        usage_ttl_secs: u64,
+        share_ttl_secs: u64,
+    ) -> Result<u64, GroupError> {
+        let own = self.group.own_peer_id().to_string();
+        let rev = self.group.register(&own, proto, target, usage_ttl_secs, share_ttl_secs)?;
+        crate::group::group_push_notify(self);
+        Ok(rev)
+    }
+
+    /// 管理员撤销自己的池条目（G 本机动作，CLI `group revoke` 池侧；条目不存在返回 Ok(None)）
+    pub fn group_revoke(&self, proto: &str, target: &str) -> Result<Option<u64>, GroupError> {
+        let own = self.group.own_peer_id().to_string();
+        let rev = self.group.revoke(&own, proto, target)?;
+        if rev.is_some() {
+            crate::group::group_push_notify(self);
+        }
+        Ok(rev)
+    }
+
+    /// 管理员轮换组口令（PF v1.4 4.7.2 `group rotate`）：撤销全部组口令 → 固定 id "group"
+    /// 重签共享口令（成员角色位）→ 断开全部成员连接并复位认证态，成员凭新口令重入。
+    /// 返回新口令明文（一次性输出，不落盘明文）。
+    pub fn group_rotate(&self) -> Result<String, String> {
+        if !self.group.enabled() {
+            return Err("本端非分组角色（G），无法轮换组口令".into());
+        }
+        // 1. 运行态重读感知 CLI 侧直签 → 撤销全部组口令记录（revoke 内部落盘）
+        self.auth.reload_tokens();
+        {
+            let mut tokens = self.auth.tokens.lock().expect("poisoned");
+            let ids: Vec<String> = tokens
+                .list()
+                .iter()
+                .filter(|t| t.role.is_some())
+                .map(|t| t.id.clone())
+                .collect();
+            for id in ids {
+                let _ = tokens.revoke(&id);
+            }
+        }
+        // 2. 重签共享组口令（长期有效，轮换显式管理；create/rotate 均一次性输出明文）
+        let (_, plaintext) = self.auth.tokens.lock().expect("poisoned").create_group(
+            "group",
+            crate::group::GroupRole::Member,
+            true,
+            0,
+            Some("group".into()),
+        )?;
+        // 3. 断开全部成员连接 + 复位认证态（try_send 与 token 撤销连带断连同模式）
+        for m in self.group.members() {
+            if m.peer_id == self.group.own_peer_id() {
+                continue;
+            }
+            self.auth.verified.clear(&m.peer_id);
+            let _ = self.cmd_tx.try_send(runtime::Command::Disconnect { peer: m.peer_id });
+        }
+        Ok(plaintext)
     }
 
     pub(crate) fn peer_via_relay(&self, peer: &str) -> bool {

@@ -16,8 +16,10 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use fabric::{
-    AllowEntry, AllowFileGate, DefaultDenyGate, FabricNode, FileConfig, Gate, HttpGw, HttpGwConfig,
-    MqttGw, MqttGwConfig, NodeConfig, NodeEvent, PeerSection, PeerView, Registry, TokenStore,
+    group_leave, group_register, group_revoke, group_snapshot, AllowEntry, AllowFileGate,
+    DefaultDenyGate, FabricNode, FileConfig, Gate, GroupEntry, GroupMember, GroupRole, HttpGw,
+    HttpGwConfig, MqttGw, MqttGwConfig, NodeConfig, NodeEvent, PeerSection, PeerView, Registry,
+    short_id_of, TokenStore,
 };
 
 pub mod socks5;
@@ -46,6 +48,11 @@ pub enum Cmd {
     Peer {
         #[command(subcommand)]
         op: PeerOp,
+    },
+    /// 虚拟房间分组域（PF v1.4 第 9 章：create/join/grant/revoke/pool/members/remove/leave/rotate）
+    Group {
+        #[command(subcommand)]
+        op: GroupOp,
     },
     /// 列出可达对端（三级发现结果快照）
     Discover {
@@ -102,6 +109,79 @@ pub enum IdOp {
     Init {
         #[arg(long)]
         key_file: Option<PathBuf>,
+    },
+}
+
+/// group 子命令（PF v1.4 第 9 章：虚拟房间分组域 CLI 口径；create 即 serve [group] 常驻形态）
+#[derive(Subcommand)]
+pub enum GroupOp {
+    /// 创建分组：本端以分组角色常驻（serve [group]，4.7）；输出组 id（本端短 id）+ 组口令（一次性）
+    Create {
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 凭组口令入组（成员，AUTH 复用 4.6）；成功后 G 登记 fabric.toml [[peer]]（后续组命令凭此定位）
+    Join {
+        /// G 节点 multiaddr（须含 /p2p/ 段；group create 启动时输出 PeerId）
+        g_addr: String,
+        /// 组口令（group create 输出）
+        #[arg(long)]
+        token: String,
+        /// 备注（[[peer]].name；缺省 group，成员命令按此定位 G 条目）
+        #[arg(long, default_value = "group")]
+        name: String,
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 登记权限入组池（= allow add + 池登记同步，双 TTL 可选）
+    Grant {
+        #[arg(long)]
+        proto: String,
+        #[arg(long)]
+        target: String,
+        /// 使用有效期（1h/30m/30s/秒数；缺省不过期）
+        #[arg(long)]
+        usage_ttl: Option<String>,
+        /// 共享有效期（自登记起算；缺省不过期）
+        #[arg(long)]
+        share_ttl: Option<String>,
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 撤销登记（池内下线；allow.toml 本地开放保留）
+    Revoke {
+        #[arg(long)]
+        proto: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 组权限池视图（owner × proto × target × 双有效期 × revision）
+    Pool {
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 成员表（短 id / 角色位 / 加入时间）
+    Members {
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 管理员移除成员（条目整批回收 + 在建会话断开）；仅分组角色端（serve 运行中）
+    Remove {
+        member_short_id: String,
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 自愿退出（自己的条目整批回收）；管理员不可退出
+    Leave {
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 管理员轮换组口令（断开全部成员，凭新口令重入）；仅分组角色端（serve 运行中）
+    Rotate {
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
     },
 }
 
@@ -304,7 +384,8 @@ pub async fn run() -> Result<()> {
             GwOp::Http { base, allow, for_peers, config } => gw_http(&base, allow, &for_peers, &config).await?,
             GwOp::Mqtt { broker, sub, for_peers, config } => gw_mqtt(&broker, sub, &for_peers, &config).await?,
         },
-        Cmd::Serve { config } => serve(config, false).await?,
+        Cmd::Group { op } => group_op(op).await?,
+        Cmd::Serve { config } => serve(config, false, false).await?,
         Cmd::Relay { config, op } => {
             // PFR-S3-06① 子命令口径优先：relay run --config x；无子命令时回退顶层
             // --config 直跑（旧口径兼容，两者最终同走 serve(force_relay=true)）
@@ -312,7 +393,7 @@ pub async fn run() -> Result<()> {
                 Some(RelayOp::Run { config }) => config,
                 None => config,
             };
-            serve(config, true).await?
+            serve(config, true, false).await?
         }
         Cmd::Status { json, config } => status(json, config).await?,
         Cmd::Peers => peers_cmd().await?,
@@ -825,16 +906,21 @@ async fn gw_mqtt(
     run_gw(config, gate, registry, &banner).await
 }
 
-/// 常驻形态（FR-SRV-01 / AC-M1-04）：连接域 + Gate + 服务角色按 fabric.toml 拉起
-async fn serve(config: PathBuf, force_relay: bool) -> Result<()> {
+/// 常驻形态（FR-SRV-01 / AC-M1-04）：连接域 + Gate + 服务角色按 fabric.toml 拉起；
+/// force_group=true 时以分组角色常驻（`group create`，PF v1.4 4.7：创建者 = 管理员）
+async fn serve(config: PathBuf, force_relay: bool, force_group: bool) -> Result<()> {
     init_tracing();
     let mut fc = load_config(&config)?;
     if force_relay {
         fc.relay.role = true; // relay run：角色强制开启（PF 4.4 命令口径）
         println!("服务角色：relay + rendezvous（allowed_peers 名单准入 AC-M2-03；预留限额 2h / 4Mbps / 64 会话，PF 4.4）");
     }
+    if force_group {
+        fc.group.role = true; // group create：分组角色强制开启（PF v1.4 4.7）
+    }
     let cfg = fc.to_node_config();
     let relay_role = cfg.relay_role;
+    let tokens_file = cfg.tokens_file(); // group create 签发组口令用（cfg 随后 move 进节点）
     if !cfg.allowed_peers.is_empty() {
         println!("allowed_peers 名单：{} 个 PeerId", cfg.allowed_peers.len());
     }
@@ -845,6 +931,14 @@ async fn serve(config: PathBuf, force_relay: bool) -> Result<()> {
     println!("fabric serve 启动：PeerId = {}", node.peer_id());
     if relay_role {
         println!("服务角色已启用");
+    }
+    if fc.group.role {
+        // group create：组 id（本端短 id）+ 组口令一次性输出（PF v1.4 第 9 章）
+        println!(
+            "分组角色已启用：组 id = {}（本端短 id）",
+            short_id_of(&node.peer_id()).unwrap_or_default()
+        );
+        issue_group_token(&tokens_file)?;
     }
 
     // 共享面：[[tunnel]] 拉起（M2 支持 echo/tcp/udp/uds/serial；v1.3 增 socks 动态代理）
@@ -964,27 +1058,33 @@ fn probe_peers(ps: &[PeerView]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// 本地 IPC 实时查询（PF v1.3 4.6.6 M2 IPC）：UDS + JSON 行协议——请求一行
-/// `{"op":"query"}`，应答一行 JSON（pid / 身份 / 端口 / 连接与会话水位 / peers 视图，
-/// 与 runtime.json 快照同口径）。连接失败返回 None（服务未运行；非 unix 平台无此通道）
+/// 本地 IPC 实时请求（UDS + JSON 行协议；op=query 为运行态快照，PF v1.4 扩展组动作 op）。
+/// 连接失败/读超时返回 None（服务未运行；非 unix 平台无此通道）
 #[cfg(unix)]
-async fn ipc_query(sock: &std::path::Path) -> Option<serde_json::Value> {
+async fn ipc_request(sock: &std::path::Path, req: &serde_json::Value) -> Option<serde_json::Value> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let mut stream = tokio::net::UnixStream::connect(sock).await.ok()?;
-    stream.write_all(b"{\"op\":\"query\"}\n").await.ok()?;
+    let mut line = serde_json::to_string(req).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).await.ok()?;
     let mut reader = tokio::io::BufReader::new(stream);
-    let mut line = String::new();
-    tokio::time::timeout(std::time::Duration::from_secs(3), reader.read_line(&mut line))
+    let mut resp = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), reader.read_line(&mut resp))
         .await
         .ok()?
         .ok()?;
-    serde_json::from_str(&line).ok()
+    serde_json::from_str(&resp).ok()
 }
 
 /// 非 unix 平台无 IPC 通道（Windows 后续以 Named Pipe 对齐；查询一律失败）
 #[cfg(not(unix))]
-async fn ipc_query(_sock: &std::path::Path) -> Option<serde_json::Value> {
+async fn ipc_request(_sock: &std::path::Path, _req: &serde_json::Value) -> Option<serde_json::Value> {
     None
+}
+
+/// 运行态快照查询（op=query；PF v1.3 4.6.6）
+async fn ipc_query(sock: &std::path::Path) -> Option<serde_json::Value> {
+    ipc_request(sock, &serde_json::json!({ "op": "query" })).await
 }
 
 /// fabric peers（PF v1.3 4.6.6）：短 id/方向/relay/会话/授权来源。M2 IPC 实时查询
@@ -1016,6 +1116,365 @@ async fn peers_cmd() -> Result<()> {
             println!("      {} dir={} tx={}B rx={}B", s.proto, s.direction, s.bytes_tx, s.bytes_rx);
         }
     }
+    Ok(())
+}
+
+// ---------- 组命令族（PF v1.4 第 9 章；serve [group] 形态） ----------
+
+/// 组口令固定 id（共享口令单记录；rotate 同 id 重签，4.7.1 首版单个共享组口令）
+const GROUP_TOKEN_ID: &str = "group";
+
+/// 组上下文 [[peer]] 备注约定（join 缺省 name；成员命令按此定位 G 条目）
+const GROUP_PEER_NAME: &str = "group";
+
+/// group 子命令分派（create 即 serve [group] 常驻形态；其余为一次性命令）
+async fn group_op(op: GroupOp) -> Result<()> {
+    match op {
+        GroupOp::Create { config } => serve(config, false, true).await,
+        GroupOp::Join { g_addr, token, name, config } => {
+            group_join(&g_addr, &token, &name, &config).await
+        }
+        GroupOp::Grant { proto, target, usage_ttl, share_ttl, config } => {
+            group_grant(&proto, &target, usage_ttl.as_deref(), share_ttl.as_deref(), &config).await
+        }
+        GroupOp::Revoke { proto, target, config } => group_revoke_cmd(&proto, &target, &config).await,
+        GroupOp::Pool { config } => group_pool(&config).await,
+        GroupOp::Members { config } => group_members(&config).await,
+        GroupOp::Remove { member_short_id, config } => group_remove(&member_short_id, &config).await,
+        GroupOp::Leave { config } => group_leave_cmd(&config).await,
+        GroupOp::Rotate { config } => group_rotate(&config).await,
+    }
+}
+
+/// 组口令签发/复用（group create：组口令一次性输出；已存在时不重复输出明文，提示 rotate）
+fn issue_group_token(tokens_file: &std::path::Path) -> Result<()> {
+    let mut store = TokenStore::load(tokens_file).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if store.list().iter().any(|t| t.role.is_some()) {
+        println!("组口令已存在（不重复输出明文）；如需轮换用 fabric group rotate");
+        return Ok(());
+    }
+    let (_, plaintext) = store
+        .create_group(GROUP_TOKEN_ID, GroupRole::Member, true, 0, Some(GROUP_TOKEN_ID.into()))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("组口令（一次性输出，请妥善保管）：{plaintext}");
+    Ok(())
+}
+
+/// multiaddr 尾段 /p2p/<PeerId> 提取（完整 PeerId 文本；verified 键形态）
+fn peer_id_of_addr(addr: &str) -> Result<String> {
+    let pid = addr.rsplit("/p2p/").next().unwrap_or("");
+    if pid.is_empty() || pid.contains('/') {
+        bail!("multiaddr 缺少 /p2p/ 段: {addr}");
+    }
+    Ok(pid.to_string())
+}
+
+/// 从 [[peer]] 表定位 G 条目（join 落盘约定：name=group 优先；唯一条目兜底；歧义报错）
+fn find_g_peer(fc: &FileConfig) -> Result<PeerSection> {
+    let marked: Vec<&PeerSection> =
+        fc.peer.iter().filter(|p| p.name == GROUP_PEER_NAME).collect();
+    let g = if marked.len() == 1 {
+        Some(marked[0].clone())
+    } else if fc.peer.len() == 1 {
+        fc.peer.first().cloned()
+    } else {
+        None
+    };
+    g.ok_or_else(|| {
+        anyhow::anyhow!("[[peer]] 表未定位到 G 条目：先 group join（name 缺省 group）")
+    })
+}
+
+/// 成员会话：临时节点（禁监听/禁 mdns，同 tunnel open 客户端口径）→ 凭 [[peer]] G 条目
+/// 拨号 + 组口令认证（AUTH 复用 4.6）；用毕显式 shutdown
+struct MemberSession {
+    node: Arc<FabricNode>,
+    g: PeerSection,
+}
+
+/// 建立成员会话（组动作命令共用骨架：定位 G → 临时节点 → 拨号 → 等认证）
+async fn member_session(config: &PathBuf) -> Result<MemberSession> {
+    let fc = load_config(config)?;
+    let g = find_g_peer(&fc)?;
+    let mut cfg = fc.to_node_config();
+    cfg.quic_port = 0; // 客户端形态禁监听（组动作单向下连 G）
+    cfg.tcp_port = 0;
+    cfg.mdns = false;
+    let (node, mut events) = FabricNode::new(cfg, None, Registry::builtin())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // 事件消化防通道堆积（连接事实由 wait_verified 承载，命令短命）
+    tokio::spawn(async move { while events.recv().await.is_some() {} });
+    node.add_credential(&g.id, &g.addr, &g.token, &g.name);
+    node.dial(&g.addr).await.map_err(|e| anyhow::anyhow!("拨号 G 失败: {e}"))?;
+    let pid = peer_id_of_addr(&g.addr)?;
+    node.wait_verified(&pid, Duration::from_secs(15))
+        .await
+        .map_err(|e| anyhow::anyhow!("组口令认证失败（口令不正确或已轮换）: {e}"))?;
+    Ok(MemberSession { node, g })
+}
+
+impl MemberSession {
+    async fn shutdown(&self) {
+        let _ = self.node.shutdown().await;
+    }
+}
+
+/// G 侧组动作（serve [group] 运行中）：本地 IPC 发 op → 校验应答
+async fn group_ipc(
+    config: &PathBuf,
+    op: &str,
+    mut body: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let _ = load_config(config)?; // 配置存在性校验（ipc.sock 路径由 HOME 布局决定）
+    body["op"] = serde_json::json!(op);
+    let sock = NodeConfig::default_fabric_dir().join(fabric::IPC_SOCK_NAME);
+    let v = ipc_request(&sock, &body).await.with_context(|| {
+        format!("serve 进程未响应（IPC {}）；分组角色端先 fabric group create 启动", sock.display())
+    })?;
+    if let Some(e) = v.get("error").and_then(|x| x.as_str()) {
+        bail!("IPC 请求被拒绝：{e}");
+    }
+    if !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+        let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("未知错误");
+        bail!("组动作失败：{e}");
+    }
+    Ok(v)
+}
+
+/// 成员角色标签（admin/member）
+fn role_label(r: &GroupRole) -> &'static str {
+    if matches!(r, GroupRole::Admin) {
+        "admin"
+    } else {
+        "member"
+    }
+}
+
+/// `group join`：凭组口令入组（AUTH 复用 4.6；AUTH 通过自动入组 4.7.3）；
+/// 成功后 G 登记 fabric.toml [[peer]]（覆盖同 id 条目，幂等）
+async fn group_join(g_addr: &str, token: &str, name: &str, config: &PathBuf) -> Result<()> {
+    let fc = load_config(config)?;
+    let mut cfg = fc.to_node_config();
+    cfg.quic_port = 0; // 客户端形态禁监听
+    cfg.tcp_port = 0;
+    cfg.mdns = false;
+    let (node, mut events) = FabricNode::new(cfg, None, Registry::builtin())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    tokio::spawn(async move { while events.recv().await.is_some() {} });
+    let pid = peer_id_of_addr(g_addr)?;
+    // 本端短 id（组 id）；pid 刚解析成功，short_id_of 不会失败
+    let short = short_id_of(&pid).unwrap_or_default();
+    node.add_credential(&short, g_addr, token, name);
+    node.dial(g_addr).await.map_err(|e| anyhow::anyhow!("拨号 G 失败: {e}"))?;
+    node.wait_verified(&pid, Duration::from_secs(15))
+        .await
+        .map_err(|e| anyhow::anyhow!("组口令认证失败（口令不正确或已轮换）: {e}"))?;
+    // 入组事实 = 全量快照拉取成功（AUTH 通过自动入组，4.7.3）
+    let snap = group_snapshot(&node, g_addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("入组失败: {e}"))?;
+    println!(
+        "已入组：组 id = {short}，成员 {} 个，池条目 {} 条（revision {}）",
+        snap.members.len(),
+        snap.entries.len(),
+        snap.revision
+    );
+    let _ = node.shutdown().await;
+    // G 登记 [[peer]]（后续 grant/leave/pool 等成员命令凭此定位 G 与组口令）
+    let mut fc2 = load_config(config)?;
+    if let Some(p) = fc2.peer.iter_mut().find(|p| p.id == short) {
+        p.addr = g_addr.to_string();
+        p.token = token.to_string();
+        p.name = name.to_string();
+    } else {
+        fc2.peer.push(PeerSection {
+            id: short,
+            addr: g_addr.to_string(),
+            token: token.to_string(),
+            name: name.to_string(),
+        });
+    }
+    fc2.save(config).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
+
+/// `group grant`：= allow add（对全组开放 *×proto×target；权威准入在登记方 Gate 4.7.1）
+/// + 池登记同步（G 角色 → IPC 本地登记；成员 → 短连接发 register）
+async fn group_grant(
+    proto: &str,
+    target: &str,
+    usage_ttl: Option<&str>,
+    share_ttl: Option<&str>,
+    config: &PathBuf,
+) -> Result<()> {
+    let usage = match usage_ttl {
+        Some(s) => parse_ttl(s)?,
+        None => 0,
+    };
+    let share = match share_ttl {
+        Some(s) => parse_ttl(s)?,
+        None => 0,
+    };
+    let fc = load_config(config)?;
+    // 1. 本地 allow.toml（peer=* 单段通配 = 对全组开放）
+    let allow_path = fc
+        .gate
+        .allow_file
+        .clone()
+        .unwrap_or_else(|| NodeConfig::default_fabric_dir().join("allow.toml"));
+    let mut view = AllowFileGate::load(&allow_path).unwrap_or_default();
+    view.add(AllowEntry::new("*", proto).with_target(target));
+    view.save(&allow_path)
+        .map_err(|e| anyhow::anyhow!("allow.toml 写入失败: {e}"))?;
+    // 2. 池登记同步
+    if fc.group.role {
+        let v = group_ipc(
+            config,
+            "group_grant",
+            serde_json::json!({
+                "proto": proto, "target": target,
+                "usage_ttl_secs": usage, "share_ttl_secs": share,
+            }),
+        )
+        .await?;
+        println!(
+            "已登记入组池（revision {}）：proto={proto} target={target}",
+            v["revision"]
+        );
+    } else {
+        let s = member_session(config).await?;
+        let rev = group_register(&s.node, &s.g.addr, proto, target, usage, share)
+            .await
+            .map_err(|e| anyhow::anyhow!("池登记失败: {e}"))?;
+        s.shutdown().await;
+        println!("已登记入组池（revision {rev}）：proto={proto} target={target}");
+    }
+    Ok(())
+}
+
+/// `group revoke`：撤销登记（池内下线；allow.toml 本地开放保留——目录与权威准入解耦）
+async fn group_revoke_cmd(proto: &str, target: &str, config: &PathBuf) -> Result<()> {
+    let fc = load_config(config)?;
+    if fc.group.role {
+        let v = group_ipc(
+            config,
+            "group_revoke",
+            serde_json::json!({ "proto": proto, "target": target }),
+        )
+        .await?;
+        println!(
+            "已撤销（revision {}）：proto={proto} target={target}",
+            v["revision"]
+        );
+    } else {
+        let s = member_session(config).await?;
+        let rev = group_revoke(&s.node, &s.g.addr, proto, target)
+            .await
+            .map_err(|e| anyhow::anyhow!("撤销失败: {e}"))?;
+        s.shutdown().await;
+        println!("已撤销（revision {rev}）：proto={proto} target={target}");
+    }
+    Ok(())
+}
+
+/// 池视图数据源：G 角色 → IPC 池权威视图；成员 → 短连接拉全量快照（4.7.3）
+async fn group_view_data(config: &PathBuf) -> Result<(String, u64, Vec<GroupMember>, Vec<GroupEntry>)> {
+    let fc = load_config(config)?;
+    if fc.group.role {
+        let v = group_ipc(config, "group_view", serde_json::json!({})).await?;
+        let members: Vec<GroupMember> = v
+            .get("members")
+            .and_then(|m| serde_json::from_value(m.clone()).ok())
+            .unwrap_or_default();
+        let entries: Vec<GroupEntry> = v
+            .get("entries")
+            .and_then(|e| serde_json::from_value(e.clone()).ok())
+            .unwrap_or_default();
+        Ok((
+            v["role"].as_str().unwrap_or("?").to_string(),
+            v["revision"].as_u64().unwrap_or(0),
+            members,
+            entries,
+        ))
+    } else {
+        let s = member_session(config).await?;
+        let snap = group_snapshot(&s.node, &s.g.addr)
+            .await
+            .map_err(|e| anyhow::anyhow!("拉取快照失败: {e}"))?;
+        s.shutdown().await;
+        Ok(("member".to_string(), snap.revision, snap.members, snap.entries))
+    }
+}
+
+/// `group pool`：组权限池视图（owner × proto × target × 双有效期 × revision）
+async fn group_pool(config: &PathBuf) -> Result<()> {
+    let (role, revision, members, entries) = group_view_data(config).await?;
+    println!(
+        "组视图（角色 {role}，revision {revision}）：成员 {} 个，池条目 {} 条",
+        members.len(),
+        entries.len()
+    );
+    for m in &members {
+        println!("  member {} role={} joined_at={}", m.short_id, role_label(&m.role), m.joined_at);
+    }
+    for e in &entries {
+        println!(
+            "  entry owner={} proto={} target={} usage_ttl={}s share_ttl={}s share_expires_at={}",
+            e.owner, e.proto, e.target, e.usage_ttl_secs, e.share_ttl_secs, e.share_expires_at
+        );
+    }
+    Ok(())
+}
+
+/// `group members`：成员表（短 id / 角色位 / 加入时间；数据源同 pool）
+async fn group_members(config: &PathBuf) -> Result<()> {
+    let (role, revision, members, _) = group_view_data(config).await?;
+    println!("成员表（角色 {role}，revision {revision}）{} 个：", members.len());
+    for m in &members {
+        println!("  {} role={} joined_at={}", m.short_id, role_label(&m.role), m.joined_at);
+    }
+    Ok(())
+}
+
+/// `group remove`：管理员移除成员（条目整批回收 + 在建会话断开）；仅分组角色端（serve 运行中）
+async fn group_remove(short_id: &str, config: &PathBuf) -> Result<()> {
+    let fc = load_config(config)?;
+    if !fc.group.role {
+        bail!("仅分组角色端（G，管理员）可执行 group remove");
+    }
+    let v = group_ipc(config, "group_remove", serde_json::json!({ "short_id": short_id })).await?;
+    println!(
+        "已移除成员 {short_id}（revision {}，其登记条目已整批回收）",
+        v["revision"]
+    );
+    Ok(())
+}
+
+/// `group leave`：自愿退出（自己的条目整批回收）；管理员不可退出
+async fn group_leave_cmd(config: &PathBuf) -> Result<()> {
+    let fc = load_config(config)?;
+    if fc.group.role {
+        bail!("管理员（分组角色端）不可退出；如需逐个移除成员用 fabric group remove");
+    }
+    let s = member_session(config).await?;
+    let rev = group_leave(&s.node, &s.g.addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("退出失败: {e}"))?;
+    s.shutdown().await;
+    println!("已退出组（revision {rev}），本人登记条目已整批回收");
+    Ok(())
+}
+
+/// `group rotate`：管理员轮换组口令（断开全部成员，凭新口令重入）；仅分组角色端（serve 运行中）
+async fn group_rotate(config: &PathBuf) -> Result<()> {
+    let fc = load_config(config)?;
+    if !fc.group.role {
+        bail!("仅分组角色端（G，管理员）可执行 group rotate");
+    }
+    let v = group_ipc(config, "group_rotate", serde_json::json!({})).await?;
+    let token = v.get("token").and_then(|x| x.as_str()).unwrap_or("");
+    println!("组口令已轮换（一次性输出，请妥善保管）：{token}");
+    println!("全部成员已断开，须凭新口令重新 fabric group join");
     Ok(())
 }
 

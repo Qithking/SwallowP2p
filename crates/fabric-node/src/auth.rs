@@ -544,6 +544,18 @@ impl AuthState {
         }
     }
 
+    /// 运行态重读 allow.toml（CLI allow/grant 直写文件后 serve 实例感知；与 reload_tokens 同模式）。
+    /// 自动登记（register_allow）已落盘，全量替换不丢运行态条目；无 allow 文件时跳过。
+    pub fn reload_allow(&self) {
+        let Some(p) = &self.allow_path else { return };
+        match AllowFileGate::load(p) {
+            Ok(fresh) => {
+                *self.allow_view.write().expect("poisoned") = fresh;
+            }
+            Err(e) => tracing::warn!(err = %e, "allow.toml 运行态重读失败，沿用内存旧表"),
+        }
+    }
+
     /// 验证通过自动登记（peer=X proto=* target=*；已有该 peer 条目不重复）
     pub fn register_allow(&self, peer: &str) {
         let mut view = self.allow_view.write().expect("poisoned");
@@ -576,6 +588,7 @@ impl AuthState {
     /// 开头重读 tokens.toml，保证 serve 运行态能感知 CLI 侧撤销。
     pub fn sweep_expired(&self) -> Vec<String> {
         self.reload_tokens();
+        self.reload_allow();
         let (expired, known) = {
             let t = self.tokens.lock().expect("poisoned");
             let known: std::collections::HashSet<String> =

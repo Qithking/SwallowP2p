@@ -1,8 +1,9 @@
 //! 本地 IPC 查询通道（PF v1.3 4.6.6：M2 IPC 上线，runtime.json 文件通道退役为诊断快照）
 //!
 //! 形态：UDS `~/.fabric/ipc.sock`（非 unix 平台无此通道）；JSON 行协议——请求一行
-//! `{"op":"query"}`，应答一行 JSON（serve 进程 pid / 身份 / 端口 / 连接与会话水位 / peers
-//! 视图，与 runtime.json 快照同口径）。仅本机受信面；单连接单查询，读行 5s 超时防悬挂。
+//! `{"op":...}`，应答一行 JSON。查询 op=query（运行态快照）；组动作 op（PF v1.4 第 9 章，
+//! serve [group] 形态）：group_view / group_grant / group_revoke / group_remove / group_rotate，
+//! 仅分组角色端（G）生效。仅本机受信面；单连接单查询，读行 5s 超时防悬挂。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,34 +48,106 @@ pub(crate) fn spawn_ipc(node: Arc<FabricNode>) {
     });
 }
 
-/// 单连接：读一行请求 → 组装运行态快照应答 → 写一行应答（单查询短连接）
+/// 单连接：读一行请求 → 按 op 分派 → 写一行应答（单查询短连接）
 async fn handle_query(node: Arc<FabricNode>, stream: tokio::net::UnixStream) {
     let mut reader = tokio::io::BufReader::new(stream);
     let mut line = String::new();
     let read = tokio::time::timeout(IPC_READ_TIMEOUT, reader.read_line(&mut line)).await;
     let reply = match read {
         Ok(Ok(n)) if n > 0 => match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(v) if v.get("op").and_then(|o| o.as_str()) == Some("query") => {
-                let st = node.state();
-                serde_json::json!({
-                    "pid": std::process::id(),
-                    "peer_id": st.peer_id,
-                    "quic_port": st.quic_port,
-                    "tcp_port": st.tcp_port,
-                    "connections_active": st.connections_active,
-                    "connections_via_relay": st.connections_via_relay,
-                    "sessions_active": st.sessions_active,
-                    "total_bytes_tx": st.total_bytes_tx,
-                    "total_bytes_rx": st.total_bytes_rx,
-                    "peers": node.peers_snapshot(),
-                })
-            }
-            _ => serde_json::json!({"error": "未知请求，op 须为 query"}),
+            Ok(v) => dispatch(&node, &v).await,
+            Err(e) => serde_json::json!({ "error": format!("请求解析失败: {e}") }),
         },
         _ => return, // 读空 / 超时 / EOF：直接断开
     };
     if let Ok(mut out) = serde_json::to_string(&reply) {
         out.push('\n');
         let _ = reader.get_mut().write_all(out.as_bytes()).await;
+    }
+}
+
+/// op 分派：查询 op=query（运行态快照，与 runtime.json 同口径）；组动作 op 见 PF v1.4 第 9 章
+async fn dispatch(node: &Arc<FabricNode>, v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    let op = v.get("op").and_then(|o| o.as_str());
+    match op {
+        Some("query") => {
+            let st = node.state();
+            json!({
+                "pid": std::process::id(),
+                "peer_id": st.peer_id,
+                "quic_port": st.quic_port,
+                "tcp_port": st.tcp_port,
+                "connections_active": st.connections_active,
+                "connections_via_relay": st.connections_via_relay,
+                "sessions_active": st.sessions_active,
+                "total_bytes_tx": st.total_bytes_tx,
+                "total_bytes_rx": st.total_bytes_rx,
+                "peers": node.peers_snapshot(),
+            })
+        }
+        // 组权限池视图：G = 池权威视图；成员 serve = 本地快照缓存
+        Some("group_view") => {
+            let (role, revision, members, entries) = if node.group.enabled() {
+                let (rev, m, e) = node.group_view();
+                ("g", rev, m, e)
+            } else {
+                let snap = node.group_local_view();
+                ("member", snap.revision, snap.members, snap.entries)
+            };
+            json!({
+                "ok": true,
+                "role": role,
+                "revision": revision,
+                "members": serde_json::to_value(&members).unwrap_or_default(),
+                "entries": serde_json::to_value(&entries).unwrap_or_default(),
+            })
+        }
+        // 管理员登记条目入组池（同 owner×proto×target 幂等覆盖）
+        Some("group_grant") => {
+            let (Some(proto), Some(target)) = (
+                v.get("proto").and_then(|x| x.as_str()),
+                v.get("target").and_then(|x| x.as_str()),
+            ) else {
+                return json!({ "ok": false, "error": "缺少 proto/target" });
+            };
+            let usage = v.get("usage_ttl_secs").and_then(|x| x.as_u64()).unwrap_or(0);
+            let share = v.get("share_ttl_secs").and_then(|x| x.as_u64()).unwrap_or(0);
+            match node.group_grant(proto, target, usage, share) {
+                Ok(rev) => json!({ "ok": true, "revision": rev }),
+                Err(e) => json!({ "ok": false, "error": e.code() }),
+            }
+        }
+        // 管理员撤销自己的池条目（条目不存在返回 ok=false）
+        Some("group_revoke") => {
+            let (Some(proto), Some(target)) = (
+                v.get("proto").and_then(|x| x.as_str()),
+                v.get("target").and_then(|x| x.as_str()),
+            ) else {
+                return json!({ "ok": false, "error": "缺少 proto/target" });
+            };
+            match node.group_revoke(proto, target) {
+                Ok(Some(rev)) => json!({ "ok": true, "revision": rev }),
+                Ok(None) => json!({ "ok": false, "error": "条目不存在" }),
+                Err(e) => json!({ "ok": false, "error": e.code() }),
+            }
+        }
+        // 管理员移除成员（条目整批回收 + 在建会话断开）
+        Some("group_remove") => {
+            let Some(short_id) = v.get("short_id").and_then(|x| x.as_str()) else {
+                return json!({ "ok": false, "error": "缺少 short_id" });
+            };
+            match node.group_remove_member(short_id) {
+                Ok(Some(rev)) => json!({ "ok": true, "revision": rev }),
+                Ok(None) => json!({ "ok": false, "error": "成员不存在" }),
+                Err(e) => json!({ "ok": false, "error": e.code() }),
+            }
+        }
+        // 管理员轮换组口令（一次性输出新明文；断开全部成员，凭新口令重入）
+        Some("group_rotate") => match node.group_rotate() {
+            Ok(token) => json!({ "ok": true, "token": token }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        },
+        _ => json!({ "error": "未知 op，须为 query 或 group_*" }),
     }
 }

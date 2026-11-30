@@ -5,7 +5,8 @@
 
 // 连接域（fabric-node）
 pub use fabric_node::{
-    identity_init, short_id_of, ConnState, FabricNode, FileConfig, NodeConfig, NodeEvent,
+    group_leave, group_register, group_revoke, group_snapshot, identity_init, short_id_of,
+    ConnState, FabricNode, FileConfig, GroupEntry, GroupMember, GroupRole, NodeConfig, NodeEvent,
     PeerSection, PeerView, SessionView, SharedState, TokenStore,
 };
 
