@@ -1,5 +1,6 @@
 # 发布构建（tag 触发；产物命名与 release.sh download_latest 资产口径一致）
 # 资产：fabric-{tag}-{triple}.zip（三平台）+ fabric-{tag}-{triple}.exe（Windows 裸二进制）
+# Release 描述：自动列出上一 tag → 本次 tag 的提交清单（hash + 说明，release-notes.md 注入）
 # 口径说明：Windows 用 mingw-w64 构建 x86_64-pc-windows-gnu（与本地交叉矩阵一致；
 # msvc 的 ml64.exe 为微软专有工具，Linux runner 无法提供）
 # 运行标题固定为 release（不随 tag/commit 变化）
@@ -99,12 +100,41 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      # 全历史 checkout（提交清单需要上一 tag → 本次 tag 的完整 log）
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: 下载全部构建产物
         uses: actions/download-artifact@v4
         with:
           merge-multiple: true
           pattern: fabric-${{ github.ref_name }}-*
           path: dist
+
+      # Release 描述：上一 tag → 本次 tag 的提交清单（hash 短链自动渲染 + 修改说明；
+      # 首次发布无前驱 tag 时列出全部历史；上限 50 条防超长）
+      - name: 生成提交清单（release-notes.md）
+        run: |
+          TAG="${{ github.ref_name }}"
+          # 上一 tag：本次 tag 所在 commit 的前驱提交上最近的 tag（拓扑序，不受打 tag 时间影响）
+          PREV=$(git describe --tags --abbrev=0 "${TAG}~1" 2>/dev/null || true)
+          if [ -n "$PREV" ]; then
+            RANGE="${PREV}..HEAD"
+            HEADER="## 本版本提交（${PREV} → ${TAG}）"
+          else
+            RANGE="HEAD"
+            HEADER="## 本版本提交（${TAG} 首个版本，全部历史）"
+          fi
+          {
+            echo "$HEADER"
+            echo ""
+            git log "$RANGE" --pretty=format:'- %h %s' | head -50
+            echo ""
+            echo ""
+            echo "Full Changelog: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV:+${PREV}...}${TAG}"
+          } > release-notes.md
+          cat release-notes.md
 
       - name: 创建 GitHub Release 并上传资产
         env:
@@ -114,5 +144,5 @@ jobs:
           gh release create "${{ github.ref_name }}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "PeerFabric ${{ github.ref_name }}" \
-            --generate-notes \
+            --notes-file ../release-notes.md \
             fabric-*.zip fabric-*.exe
