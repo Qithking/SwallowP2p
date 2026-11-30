@@ -878,6 +878,33 @@ fn fill_random(buf: &mut [u8]) {
 mod tests {
     use super::*;
 
+    /// 封禁过期自动解封 + clear 重置（2026-11-30 单测缺口补齐）
+    #[test]
+    fn rate_limiter_ban_expiry_and_clear_reset() {
+        let rl = RateLimiter::default();
+        for _ in 0..RATE_LIMIT_MAX {
+            rl.record_failure("p1");
+        }
+        assert!(rl.is_banned("p1"), "窗口内 5 次失败应封禁");
+
+        // 手动把封禁截止拨到过去，模拟 BAN_WINDOW（600s）时间流逝
+        rl.inner
+            .lock()
+            .expect("poisoned")
+            .banned_until
+            .insert("p1".into(), std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!rl.is_banned("p1"), "封禁过期应自动解封并移除条目");
+        assert!(!rl.is_banned("p1"), "解封后条目已移除，重复查询不封禁");
+
+        // clear 清零：重新累计，单次失败不封禁
+        for _ in 0..(RATE_LIMIT_MAX - 1) {
+            rl.record_failure("p2");
+        }
+        rl.clear("p2");
+        rl.record_failure("p2");
+        assert!(!rl.is_banned("p2"), "clear 后计数重置，1 次失败不封禁");
+    }
+
     fn tmp_path(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "fabric-auth-test-{}-{tag}",

@@ -1470,4 +1470,63 @@ mod tests {
         assert!(remove_conn_id(&mut conns, "peerA", c2));
         assert!(!conns.contains_key("peerA"), "全关后登记应清空");
     }
+
+    // ---------- 地址/协议名解析（2026-11-30 单测缺口补齐） ----------
+
+    /// rendezvous 地址解析：multiaddr 直通 / IPv4 host:port → /ip4 / 域名 → /dns4 / 缺端口报错
+    #[test]
+    fn parse_rendezvous_addr_variants() {
+        let direct = parse_rendezvous_addr("/ip4/1.2.3.4/tcp/4001").expect("multiaddr 直通");
+        assert!(direct.to_string().contains("/ip4/1.2.3.4/tcp/4001"));
+        let v4 = parse_rendezvous_addr("1.2.3.4:4001").expect("IPv4 host:port");
+        assert_eq!(v4.to_string(), "/ip4/1.2.3.4/tcp/4001");
+        let dns = parse_rendezvous_addr("example.com:4001").expect("域名 host:port");
+        assert_eq!(dns.to_string(), "/dns4/example.com/tcp/4001");
+        assert!(parse_rendezvous_addr("no-port-here").is_err(), "缺端口应拒绝");
+    }
+
+    /// PeerId 提取：须携带 /p2p/<id> 段
+    #[test]
+    fn extract_peer_id_requires_p2p_segment() {
+        let pid = libp2p::PeerId::random();
+        let with_id: Multiaddr = format!("/ip4/127.0.0.1/tcp/4001/p2p/{pid}").parse().expect("合法 multiaddr");
+        assert_eq!(extract_peer_id(&with_id), Some(pid));
+        let without: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().expect("合法 multiaddr");
+        assert_eq!(extract_peer_id(&without), None);
+    }
+
+    /// 通配监听地址仅将非特定地址映射为环回（0.0.0.0→127.0.0.1 / ::→::1）
+    #[test]
+    fn substitute_loopback_maps_unspecified_only() {
+        let v4: Multiaddr = "/ip4/0.0.0.0/tcp/4001".parse().expect("合法 multiaddr");
+        assert_eq!(substitute_loopback(&v4).to_string(), "/ip4/127.0.0.1/tcp/4001");
+        let v6: Multiaddr = "/ip6/::/tcp/4001".parse().expect("合法 multiaddr");
+        assert_eq!(substitute_loopback(&v6).to_string(), "/ip6/::1/tcp/4001");
+        let specific: Multiaddr = "/ip4/192.168.1.5/tcp/4001".parse().expect("合法 multiaddr");
+        assert_eq!(substitute_loopback(&specific).to_string(), "/ip4/192.168.1.5/tcp/4001");
+    }
+
+    /// 子流协议名解析：短名映射 + ssh 承载映射（PF v1.5 6.14）+ 完整名透传
+    #[test]
+    fn full_proto_short_name_and_ssh_carry_mapping() {
+        assert_eq!(full_proto("tcp"), "/peercap/tcp/1.0.0");
+        assert_eq!(full_proto("udp"), "/peercap/udp/1.0.0");
+        assert_eq!(full_proto("uds"), "/peercap/uds/1.0.0");
+        assert_eq!(full_proto("serial"), "/peercap/serial/1.0.0");
+        // ssh = tcp 端口特例：线上复用 tcp 协议名，不新增协议名
+        assert_eq!(full_proto("ssh"), "/peercap/tcp/1.0.0");
+        assert_eq!(full_proto("socks"), "/peercap/socks/1.0.0");
+        assert_eq!(full_proto("echo"), crate::behaviour::ECHO_PROTO);
+        assert_eq!(full_proto("/peercap/httpapi/1.0.0"), "/peercap/httpapi/1.0.0");
+    }
+
+    /// 短名全量解析：ssh 固定保留字 target（忽略 CLI 传入），其余 target 透传
+    #[test]
+    fn resolve_short_name_ssh_reserved_target() {
+        assert_eq!(resolve_short_name("ssh", "ignored"), ("/peercap/tcp/1.0.0".into(), "ssh".into()));
+        assert_eq!(
+            resolve_short_name("tcp", "127.0.0.1:22"),
+            ("/peercap/tcp/1.0.0".into(), "127.0.0.1:22".into())
+        );
+    }
 }

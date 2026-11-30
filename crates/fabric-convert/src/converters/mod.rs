@@ -389,3 +389,140 @@ pub(crate) fn min_packet_interval(pps: u32) -> Duration {
     Duration::from_secs_f64(1.0 / (pps.max(1) as f64))
 }
 
+// ---------- 单测（2026-11-30 缺口补齐：白名单语义 / 中止登记表 / 帧读取边界） ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{FLAG_EOM, MAX_PAYLOAD_BYTES};
+    use futures::SinkExt;
+    use tokio::io::AsyncWriteExt;
+
+    /// 白名单 '*' 单段通配语义（与 allow.toml glob 一致）
+    #[test]
+    fn whitelist_allows_glob_semantics() {
+        assert!(whitelist_allows(&["127.0.0.1:9090".to_string()], "127.0.0.1:9090"), "精确匹配");
+        assert!(whitelist_allows(&["HP-*".to_string()], "HP-LaserJet-1"), "单星前缀通配");
+        assert!(whitelist_allows(&["*".to_string()], "anything"), "裸单星 = 任意资源");
+        assert!(!whitelist_allows(&["HP-*".to_string()], "Canon-MX922"), "前缀不匹配拒绝");
+        assert!(!whitelist_allows(&[], "any"), "空规则全拒");
+    }
+
+    /// 中止登记表生命周期：登记 → 触发（唤醒 waiter 并移除条目）→ 注销后触发无效
+    #[tokio::test]
+    async fn abort_map_lifecycle() {
+        let map: AbortMap = std::sync::Mutex::new(std::collections::HashMap::new());
+        let sig = abort_register(&map, "s1");
+        let _other = abort_register(&map, "s2"); // 另一会话互不影响
+        let wait = sig.notified(); // waiter 须在 trigger 前注册
+        abort_trigger(&map, "s1");
+        tokio::time::timeout(Duration::from_millis(100), wait)
+            .await
+            .expect("abort 触发应唤醒 waiter");
+
+        // 触发即移除：重复 trigger 无副作用
+        abort_trigger(&map, "s1");
+
+        // 注销后触发不再通知
+        let sig3 = abort_register(&map, "s3");
+        abort_unregister(&map, "s3");
+        let wait3 = sig3.notified();
+        abort_trigger(&map, "s3");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), wait3).await.is_err(),
+            "注销后触发不得唤醒"
+        );
+    }
+
+    /// read_frame 三分支：空闲超时 → None；对端关闭 → None；非法帧声明 → NET-003
+    #[tokio::test]
+    async fn read_frame_idle_eof_and_violation() {
+        // 空闲（无数据、未关闭）→ None（会话自然结束语义）
+        let (a, _b) = tokio::io::duplex(64);
+        let io = crate::converter::SessionIo::new(Box::new(a));
+        let mut reader = io.reader;
+        assert!(matches!(read_frame(&mut reader, Duration::from_millis(30)).await, Ok(None)));
+
+        // 对端关闭（EOF）→ None
+        let (a, b) = tokio::io::duplex(64);
+        drop(b);
+        let io = crate::converter::SessionIo::new(Box::new(a));
+        let mut reader = io.reader;
+        assert!(matches!(read_frame(&mut reader, Duration::from_millis(100)).await, Ok(None)));
+
+        // 非法帧声明（> MAX_PAYLOAD_BYTES）→ NET-003 协议违规
+        let (mut a, b) = tokio::io::duplex(64);
+        a.write_all(&((MAX_PAYLOAD_BYTES + 1) as u32).to_le_bytes()).await.unwrap();
+        drop(a); // 关闭写端驱动 FramedRead 刷入缓冲
+        let io = crate::converter::SessionIo::new(Box::new(b));
+        let mut reader = io.reader;
+        let err = read_frame(&mut reader, Duration::from_millis(100)).await.unwrap_err();
+        assert!(err.to_string().contains("NET-003"), "非法声明应计协议违规: {err}");
+    }
+
+    /// read_body 边界：正常累计 / 提前 EOM 违规 / 超声明违规 / 超上限钳制丢弃但同步收完
+    #[tokio::test]
+    async fn read_body_normal_violation_and_clamp() {
+        async fn send_frames(raw: tokio::io::DuplexStream, frames: Vec<Frame>) {
+            let io = crate::converter::SessionIo::new(Box::new(raw));
+            let mut writer = io.writer;
+            for f in frames {
+                writer.send(f).await.expect("发帧");
+            }
+        }
+
+        // 1) 正常：declared=11（"hello "+​"world"），两帧 DATA（末帧带 EOM）累计 11 字节
+        let (mut a, b) = tokio::io::duplex(256);
+        send_frames(
+            b,
+            vec![
+                Frame::new(FrameKind::Data, 0, b"hello ".to_vec()).unwrap(),
+                Frame::new(FrameKind::Data, FLAG_EOM, b"world".to_vec()).unwrap(),
+            ],
+        )
+        .await;
+        let io = crate::converter::SessionIo::new(Box::new(a));
+        let mut reader = io.reader;
+        let body = read_body(&mut reader, 11, 64, Duration::from_millis(100)).await.unwrap();
+        assert_eq!(body, b"hello world", "两帧 DATA 应累计为完整 body");
+
+        // 2) 提前 EOM（declared=12 只发 3 字节即 EOM）→ NET-003
+        let (mut a, b) = tokio::io::duplex(256);
+        send_frames(b, vec![Frame::new(FrameKind::Data, FLAG_EOM, b"abc".to_vec()).unwrap()]).await;
+        let io = crate::converter::SessionIo::new(Box::new(a));
+        let mut reader = io.reader;
+        let err = read_body(&mut reader, 12, 64, Duration::from_millis(100)).await.unwrap_err();
+        assert!(err.to_string().contains("NET-003"), "提前 EOM 应计违规: {err}");
+
+        // 3) 超声明（declared=4 发 6 字节）→ NET-003
+        let (mut a, b) = tokio::io::duplex(256);
+        send_frames(b, vec![Frame::new(FrameKind::Data, 0, b"123456".to_vec()).unwrap()]).await;
+        let io = crate::converter::SessionIo::new(Box::new(a));
+        let mut reader = io.reader;
+        let err = read_body(&mut reader, 4, 64, Duration::from_millis(100)).await.unwrap_err();
+        assert!(err.to_string().contains("NET-003"), "超声明应计违规: {err}");
+
+        // 4) 超上限钳制：declared=14、max=4 → 返回前 4 字节（其余丢弃但同步收完，不违规）
+        let (mut a, b) = tokio::io::duplex(256);
+        send_frames(
+            b,
+            vec![
+                Frame::new(FrameKind::Data, 0, b"12345678".to_vec()).unwrap(),
+                Frame::new(FrameKind::Data, FLAG_EOM, b"90abcd".to_vec()).unwrap(),
+            ],
+        )
+        .await;
+        let io = crate::converter::SessionIo::new(Box::new(a));
+        let mut reader = io.reader;
+        let body = read_body(&mut reader, 14, 4, Duration::from_millis(100)).await.unwrap();
+        assert_eq!(body, b"1234", "超出上限部分不进缓冲但流保持同步");
+    }
+
+    /// 限速安全最小间隔防除零：pps=0 按下限 1 处理（1 秒/包）
+    #[test]
+    fn min_packet_interval_floors_zero() {
+        assert_eq!(min_packet_interval(0), Duration::from_secs(1));
+        assert_eq!(min_packet_interval(10), Duration::from_millis(100));
+    }
+}
+

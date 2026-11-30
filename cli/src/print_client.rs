@@ -126,3 +126,46 @@ impl PrintClient {
 fn resp_error(err: Option<String>) -> String {
     err.unwrap_or_else(|| "print 请求失败".into())
 }
+
+// ---------- 单测（2026-11-30 缺口补齐：信封契约与错误兜底文案） ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 错误兜底文案：错误信封缺失时统一提示
+    #[test]
+    fn resp_error_falls_back_when_missing() {
+        assert_eq!(resp_error(None), "print 请求失败");
+        assert_eq!(resp_error(Some("PRINT-001 ...".into())), "PRINT-001 ...");
+    }
+
+    /// 请求/响应信封 serde 往返（线上 JSON 契约，对齐 6.8 HttpGw 信封形态）
+    #[test]
+    fn envelope_serde_roundtrip() {
+        let req = PrintRequest {
+            op: "submit".into(),
+            printer: "HP-LaserJet-1".into(),
+            title: "report".into(),
+            mime: "application/pdf".into(),
+            data_len: 3,
+            job_id: String::new(),
+        };
+        let back: PrintRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(back.op, "submit");
+        assert_eq!(back.data_len, 3);
+
+        let resp = PrintResponse {
+            ok: true,
+            error: None,
+            printers: None,
+            job_id: Some("job-1".into()),
+            state: None,
+        };
+        let back: PrintResponse =
+            serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
+        assert_eq!(back.job_id.as_deref(), Some("job-1"));
+        assert!(back.ok);
+    }
+}
