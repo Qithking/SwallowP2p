@@ -35,7 +35,8 @@ pub mod prelude {
     };
     pub use crate::converters::{
         DnsResolver, HttpApiRequest, HttpApiResponse, HttpGw, HttpGwConfig, MqttGw, MqttGwConfig,
-        OpenRequest, TcpForward, TokioResolver, UdpSession, UdsForward, CastConfig, CastEvent,
+        PrintBackend, PrintGw, PrintGwConfig, PrinterInfo, OpenRequest, TcpForward, TokioResolver,
+        UdpSession, UdsForward, CastConfig, CastEvent,
         CastHub, Feedback, FeedbackSlot, FrameSink, StreamCast,
     };
     #[cfg(feature = "serial")]

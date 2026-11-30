@@ -39,6 +39,10 @@ pub enum FabricError {
     /// SocksProxy 错误段位（PF 6.13 v1.3：SK-001 会话超限 / SK-002 白名单外目标 / SK-003 上游连接失败）
     #[error("{0}")]
     Sk(String),
+    /// PrintGw 错误段位（PF v1.5 6.15：PRINT-001 打印机不可见/不存在 / PRINT-002 任务提交失败 /
+    /// PRINT-003 信封或参数违规——error 信封语义，会话继续；帧级违规走 NET-003 断连）
+    #[error("{0}")]
+    Print(String),
     /// UsbTap 错误段位（PF 6.6：USB-001 会话超限 / USB-002 设备不在白名单 / USB-003 参数非法 /
     /// USB-004 设备不可用 / USB-005 接口占用或 claim 失败 / USB-006 传输失败或设备拔出 / USB-007 mass-storage 默认排除）
     #[error("{0}")]

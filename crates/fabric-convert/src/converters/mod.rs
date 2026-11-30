@@ -15,6 +15,7 @@
 
 pub mod http;
 pub mod mqtt;
+pub mod print;
 pub mod cast;
 pub mod socks;
 pub mod tcp;
@@ -29,6 +30,10 @@ pub mod usb;
 
 pub use http::{DnsResolver, HttpApiRequest, HttpApiResponse, HttpGw, HttpGwConfig, TokioResolver};
 pub use mqtt::{MqttGw, MqttGwConfig};
+pub use print::{
+    CupsBackend, JobState, PrintBackend, PrintGw, PrintGwConfig, PrintRequest, PrintResponse,
+    PrinterInfo,
+};
 pub use cast::{
     CastConfig, CastEvent, CastHub, Feedback, FeedbackSlot, FrameSink, StreamCast, CAST_HEADER_LEN,
     frame_header, parse_frame_header,
@@ -92,6 +97,75 @@ impl OpenRequest {
 /// 资源白名单核对（'*' 单段通配；语义与 allow.toml 一致）
 pub(crate) fn whitelist_allows(rules: &[String], resource: &str) -> bool {
     rules.iter().any(|r| crate::allowfile::glob_single_star(r, resource))
+}
+
+/// 读一帧（空闲超时结束会话）；CLOSE → Some(Close 帧) 由调用方分派；解码错误 → 协议违规。
+/// （request-response 类转换器共用：HttpGw / PrintGw，PF 附录B 帧契约）
+pub(crate) async fn read_frame(
+    reader: &mut tokio_util::codec::FramedRead<
+        tokio::io::ReadHalf<crate::converter::RawStream>,
+        crate::frame::FrameCodec,
+    >,
+    idle: Duration,
+) -> Result<Option<Frame>, FabricError> {
+    match tokio::time::timeout(idle, reader.next()).await {
+        Err(_) => Ok(None), // 空闲超时：会话自然结束
+        Ok(None) => Ok(None),
+        Ok(Some(Err(e))) => Err(FabricError::ProtocolViolation(format!("NET-003 帧解码失败: {e}"))),
+        Ok(Some(Ok(f))) => Ok(Some(f)),
+    }
+}
+
+/// 读取请求体：DATA 帧序列累计 declared_len 字节（提前 EOM / 超量均计违规）。
+/// 缓冲硬上限 max：超出部分不进缓冲（丢弃）但继续收完声明长度，保持帧流同步，
+/// 供调用方按信封声明回 413/PRINT-003（防恶意超大声明无上限累积内存）。
+pub(crate) async fn read_body(
+    reader: &mut tokio_util::codec::FramedRead<
+        tokio::io::ReadHalf<crate::converter::RawStream>,
+        crate::frame::FrameCodec,
+    >,
+    declared_len: usize,
+    max: usize,
+    idle: Duration,
+) -> Result<Vec<u8>, FabricError> {
+    let mut body = Vec::with_capacity(declared_len.min(max).min(64 * 1024));
+    let mut total: usize = 0; // 实收字节总数（含被上限钳制丢弃的部分）
+    while total < declared_len {
+        let Some(f) = read_frame(reader, idle).await? else {
+            return Err(FabricError::ProtocolViolation(
+                "NET-003 body 未收完对端即关闭".into(),
+            ));
+        };
+        match f.kind {
+            FrameKind::Data => {
+                total += f.payload.len();
+                if total > declared_len {
+                    return Err(FabricError::ProtocolViolation(
+                        "NET-003 请求体超信封 body_len".into(),
+                    ));
+                }
+                // 缓冲硬上限：超出 max 的载荷不进缓冲（丢弃），流继续收完保持同步
+                let room = max.saturating_sub(body.len());
+                body.extend_from_slice(&f.payload[..f.payload.len().min(room)]);
+                if f.is_eom() && total < declared_len {
+                    return Err(FabricError::ProtocolViolation(
+                        "NET-003 提前 EOM（body 不完整）".into(),
+                    ));
+                }
+            }
+            FrameKind::Close => {
+                return Err(FabricError::ProtocolViolation(
+                    "NET-003 body 未收完收到 CLOSE".into(),
+                ))
+            }
+            _ => {
+                return Err(FabricError::ProtocolViolation(
+                    "NET-003 body 期间出现非 DATA 帧".into(),
+                ))
+            }
+        }
+    }
+    Ok(body)
 }
 
 /// 限速门（PF 5.2 令牌桶；0 = 不限速）

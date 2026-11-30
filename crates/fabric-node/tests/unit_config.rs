@@ -148,3 +148,24 @@ fn ssh_section_defaults_to_22_and_maps_to_node_config() {
     let cfg2 = load_str("ssh-custom", "[ssh]\nport = 2222\n").unwrap();
     assert_eq!(cfg2.to_node_config().ssh_port, 2222, "[ssh] port 应可覆盖");
 }
+
+/// [[print]] 节（PF v1.5 6.15）：缺省 backend=cups / rpm=0，显式值透传；
+/// 多条 [[print]] = 多个显式注册的打印网关；缺省（未配置）= 空 vec（serve 不装配，6.15 显式注册）
+#[test]
+fn print_section_defaults_and_passthrough() {
+    let cfg = load_str("print-default", "").unwrap();
+    assert!(cfg.print.is_empty(), "缺省无 [[print]] = 不装配打印网关");
+    let cfg2 = load_str(
+        "print-custom",
+        "[[print]]\nbackend = \"cups\"\nrpm = 120\n[[print]]\n",
+    )
+    .unwrap();
+    assert_eq!(cfg2.print.len(), 2, "两条 [[print]] 须各自成节");
+    assert_eq!(cfg2.print[0].backend, "cups");
+    assert_eq!(cfg2.print[0].rpm, 120, "rpm 显式透传");
+    assert_eq!(cfg2.print[1].backend, "cups", "backend 缺省 cups");
+    assert_eq!(cfg2.print[1].rpm, 0, "rpm 缺省 0 = 不限速");
+    let d = fabric_node::PrintSection::default();
+    assert_eq!(d.backend, "cups");
+    assert_eq!(d.rpm, 0);
+}

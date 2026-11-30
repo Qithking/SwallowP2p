@@ -216,7 +216,7 @@ flowchart TB
 - **FD-2 一切共享皆转换器**：新增一类资源共享 = 实现一个 Converter（proto / describe / open / abort 四方法）+ 注册，连接、帧、流控、准入代码零改动。与上层 D-2（一切能力皆通道）同构：上层的 ChannelHandler 叠加 Capability 语义后包装本层 Converter。
 - **FD-3 默认拒绝内置**：三条防线——未注册 Gate 全拒；未登记协议名的入站子流在网络层直接关闭（未知协议不可达）；未通过 Gate 的转换请求不产生任何本机出站连接（防探测）。
 - **FD-4 单一 Swarm**：一切流量（数据面 + 控制面）复用同一条加密连接的子流，避免连接数爆炸与握手重复；空闲连接按策略回收。
-- **FD-5 帧统一**：一切流式转换器共用 Frame（附录B）；请求-响应类信令共用"u32 LE 长度前缀 + CBOR"编解码与违规计数——上层 Envelope 直接承载其上。
+- **FD-5 帧统一**：一切流式转换器共用 Frame（附录B）；请求-响应类信令共用"u32 LE 长度前缀帧承载 + JSON（serde_json）信封"编解码与违规计数——上层 Envelope 直接承载其上。（v1.5 修正：原表述"CBOR"与 6.8 HttpGw 现行实现不符，M3 落地即 JSON，2026-11-30 用户确认统一口径）
 - **FD-6 传输可替换**：QUIC / TCP+Noise 之上再演进（如 WebRTC 传输）时，四域接口不变，上层无感。
 
 ### 3.4 与上层 PeerCap 的机制/语义边界（权威表）
@@ -449,7 +449,7 @@ created_at = 1732771200
 
 - 一切转换器会话 = 一条 libp2p 子流（QUIC 流或 yamux 流），协议名即转换器注册的 `/peercap/<name>/<semver>`；版本协商取双方共同最高版本。
 - 子流建立是 O(1) 操作，上层无需关心底层是 QUIC 还是 yamux（FD-6）。
-- 请求-响应类信令（上层 auth/ctrl/room 等）复用同一子流设施，编解码统一为 `u32 LE 长度前缀 + CBOR`，单帧上限 16 MiB。
+- 请求-响应类信令（上层 auth/ctrl/room 等）复用同一子流设施，编解码统一为 `u32 LE 长度前缀帧承载 + JSON 信封`，单帧上限 16 MiB。
 
 ### 5.2 统一帧格式（权威定义，附录B 同文）[M1]
 
@@ -626,7 +626,7 @@ pub struct BaseSessionCtx {
 
 ### 6.15 PrintGw —— 打印转换器（v1.5 新增）[M6·B3]
 
-**语义定位**：对端可枚举本机打印机并提交打印任务——本机打印机以**授权名单形态**给对端用。协议名 `/peercap/print/1.0.0`（附录B 登记），request-response 信令形态（对齐 6.8 HttpGw：`u32 LE 长度前缀 + CBOR` 编解码、单帧上限 16 MiB、违规 3 次断连）。
+**语义定位**：对端可枚举本机打印机并提交打印任务——本机打印机以**授权名单形态**给对端用。协议名 `/peercap/print/1.0.0`（附录B 登记），request-response 信令形态（对齐 6.8 HttpGw：`u32 LE 长度前缀帧承载 + JSON 信封`编解码、单帧上限 16 MiB、违规 3 次断连；v1.5 修正：CBOR 表述与 6.8 现行实现不符，2026-11-30 用户确认统一 JSON）。
 
 - **动作集（三动作）**：
 
@@ -825,9 +825,9 @@ fabric
 ├── gw http --base http://127.0.0.1:8123 --allow "GET /api/*" --for <peer>
 │                                  # --allow 接受 "METHOD /path"（前缀仅作标注，ACL 为路径维度）或纯路径 "/api/*"
 ├── gw mqtt --broker 127.0.0.1:1883 --sub "home/+/state" --for <peer>
-├── print list --via <peer>                    # 枚举对端可见打印机（Gate 过滤后，6.15）
-├── print submit --via <peer> --printer <名称> --file <路径> [--title <标题>]   # 提交打印任务
-├── print status --via <peer> --job <job_id>   # 查询打印任务状态
+├── print list --via <peer> [--target <模式>]                  # 枚举对端可见打印机（Gate 过滤后，6.15；--target = 打印机名单模式，与 allow 条目一致，缺省 "*"）
+├── print submit --via <peer> [--target <模式>] --printer <名称> --file <路径> [--title <标题>]   # 提交打印任务
+├── print status --via <peer> [--target <模式>] --job <job_id>   # 查询打印任务状态
 ├── tun up <mesh> --cidr 10.66.0.0/24 --peers <p1,p2>         # 实验特性
 ├── relay run --config relay.toml # 自建中继/登记点角色（与 4.4 口径统一）
 ├── group create                  # 创建分组：本端以分组角色常驻（serve [group]，4.7）；输出组 id（本端短 id）+ 组口令（一次性）
@@ -991,7 +991,7 @@ Frame { len: u32 LE (≤1 MiB), kind: u8 (0x01 DATA|0x02 CLOSE|0x03 ACK|0x04 PIN
         flags: u8 (0x01 EOM|0x02 URGENT), payload: bytes }
 ```
 
-请求-响应类信令编解码：`u32 LE 长度前缀 + CBOR`，单帧上限 16 MiB，违规 3 次断连。
+请求-响应类信令编解码：`u32 LE 长度前缀帧承载 + JSON 信封`，单帧上限 16 MiB，违规 3 次断连。
 
 **基座拥有的协议名**（线上格式由本项目维护，前缀沿用 `peercap` 保持兼容）：
 

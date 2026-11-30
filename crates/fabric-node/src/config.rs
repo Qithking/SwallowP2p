@@ -161,6 +161,25 @@ pub struct FileConfig {
     pub group: GroupSection,
     /// SSH 授权语义（[ssh]：target=ssh 保留字授权时的本机 sshd 端口；PF v1.5 6.14 / FD-13）
     pub ssh: SshSection,
+    /// 打印网关（[[print]]：backend / rpm；PF v1.5 6.15——显式注册，缺省不装配）
+    pub print: Vec<PrintSection>,
+}
+
+/// [[print]] 节（PF v1.5 6.15）：每条 = 一个显式注册的打印网关；backend 当前仅 "cups"
+/// （macOS/Linux；Windows 编译门控首版不含，配置了也不生效并告警）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrintSection {
+    /// 打印后端（缺省 "cups"）
+    pub backend: String,
+    /// RPM 滑窗限速（0 = 不限；governor 对齐 6.8 口径）
+    pub rpm: u32,
+}
+
+impl Default for PrintSection {
+    fn default() -> Self {
+        Self { backend: "cups".into(), rpm: 0 }
+    }
 }
 
 /// [[tunnel]] 节（PFA 4.2；M1 支持 proto="echo" 联调隧道；v1.3 增 socks / ssh 免 --target 短名）

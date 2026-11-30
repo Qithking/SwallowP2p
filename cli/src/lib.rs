@@ -18,11 +18,12 @@ use clap::{Parser, Subcommand};
 use fabric::{
     group_leave, group_register, group_revoke, group_snapshot, AllowEntry, AllowFileGate,
     DefaultDenyGate, FabricNode, FileConfig, Gate, GroupEntry, GroupMember, GroupRole, HttpGw,
-    HttpGwConfig, MqttGw, MqttGwConfig, NodeConfig, NodeEvent, PeerSection, PeerView, Registry,
-    short_id_of, TokenStore,
+    HttpGwConfig, MqttGw, MqttGwConfig, NodeConfig, NodeEvent, PeerSection, PrintSection, PeerView,
+    Registry, short_id_of, TokenStore,
 };
 
 pub mod socks5;
+pub mod print_client;
 
 /// 顶层命令树（clap derive，#[command(...)] 属性随迁移原样保留）
 #[derive(Parser)]
@@ -77,6 +78,11 @@ pub enum Cmd {
     Gw {
         #[command(subcommand)]
         op: GwOp,
+    },
+    /// 打印网关客户端（PF v1.5 6.15/§9）：print list / submit / status
+    Print {
+        #[command(subcommand)]
+        op: PrintOp,
     },
     /// 自建中继/登记点角色（PF 4.4：relay + rendezvous 同进程；PFR-S3-06① 统一子命令口径）
     Relay {
@@ -368,6 +374,87 @@ pub enum GwOp {
     },
 }
 
+/// print 客户端子命令（PF v1.5 §6.15/§9）：open 信封 target = 打印机名单模式，
+/// 与对端 allow 条目 target 一致（缺省 "*" 全量授权形态；名单授权须显式传）
+#[derive(Subcommand)]
+pub enum PrintOp {
+    /// 枚举对端可见打印机（Gate 可见集：名单外打印机不进清单，防枚举探测）
+    List {
+        /// 提供端 multiaddr（须含 /p2p/ 段）
+        #[arg(long)]
+        via: String,
+        /// 打印机名单模式（如 "HP-*"；与对端 allow 条目 target 一致，缺省 "*"）
+        #[arg(long)]
+        target: Option<String>,
+        /// open 超时（秒）
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+        /// 临时凭据（短 id；与 --token 成对）
+        #[arg(long)]
+        id: Option<String>,
+        /// 临时凭据（服务口令；与 --id 成对）
+        #[arg(long)]
+        token: Option<String>,
+        /// fabric.toml 路径（身份/[[peer]] 凭据来源）
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 提交打印任务（数据经子流传输，网关侧单任务上限 16 MiB）
+    Submit {
+        /// 提供端 multiaddr（须含 /p2p/ 段）
+        #[arg(long)]
+        via: String,
+        /// 打印机名单模式（与对端 allow 条目 target 一致，缺省 "*"）
+        #[arg(long)]
+        target: Option<String>,
+        /// 目标打印机名（须匹配名单模式，否则 PRINT-001）
+        #[arg(long)]
+        printer: String,
+        /// 打印文件路径
+        #[arg(long)]
+        file: PathBuf,
+        /// 任务标题（缺省 fabric-print）
+        #[arg(long)]
+        title: Option<String>,
+        /// open 超时（秒）
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+        /// 临时凭据（短 id；与 --token 成对）
+        #[arg(long)]
+        id: Option<String>,
+        /// 临时凭据（服务口令；与 --id 成对）
+        #[arg(long)]
+        token: Option<String>,
+        /// fabric.toml 路径（身份/[[peer]] 凭据来源）
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+    /// 查询打印任务状态（仅本会话提交的任务可见）
+    Status {
+        /// 提供端 multiaddr（须含 /p2p/ 段）
+        #[arg(long)]
+        via: String,
+        /// 打印机名单模式（与对端 allow 条目 target 一致，缺省 "*"）
+        #[arg(long)]
+        target: Option<String>,
+        /// 任务 id（print submit 输出）
+        #[arg(long)]
+        job: String,
+        /// open 超时（秒）
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+        /// 临时凭据（短 id；与 --token 成对）
+        #[arg(long)]
+        id: Option<String>,
+        /// 临时凭据（服务口令；与 --id 成对）
+        #[arg(long)]
+        token: Option<String>,
+        /// fabric.toml 路径（身份/[[peer]] 凭据来源）
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
+    },
+}
+
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     tracing_subscriber::fmt()
@@ -404,6 +491,18 @@ pub async fn run() -> Result<()> {
         Cmd::Gw { op } => match op {
             GwOp::Http { base, allow, for_peers, config } => gw_http(&base, allow, &for_peers, &config).await?,
             GwOp::Mqtt { broker, sub, for_peers, config } => gw_mqtt(&broker, sub, &for_peers, &config).await?,
+        },
+        // print 客户端命令族（PF v1.5 §9：list / submit / status；open 信封 target = 打印机名单模式）
+        Cmd::Print { op } => match op {
+            PrintOp::List { via, target, timeout, id, token, config } => {
+                print_list(&via, target, timeout, id, token, &config).await?
+            }
+            PrintOp::Submit { via, target, printer, file, title, timeout, id, token, config } => {
+                print_submit(&via, target, &printer, &file, title, timeout, id, token, &config).await?
+            }
+            PrintOp::Status { via, target, job, timeout, id, token, config } => {
+                print_status(&via, target, &job, timeout, id, token, &config).await?
+            }
         },
         Cmd::Group { op } => group_op(op).await?,
         Cmd::Serve { config } => serve(config, false, false).await?,
@@ -983,6 +1082,145 @@ async fn gw_mqtt(
     run_gw(config, gate, registry, &banner).await
 }
 
+/// print 命令族公共装配（PF v1.5 §9）：节点装配（客户端形态关监听传输，FR-CONN-08）+
+/// 临时凭据直传（与 tunnel open 同口径：成对提供、仅本进程内存登记）+ 子流 open
+/// （open 信封 target = 打印机名单模式，须与对端 allow 条目 target 一致；缺省 "*"）
+async fn print_connect(
+    via: &str,
+    target: Option<&str>,
+    timeout_secs: u64,
+    id: Option<String>,
+    token: Option<String>,
+    config: &PathBuf,
+) -> Result<(Arc<FabricNode>, print_client::PrintClient)> {
+    init_tracing();
+    let mut cfg = if config.exists() {
+        load_config(config)?.to_node_config()
+    } else {
+        NodeConfig::default()
+    };
+    cfg.quic_port = 0;
+    cfg.tcp_port = 0;
+    let (node, _events) = FabricNode::new(cfg, None, Registry::builtin())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("本端 PeerId: {}", node.peer_id());
+    match (&id, &token) {
+        (Some(i), Some(t)) => {
+            if !valid_short_id(i) {
+                bail!("--id 须为 16 位十六进制短 id（服务端 fabric id init 输出 ShortId）");
+            }
+            node.add_credential(i, via, t, "print");
+            println!("已登记临时凭据：目标短 id {i}");
+        }
+        (None, None) => {}
+        _ => bail!("--token 与 --id 须成对提供"),
+    }
+    let client = print_client::PrintClient::connect(
+        &node,
+        via,
+        target.unwrap_or("*"),
+        Duration::from_secs(timeout_secs),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok((node, client))
+}
+
+/// print list（PF v1.5 §9）：枚举对端 Gate 可见打印机（清单按名单模式过滤，名单外不进清单防枚举）
+async fn print_list(
+    via: &str,
+    target: Option<String>,
+    timeout: u64,
+    id: Option<String>,
+    token: Option<String>,
+    config: &PathBuf,
+) -> Result<()> {
+    let (_node, mut client) =
+        print_connect(via, target.as_deref(), timeout, id, token, config).await?;
+    let printers = client.list().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mode = target.as_deref().unwrap_or("*");
+    println!("可见打印机 {} 台（target={mode} 名单过滤）:", printers.len());
+    for p in &printers {
+        let def = if p.is_default { " (default)" } else { "" };
+        println!("  {}{} [{}]", p.name, def, p.status);
+    }
+    Ok(())
+}
+
+/// print submit（PF v1.5 §9）：读文件 → 子流提交（网关侧单任务 16 MiB 上限裁决）→ 输出 job_id
+// 参数与 print submit 命令树参数一一对应（9 个），保持直传形态，显式豁免参数数上限告警
+#[allow(clippy::too_many_arguments)]
+async fn print_submit(
+    via: &str,
+    target: Option<String>,
+    printer: &str,
+    file: &PathBuf,
+    title: Option<String>,
+    timeout: u64,
+    id: Option<String>,
+    token: Option<String>,
+    config: &PathBuf,
+) -> Result<()> {
+    let data = tokio::fs::read(file)
+        .await
+        .with_context(|| format!("读取打印文件 {}", file.display()))?;
+    let title = title.unwrap_or_else(|| "fabric-print".to_string());
+    let (_node, mut client) =
+        print_connect(via, target.as_deref(), timeout, id, token, config).await?;
+    let job_id = client
+        .submit(printer, &title, "application/octet-stream", &data)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("任务已提交：job_id={job_id}");
+    Ok(())
+}
+
+/// print status（PF v1.5 §9）：查询任务状态（仅本会话提交的任务可见，跨会话不可见）
+async fn print_status(
+    via: &str,
+    target: Option<String>,
+    job: &str,
+    timeout: u64,
+    id: Option<String>,
+    token: Option<String>,
+    config: &PathBuf,
+) -> Result<()> {
+    let (_node, mut client) =
+        print_connect(via, target.as_deref(), timeout, id, token, config).await?;
+    let state = client.status(job).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    // JobState 序列化为小写（queued / printing / done / failed）
+    let state = serde_json::to_string(&state).unwrap_or_else(|_| format!("{state:?}"));
+    println!("任务 {job} 状态：{state}");
+    Ok(())
+}
+
+/// [[print]] 装配（PF v1.5 6.15 / §4.5）：显式注册打印网关，缺省不装配。
+/// backend 当前仅 "cups"（macOS/Linux）；Windows 编译门控首版不含，配置了不生效并告警
+fn print_registry(sections: &[PrintSection]) -> Result<Registry> {
+    let mut registry = Registry::builtin();
+    #[cfg(not(windows))]
+    {
+        use fabric_convert::converters::print::CupsBackend;
+        use fabric_convert::prelude::{PrintGw, PrintGwConfig};
+        for p in sections {
+            if p.backend != "cups" {
+                bail!("[[print]] backend 仅支持 cups（当前：{}）", p.backend);
+            }
+            let mut pcfg = PrintGwConfig::with_backend(Arc::new(CupsBackend::default()));
+            pcfg.rpm = p.rpm; // RPM 滑窗限速透传（0 = 不限，governor 等待语义对齐 6.8）
+            registry
+                .register(Arc::new(PrintGw::new(pcfg)))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("print 网关就绪：backend=cups rpm={}", p.rpm);
+        }
+    }
+    #[cfg(windows)]
+    if !sections.is_empty() {
+        tracing::warn!("[[print]] 在 Windows 上不生效（cups 后端首版未编译，PF v1.5 6.15）");
+    }
+    Ok(registry)
+}
+
 /// 常驻形态（FR-SRV-01 / AC-M1-04）：连接域 + Gate + 服务角色按 fabric.toml 拉起；
 /// force_group=true 时以分组角色常驻（`group create`，PF v1.4 4.7：创建者 = 管理员）
 async fn serve(config: PathBuf, force_relay: bool, force_group: bool) -> Result<()> {
@@ -1002,8 +1240,10 @@ async fn serve(config: PathBuf, force_relay: bool, force_group: bool) -> Result<
         println!("allowed_peers 名单：{} 个 PeerId", cfg.allowed_peers.len());
     }
 
+    // [[print]] 装配（PF v1.5 6.15：显式注册，缺省不装配；backend/rpm 透传）
+    let registry = print_registry(&fc.print)?;
     // M2：注册内建传输类转换器（PF 6.1：编译期注册内建转换器）
-    let (node, mut events) = FabricNode::new(cfg, None, Registry::builtin())
+    let (node, mut events) = FabricNode::new(cfg, None, registry)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     println!("fabric serve 启动：PeerId = {}", node.peer_id());
     if relay_role {

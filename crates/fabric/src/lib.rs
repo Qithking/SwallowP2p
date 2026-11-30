@@ -7,7 +7,8 @@
 pub use fabric_node::{
     group_leave, group_register, group_revoke, group_snapshot, identity_init, short_id_of,
     ConnState, FabricNode, FileConfig, GroupEntry, GroupMember, GroupRole, NodeConfig, NodeEvent,
-    PeerSection, PeerUsageSummary, PeerView, SessionView, SharedState, TokenStore, UsageQuad,
+    PeerSection, PeerUsageSummary, PeerView, PrintSection, SessionView, SharedState, TokenStore,
+    UsageQuad,
 };
 
 // 本地 IPC 查询通道（PF 4.6.6 M2 IPC：cli 查询 serve 运行态水位；套接字文件名防路径漂移）

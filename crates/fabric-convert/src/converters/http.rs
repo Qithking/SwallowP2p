@@ -27,12 +27,12 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 
 use crate::converter::{Converter, Limits, RawStream, SessionCtx, SessionIo};
-use crate::converters::{RateWindow, SessionGuard};
+use crate::converters::{read_body, read_frame, RateWindow, SessionGuard};
 use crate::error::FabricError;
 use crate::frame::{Frame, FrameCodec, FrameKind};
-use futures::{SinkExt, StreamExt};
-use tokio::io::{ReadHalf, WriteHalf};
-use tokio_util::codec::{FramedRead, FramedWrite};
+use futures::SinkExt;
+use tokio::io::WriteHalf;
+use tokio_util::codec::FramedWrite;
 
 /// HttpGw 配置（PF 6.8：上层/部署方注入；base 是部署参数故不进 Registry::builtin()）
 #[derive(Debug, Clone)]
@@ -418,68 +418,6 @@ fn parse_base(base: &str) -> Result<(String, u16, String), FabricError> {
     Ok((host, port, prefix))
 }
 
-/// 读一帧（空闲超时结束会话）；CLOSE → None；解码错误 → 协议违规
-async fn read_frame(
-    reader: &mut FramedRead<ReadHalf<RawStream>, FrameCodec>,
-    idle: Duration,
-) -> Result<Option<Frame>, FabricError> {
-    match tokio::time::timeout(idle, reader.next()).await {
-        Err(_) => Ok(None), // 空闲超时：会话自然结束
-        Ok(None) => Ok(None),
-        Ok(Some(Err(e))) => Err(FabricError::ProtocolViolation(format!("NET-003 帧解码失败: {e}"))),
-        Ok(Some(Ok(f))) => Ok(Some(f)),
-    }
-}
-
-/// 读取请求体：DATA 帧序列累计 body_len 字节（提前 EOM / 超量均计违规）。
-/// 缓冲硬上限 max：超出部分不进缓冲（丢弃）但继续收完声明长度，保持帧流同步，
-/// 供调用方按信封声明回 413（防恶意超大 body_len 无上限累积内存）。
-async fn read_body(
-    reader: &mut FramedRead<ReadHalf<RawStream>, FrameCodec>,
-    body_len: usize,
-    max: usize,
-    idle: Duration,
-) -> Result<Vec<u8>, FabricError> {
-    let mut body = Vec::with_capacity(body_len.min(max).min(64 * 1024));
-    let mut total: usize = 0; // 实收字节总数（含被上限钳制丢弃的部分）
-    while total < body_len {
-        let Some(f) = read_frame(reader, idle).await? else {
-            return Err(FabricError::ProtocolViolation(
-                "NET-003 body 未收完对端即关闭".into(),
-            ));
-        };
-        match f.kind {
-            FrameKind::Data => {
-                total += f.payload.len();
-                if total > body_len {
-                    return Err(FabricError::ProtocolViolation(
-                        "NET-003 请求体超信封 body_len".into(),
-                    ));
-                }
-                // 缓冲硬上限：超出 max 的载荷不进缓冲（丢弃），流继续收完保持同步
-                let room = max.saturating_sub(body.len());
-                body.extend_from_slice(&f.payload[..f.payload.len().min(room)]);
-                if f.is_eom() && total < body_len {
-                    return Err(FabricError::ProtocolViolation(
-                        "NET-003 提前 EOM（body 不完整）".into(),
-                    ));
-                }
-            }
-            FrameKind::Close => {
-                return Err(FabricError::ProtocolViolation(
-                    "NET-003 body 未收完收到 CLOSE".into(),
-                ))
-            }
-            _ => {
-                return Err(FabricError::ProtocolViolation(
-                    "NET-003 body 期间出现非 DATA 帧".into(),
-                ))
-            }
-        }
-    }
-    Ok(body)
-}
-
 /// 发送响应信封 + body（DATA 帧分块 ≤1 MiB，末帧 EOM）
 async fn write_response(
     writer: &mut FramedWrite<WriteHalf<RawStream>, FrameCodec>,
@@ -593,6 +531,10 @@ mod tests {
     use crate::converter::SessionStats;
     use crate::peer::PeerId;
     use std::time::Instant;
+    // 主体 use 精简后 tests 自持（read_frame/read_body 迁出 converters 后不再顶层共享）
+    use futures::StreamExt;
+    use tokio::io::ReadHalf;
+    use tokio_util::codec::FramedRead;
 
     fn ctx(session_id: u64) -> SessionCtx {
         SessionCtx {

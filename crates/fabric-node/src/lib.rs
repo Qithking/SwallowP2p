@@ -17,7 +17,7 @@ pub mod usage;
 pub use auth::{short_id_of, GrantStore, TargetEntry, TokenStore};
 
 pub use behaviour::protos;
-pub use config::{AuthConfig, AuthSection, FileConfig, GroupConfig, NodeConfig, PeerSection};
+pub use config::{AuthConfig, AuthSection, FileConfig, GroupConfig, NodeConfig, PeerSection, PrintSection};
 pub use events::NodeEvent;
 pub use group::{
     group_leave, group_register, group_remove, group_request, group_revoke, group_snapshot,

@@ -20,7 +20,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
+async-trait = "0.1"
+tokio-util = { version = "0.7", features = ["codec"] }
 fabric-convert = { path = "../crates/fabric-convert" }
 fabric-node = { path = "../crates/fabric-node" }
