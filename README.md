@@ -19,7 +19,7 @@ flowchart LR
     subgraph provider["提供端（目标机）"]
         S2["会话域<br/>统一帧 · 背压 · 违规治理 · 预算"] --> AUTH["auth 口令认证<br/>/peercap/auth/1.0.0"]
         AUTH --> GATE["Gate 准入（默认拒绝）<br/>allow.toml 白名单 · 预算 · 周期复核"]
-        GATE --> CONV["转换器<br/>tcp · udp · uds · serial · echo<br/>httpapi · mqtt · cast · blockstream"]
+        GATE --> CONV["转换器<br/>tcp · udp · uds · serial · echo · socks<br/>httpapi · mqtt · cast · blockstream · print"]
         CONV --> UP["上游目标<br/>网关本机/内网出站"]
     end
 
@@ -38,7 +38,7 @@ flowchart LR
 | -- | -- | -- |
 | 接入面 | CLI 镜像端口 / gw SDK | 本机应用原生协议接入（镜像仅绑 127.0.0.1，不出机器） |
 | 连接域 | fabric-node | libp2p Swarm 唯一持有者：三级发现、QUIC/TCP 双栈加密、relay 回退、连接状态机 |
-| 会话/转换域 | fabric-convert | 统一帧编解码、背压、违规治理（累计 3 次断连）、未认证预算；九类转换器落到目标协议 |
+| 会话/转换域 | fabric-convert | 统一帧编解码、背压、违规治理（累计 3 次断连）、未认证预算；十一类转换器落到目标协议 |
 | 准入面 | auth + Gate | 口令认证（/peercap/auth/1.0.0）→ Gate 白名单/预算/周期复核，默认拒绝 |
 | 管理面 | IPC（UDS） | serve 经 `~/.fabric/ipc.sock` 暴露 status/peers 只读快照 |
 
@@ -81,7 +81,7 @@ deploy/              systemd unit 等部署物
 examples/            fabric.toml / allow.toml 示例
 ```
 
-## 当前进度：M3（M1 连接域 + M2 传输类转换器 + M3 应用类转换器全量交付）
+## 当前进度：M6（M1~M3 全量交付 + M4 稳定性/验收前置 + M5 组协调 + M6 B3 轻项：ssh 授权语义与打印共享）
 
 | 里程碑交付（PFA 8.1） | 状态 |
 | -- | -- |
@@ -96,6 +96,9 @@ examples/            fabric.toml / allow.toml 示例
 | M3 UsbTap：feature=usb 默认关（PF 6.13） | ✅ |
 | M3 TunIp：fabric-tun crate + 稳定 IP 映射（PF 6.10） | ✅ |
 | M3 cli gw http / gw mqtt（PF 9 章命令树） | ✅ |
+| M4 稳定性与验收前置：回环 soak / kill -9 恢复 / 帧吞吐基线入库（环境类实机与绑定包延后） | ✅ |
+| M5 组协调协议：/peercap/group/1.0.0 动作集 + 组权限池（双有效期×revision）+ 组命令族 9 条 + 使用统计三视图 + mDNS 默认关（PF v1.4） | ✅ |
+| M6 ssh 授权语义（tcp 端口特例承载映射）+ 打印转换器 /peercap/print/1.0.0 + cli print 命令族（PF v1.5） | ✅ |
 | 绑定包 fabric_flutter | ⏳ 后续版本 |
 
 ## 快速开始
@@ -136,19 +139,21 @@ curl --socks5-hostname 127.0.0.1:1080 http://10.0.0.5:8123/api/status
 | 命令 | 作用 | 典型角色 |
 | -- | -- | -- |
 | `id init` | 生成/展示 Ed25519 身份（PeerId + ShortId） | 所有节点 |
-| `token create/list/revoke` | 服务端口令签发/列出/撤销（PF 4.6.3） | 服务端 |
+| `token create/list/revoke` | 服务端口令签发/列出/撤销（PF 4.6.3；组口令随 group create/rotate 签发） | 服务端 |
 | `peer add/list/rm` | 发起端持久目标表（写 fabric.toml `[[peer]]`，PF 4.6.4） | 消费端 |
+| `group create/join/grant/revoke/pool/members/remove/leave/rotate/usage` | 组协调命令族：建组入组 / 授权回收 / 池与成员视图 / 移除退出 / 口令轮换 / 使用统计（M5，PF v1.4） | 组管理员/成员 |
 | `discover` | 三级发现快照（mDNS / rendezvous / DHT） | 联调 |
-| `allow add/list` | 本地 Gate 白名单（allow.toml，FR-GATE-06） | 服务端 |
-| `tunnel open` | 远程端口镜像（echo/tcp/udp/uds/serial）+ 对端流量代理（socks，v1.3） | 消费端常驻 |
+| `allow add/list` | 本地 Gate 白名单（allow.toml，FR-GATE-06；M5 双有效期 usage_ttl/share_ttl + renew 续期） | 服务端 |
+| `tunnel open` | 远程端口镜像（echo/tcp/udp/uds/serial，含 ssh 授权语义 v1.5）+ 对端流量代理（socks，v1.3） | 消费端常驻 |
 | `gw http` / `gw mqtt` | HTTP / MQTT 端侧网关（PF 6.8 / 6.9） | 提供端常驻 |
+| `print list/submit/status` | 打印共享客户端：枚举可见打印机 / 提交任务 / 查询进度（M6，PF v1.5 §6.15） | 消费端 |
 | `serve` | 声明式常驻：一份配置拉起全部角色（FR-SRV-01） | 服务端常驻 |
 | `relay run` | 自建 relay + rendezvous 服务角色（PF 4.4） | 服务端常驻 |
 | `status` / `peers` | 本地状态快照 / 连接查询（IPC 实时，PF 4.6.6） | 查询 |
 
 ### 全局约定
 
-- 缺省目录 `~/.fabric/`：`ed25519.key`（身份私钥）、`tokens.toml`（口令哈希）、`grants.toml`（已授权会话）、`allow.toml`（Gate 白名单缺省路径）、`ipc.sock`（serve 查询 IPC）、`runtime.json`（运行态快照，诊断口径）。
+- 缺省目录 `~/.fabric/`：`ed25519.key`（身份私钥）、`tokens.toml`（口令哈希）、`grants.toml`（已授权会话）、`allow.toml`（Gate 白名单缺省路径）、`group_pool.toml`（组权限池，[group] role 开启时）、`usage/`（使用统计滚动日志）、`ipc.sock`（serve 查询 IPC）、`runtime.json`（运行态快照，诊断口径）。
 - 敏感文件（密钥/口令/目标表/授权）落盘一律收紧为 0600。
 - 默认拒绝（FR-GATE-02）：未配置白名单且无口令授权时，一切共享请求被拒。
 - 对端地址为 multiaddr 且须携带 `/p2p/<PeerId>` 段；优先用 `discover` 输出取材。
@@ -253,6 +258,7 @@ fabric allow list [--file allow.toml]
 | echo | `/peercap/echo/1.0.0` | uds | `/peercap/uds/1.0.0` |
 | tcp | `/peercap/tcp/1.0.0` | serial | `/peercap/serial/1.0.0` |
 | udp | `/peercap/udp/1.0.0` | socks | `/peercap/socks/1.0.0`（v1.3 对端流量代理） |
+| ssh | `/peercap/tcp/1.0.0`（v1.5 授权语义别名，承载映射见 PF 附录B） | print | `/peercap/print/1.0.0`（v1.5 打印共享） |
 | | | httpapi / mqtt / cast | `/peercap/httpapi/1.0.0` 等 |
 
 allow.toml 格式（`[[allow]]` 数组，未列出的一律拒绝）：
@@ -385,6 +391,15 @@ role = false        # true：随 serve 拉起 relay + rendezvous（限额预设 
 [auth]
 # 口令哈希存储；缺省 ~/.fabric/tokens.toml（grants.toml 同目录）
 # tokens_file = "/var/lib/fabric/tokens.toml"
+
+# 组协调角色（M5 / PF v1.4）：随 serve 拉起 /peercap/group/1.0.0 协调协议
+[group]
+role = false                # true：本机为组管理员，创建者 = 管理员
+# pool_file = "/var/lib/fabric/group_pool.toml"   # 组权限池（0600；缺省 ~/.fabric/group_pool.toml）
+
+# 打印共享装配（M6 / PF v1.5 §4.5）：随 serve 注册 PrintGw（CUPS 后端，macOS/Linux）
+[[print]]
+rpm = 60                    # 单消费端每分钟任务上限（0 = 不限）
 
 # 声明式隧道（serve 拉起镜像监听；addr 提示必填，缺省会跳过该隧道并告警）
 [[tunnel]]
@@ -577,11 +592,29 @@ journalctl -u fabric -f                         # 结构化日志
 
 unit 以 `fabric` 用户运行 `serve --config /etc/fabric/fabric.toml`，`ReadWritePaths=/var/lib/fabric`——建议 `[identity].key_file`、`[auth].tokens_file`、`[gate].allow_file` 均落在该目录。
 
+#### 场景九：打印共享（v1.5 / PF 6.15）
+
+```bash
+# 提供端（本机 CUPS，macOS/Linux）：Gate 放行打印协议（target = 打印机名单，单星通配）
+fabric allow add 12D3KooWBBB… --proto /peercap/print/1.0.0 --target "HP-*" --file allow.toml
+# serve 装配：fabric.toml 加 [[print]] 段（见 serve 节示例；serve 自动注册 PrintGw）
+
+# 消费端：枚举可见打印机（Gate 可见集——名单外打印机不进清单，防枚举探测）
+fabric print list --via <A 的 multiaddr> --target "HP-*"
+
+# 提交打印任务（单任务上限 16 MiB；打印机名不匹配名单 → PRINT-001）
+fabric print submit --via <A 的 multiaddr> --printer HP-LaserJet-1 --file report.pdf
+
+# 查询任务进度（queued → printing → done）
+fabric print status --via <A 的 multiaddr> --job <submit 输出的 job-id>
+```
+
 测试：
 
 ```bash
-cargo test --workspace          # 110 全绿：M1 验收（AC-M1-02/03 帧契约/背压/注册表）+ M2 传输类 + M3 六模块单测
-cargo test -p fabric-node       # 两节点 loopback + M3 三协议全链路验收（httpapi/mqtt/cast 经 builtin）
+cargo test --workspace          # 325 全绿（44 套件）：M1 验收 + M2/M3 + M4 稳定性 + M5 组协调 + M6 ssh/打印
+cargo test -p fabric-node       # 两节点 loopback + 协议全链路验收（httpapi/mqtt/cast 经 builtin）
+cargo test -p fabric-cli --test print_share_it   # 打印共享端到端（mock backend）
 ```
 
 ## M1 验收标准对照（PFR 14.1）
@@ -594,4 +627,4 @@ cargo test -p fabric-node       # 两节点 loopback + M3 三协议全链路验�
 | AC-M1-04★ | serve 一份配置启动全部角色 | `fabric serve` |
 | AC-M1-05★ | systemd 拉起即用 | `deploy/systemd/fabric.service` |
 | AC-M1-06★ | SIGTERM 优雅停机无残留 | `serve` 信号处理 → 排空 → exit 0 |
-| AC-M1-07★ | 五端交叉编译 CI 全绿 | CI 待接入（本仓库骨架阶段） |
+| AC-M1-07★ | 五端交叉编译 CI 全绿 | GitHub Actions CI 三平台矩阵已接入（macOS/Linux/Windows，PR 触发）；tag 触发 release 构建发布；五端动态库矩阵待 M4 延后项 |
