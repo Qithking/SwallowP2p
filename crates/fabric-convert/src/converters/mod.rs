@@ -31,9 +31,11 @@ pub mod usb;
 pub use http::{DnsResolver, HttpApiRequest, HttpApiResponse, HttpGw, HttpGwConfig, TokioResolver};
 pub use mqtt::{MqttGw, MqttGwConfig};
 pub use print::{
-    CupsBackend, JobState, PrintBackend, PrintGw, PrintGwConfig, PrintRequest, PrintResponse,
-    PrinterInfo,
+    JobState, PrintBackend, PrintGw, PrintGwConfig, PrintRequest, PrintResponse, PrinterInfo,
 };
+// CupsBackend 依赖 CUPS 命令行（lpstat/lp），仅 macOS/Linux 可用；PrintGw 主体跨平台编译（backend 注入）
+#[cfg(not(windows))]
+pub use print::CupsBackend;
 pub use cast::{
     CastConfig, CastEvent, CastHub, Feedback, FeedbackSlot, FrameSink, StreamCast, CAST_HEADER_LEN,
     frame_header, parse_frame_header,
