@@ -152,8 +152,7 @@ mod tests {
         .0;
         assert!(!off.mdns.is_enabled(), "缺省 mDNS 关（发现开关最小化）");
 
-        let mut on_cfg = NodeConfig::default();
-        on_cfg.mdns = true;
+        let on_cfg = NodeConfig { mdns: true, ..NodeConfig::default() };
         let on = FabricBehaviour::new(BehaviourParts {
             keypair: identity::Keypair::generate_ed25519(),
             cfg: on_cfg,

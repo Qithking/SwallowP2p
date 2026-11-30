@@ -8,6 +8,7 @@
 //!   共享口令重入 = 重新入组（4.7.1 首版共享口令无 per-member 撤销，真正踢出靠 rotate）；
 //! - TC-F-GROUP-07：rotate（断全员 + 旧口令失效 + 新口令重入且 revision/快照不变）；
 //! - TC-F-GROUP-08：G 进程重启（池持久化恢复 + revision/成员/条目与重启前一致）。
+//!
 //! TC-F-GROUP-01~04/09/10/12 由 group_flow.rs（动作集/补拉/越权/TTL sweep）与
 //! 批次③④⑤ 单测（Gate 语义/统计滚动/发现开关）覆盖，此处不重复。
 //! tokens/grants/池文件全部隔离进临时目录，回环端口 45000 段（避开 group_flow 44000 / auth_flow 42000）。

@@ -230,19 +230,13 @@ impl Default for ListenSection {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoverySection {
+    /// mDNS 缺省关（发现开关最小化；显式 mdns = true 开启）
     pub mdns: bool,
     pub rendezvous: Vec<String>,
     pub dht: bool,
-}
-
-impl Default for DiscoverySection {
-    fn default() -> Self {
-        // mDNS 缺省关（发现开关最小化；显式 mdns = true 开启）
-        Self { mdns: false, rendezvous: Vec::new(), dht: false }
-    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

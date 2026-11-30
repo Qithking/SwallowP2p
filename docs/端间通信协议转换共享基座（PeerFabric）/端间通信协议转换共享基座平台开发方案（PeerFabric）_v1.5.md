@@ -926,7 +926,7 @@ fabric
 | TC-F-B3-03 | print list 仅可见集：通配名单外打印机不出现在清单 | 清单仅含 Gate 可见打印机（名称/默认标记/状态摘要）；名单外打印机不进清单（防枚举探测） |
 | TC-F-B3-04 | print submit 授权成功：授权打印机提交任务返回 job_id | 返回 job_id；本机假脱机出打印任务；status 轮询 queued → printing → done |
 | TC-F-B3-05 | print submit 非授权拒绝：名单外打印机 PRINT-001 | 响应 PRINT-001（打印机不可见/不存在）；不产生本机打印动作 |
-| TC-F-B3-06 | print status 与限速：状态查询正常；超 RPM 限速拒绝 | status 查询正常返回任务状态；超出 RPM 限速的请求被拒绝（governor 限速，对齐 6.8 口径） |
+| TC-F-B3-06 | print status 与限速：状态查询正常；超 RPM 限速排队等待（v1.5 修正：滑窗口径） | status 查询正常返回任务状态；超出 RPM 限速的请求经 RateWindow 滑窗排队等待至窗口滑出后放行（不拒绝，对齐 6.8 httpapi 滑窗等待先例，http/mqtt/print 三处共用同一实现） |
 
 ---
 

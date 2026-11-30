@@ -153,6 +153,8 @@ impl UsageLog {
     }
 
     /// 关闭记账（FR-STAT-01/03：会话收尾事实 → 明细 + 聚合四元组 + 聚合持久化）
+    // 参数即 UsageEvent 字段一一对应，合并会破坏调用侧可读性（对齐 print_submit/tunnel_open 豁免口径）
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_close(
         &self,
         dir: ConnDirection,

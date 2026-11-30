@@ -132,9 +132,8 @@ fn join_group(bin: &str, home: &Path, config: &Path, addr: &str, token: &str) ->
 fn last_member_short(stdout: &str) -> String {
     stdout
         .lines()
-        .filter(|l| l.contains("role=member"))
-        .next_back()
-        .and_then(|l| l.trim().split_whitespace().next())
+        .rfind(|l| l.contains("role=member"))
+        .and_then(|l| l.split_whitespace().next())
         .expect("成员表无 member 行")
         .to_string()
 }
