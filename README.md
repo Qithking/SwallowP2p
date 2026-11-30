@@ -5,6 +5,69 @@
 > 文档权威：`docs/端间通信协议转换共享基座（PeerFabric）/`（需求 PFR · 架构 PFA · 机制 PF · 审查 PFRV）。
 > 红线：授权中立（一切准入经 Gate，未注册 Gate 默认拒绝）· 反向依赖禁止（fabric-* 不得依赖 peercap-*）· 协议命名权 · 不使用 WebView 系结构 · 默认拒绝内置。
 
+## 逻辑业务架构
+
+PeerFabric 是端间通信协议转换共享基座：两端各跑一个 fabric 节点（fabric-node 连接域 + fabric-convert 会话/转换域），一切跨机流量经加密连接与 Gate 准入，由转换器落到目标协议。本机应用 → 镜像端口 → 消费端会话域 ==加密子流==> 提供端会话域 → auth → Gate → 转换器 → 上游目标 的数据主线见下图。
+
+```mermaid
+flowchart LR
+    subgraph consumer["消费端（本机）"]
+        APP["本机应用<br/>ssh · nc · dig · docker"] --> MIRROR["CLI 镜像端口<br/>tunnel open（仅绑 127.0.0.1）"]
+        MIRROR --> S1["会话域<br/>统一帧 · 背压 · 违规治理 · 预算"]
+    end
+
+    subgraph provider["提供端（目标机）"]
+        S2["会话域<br/>统一帧 · 背压 · 违规治理 · 预算"] --> AUTH["auth 口令认证<br/>/peercap/auth/1.0.0"]
+        AUTH --> GATE["Gate 准入（默认拒绝）<br/>allow.toml 白名单 · 预算 · 周期复核"]
+        GATE --> CONV["转换器<br/>tcp · udp · uds · serial · echo<br/>httpapi · mqtt · cast · blockstream"]
+        CONV --> UP["上游目标<br/>网关本机/内网出站"]
+    end
+
+    RDV["rendezvous 登记点<br/>地址租约 2h · 30min 续租"]
+    RELAY["relay 中继<br/>NAT 回退 · 只转发密文"]
+
+    S1 ==>|"加密子流：QUIC+TLS1.3 优先 / TCP+Noise 兼容"| S2
+    S1 -.->|"三级发现：① mDNS（局域网）② rendezvous（跨网段）"| RDV
+    S1 -.->|"③ relay 中继（UDP 被封锁/NAT 回退）"| RELAY
+    RELAY ==>|"密文电路（端到端加密不因中继降级）"| S2
+```
+
+分层职责：
+
+| 层 | 承担者 | 职责 |
+| -- | -- | -- |
+| 接入面 | CLI 镜像端口 / gw SDK | 本机应用原生协议接入（镜像仅绑 127.0.0.1，不出机器） |
+| 连接域 | fabric-node | libp2p Swarm 唯一持有者：三级发现、QUIC/TCP 双栈加密、relay 回退、连接状态机 |
+| 会话/转换域 | fabric-convert | 统一帧编解码、背压、违规治理（累计 3 次断连）、未认证预算；九类转换器落到目标协议 |
+| 准入面 | auth + Gate | 口令认证（/peercap/auth/1.0.0）→ Gate 白名单/预算/周期复核，默认拒绝 |
+| 管理面 | IPC（UDS） | serve 经 `~/.fabric/ipc.sock` 暴露 status/peers 只读快照 |
+
+一次隧道会话的业务时序（tunnel open 为例）：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant APP as 本机应用
+    participant B as 消费端 CLI
+    participant A as 提供端节点
+    participant R as rendezvous/relay（可选）
+
+    B->>R: 登记地址 / 取目标地址（租约 2h，30min 续租）
+    B->>A: 拨号：QUIC+TLS1.3 优先，TCP+Noise 兼容；NAT 场景经 relay 密文电路
+    B->>A: auth 子流：短 id + 口令（仅经加密子流传输）
+    A-->>B: ok（失败 AUTH-001/002/003，限速 5 次/min 封 10min）
+    B->>A: open 信封：协议全名 + target + 会话元数据（10s 超时）
+    A->>A: Gate 准入：白名单 → 未认证预算 → Pending 挂起（60s 超时拒绝）
+    A->>A: 转换器连接上游目标（网关本机/内网出站）
+    loop 数据搬运
+        APP->>B: 原生协议流量
+        B->>A: 统一帧 DATA/PING/EOM（背压 + 违规治理）
+        A-->>B: 上游响应帧
+    end
+    B->>A: CLOSE（客户端关监听 / 优雅停机）
+    A->>A: 会话清理：预算归还、violation 台账、sessions 归零
+```
+
 ## 仓库结构（PFA 1.4）
 
 ```text
