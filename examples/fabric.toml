@@ -10,7 +10,7 @@ quic_port = 4001    # 0 = 关闭 QUIC 传输
 tcp_port = 4001     # 0 = 关闭 TCP 传输（双栈监听 FR-CONN-08）
 
 [discovery]
-mdns = true                     # L1 同网段零配置（服务器形态建议关）
+mdns = true                     # L1 同网段发现（缺省关，显式开启生效；服务器形态建议保持关）
 rendezvous = []                 # L2 登记点，如 ["rendezvous.example.com:4001"]
 dht = false                     # L3 Kademlia（可选，默认关闭 FR-CONN-01）
 

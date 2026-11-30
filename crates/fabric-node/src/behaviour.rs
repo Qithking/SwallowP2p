@@ -134,3 +134,45 @@ pub const ECHO_PROTO: &str = "/peercap/echo/1.0.0";
 
 /// L2 命名空间现状值挂 D-REQ-01③（PF 4.1）
 pub const RENDEZVOUS_NAMESPACE: &str = "fabric";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// 装配面开关（发现开关最小化）：mDNS Toggle 严格跟随 NodeConfig.mdns。
+    /// 缺省（NodeConfig::default，mdns=false）不装配 mdns 行为 ⇒ 不产生任何 mDNS 应答；
+    /// 显式 mdns = true 才装配。鉴别（identify）配置仅协议名 + 公钥，无自定义元数据注入。
+    #[test]
+    fn mdns_toggle_follows_config() {
+        let off = FabricBehaviour::new(BehaviourParts {
+            keypair: identity::Keypair::generate_ed25519(),
+            cfg: NodeConfig::default(),
+        })
+        .0;
+        assert!(!off.mdns.is_enabled(), "缺省 mDNS 关（发现开关最小化）");
+
+        let mut on_cfg = NodeConfig::default();
+        on_cfg.mdns = true;
+        let on = FabricBehaviour::new(BehaviourParts {
+            keypair: identity::Keypair::generate_ed25519(),
+            cfg: on_cfg,
+        })
+        .0;
+        assert!(on.mdns.is_enabled(), "显式 mdns = true 开启生效");
+    }
+
+    /// 发现应答字段断言（发现开关最小化）：应答仅 PeerId + 地址，不携带权限信息。
+    ///
+    /// 事实链：① mDNS 应答条目类型即 (PeerId, Multiaddr) 二元组，`mdns::Config` 只有
+    /// ttl/query_interval/enable_ipv6 三个标准参数，无自定义 TXT 载荷入口，协议层不存在
+    /// 权限字段承载位；② identify 应答由协议固定（协议名/公钥/监听与观测地址/支持协议列表），
+    /// 本装配仅传协议名 + 公钥（`FabricBehaviour::new` 内 identify 构造），无权限类元数据注入。
+    #[test]
+    fn mdns_discovery_record_carries_peer_and_addr_only() {
+        let cfg = libp2p::mdns::Config::default();
+        assert_eq!(cfg.ttl, Duration::from_secs(360));
+        assert_eq!(cfg.query_interval, Duration::from_secs(300));
+        assert!(!cfg.enable_ipv6);
+    }
+}

@@ -225,7 +225,7 @@ fabric discover [--config fabric.toml] [--timeout 10]
 
 | 参数 | 说明 | 缺省 |
 | -- | -- | -- |
-| `--config` | fabric.toml（`[discovery]` 生效） | 无配置 = 默认参数 + mDNS |
+| `--config` | fabric.toml（`[discovery]` 生效） | 无配置 = 默认参数（mDNS 默认关，显式开启生效） |
 | `--timeout` | 发现等待秒数 | 10 |
 
 输出本端 PeerId、监听地址与发现的对端地址列表（`tunnel open --via` 取材于此）。
@@ -371,7 +371,7 @@ quic_port = 4001    # 0 = 关闭 QUIC 传输
 tcp_port = 4001     # 0 = 关闭 TCP 传输（双栈监听 FR-CONN-08）
 
 [discovery]
-mdns = true                     # L1 同网段零配置（服务器形态建议关）
+mdns = true                     # L1 同网段发现（缺省关，显式开启生效；服务器形态建议保持关）
 rendezvous = []                 # L2 登记点，如 ["relay.example.com:4001"]
 dht = false                     # L3 Kademlia（默认关闭）
 
@@ -448,9 +448,11 @@ fabric id init                                  # 记录 PeerId（12D3KooWAAA…
 cat > fabric.toml <<'EOF'
 [gate]
 allow_file = "allow.toml"
+[discovery]
+mdns = true                     # 同网段示例显式开启 mDNS（缺省关）
 EOF
 fabric allow add 12D3KooWBBB… --proto /peercap/echo/1.0.0   # B 的 PeerId
-fabric serve                                    # 同网段 mDNS 自动发现
+fabric serve                                    # 同网段 mDNS 自动发现（本示例显式开启）
 
 # 机器 B（消费端）：发现 A → 打开 echo 隧道
 fabric id init                                  # 记录 PeerId（12D3KooWBBB…，给 A 配白名单）

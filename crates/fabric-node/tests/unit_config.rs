@@ -39,7 +39,7 @@ fn empty_toml_yields_pfa_defaults() {
     let nc = cfg.to_node_config();
     assert_eq!(nc.quic_port, 4001);
     assert_eq!(nc.tcp_port, 4001);
-    assert!(nc.mdns, "L1 mDNS 缺省开启");
+    assert!(!nc.mdns, "L1 mDNS 缺省关（显式开关，发现开关最小化）");
     assert!(!nc.dht, "L3 DHT 缺省关闭");
     assert!(!nc.relay_role, "服务角色缺省关闭");
     assert_eq!(nc.rendezvous_namespace, "fabric");
@@ -100,6 +100,15 @@ fn peer_section_defaults_missing_fields() {
 fn dht_flag_maps_to_node_config() {
     let cfg = load_str("dht", "[discovery]\ndht = true\n").unwrap();
     assert!(cfg.to_node_config().dht);
+}
+
+/// mDNS 显式开关（发现开关最小化）：缺省关，fabric.toml [discovery] mdns = true 显式开启生效
+#[test]
+fn mdns_flag_defaults_off_and_explicit_on() {
+    let off = load_str("mdns-off", "[discovery]\n").unwrap();
+    assert!(!off.to_node_config().mdns, "缺省（未配置 mdns）= 关");
+    let on = load_str("mdns-on", "[discovery]\nmdns = true\n").unwrap();
+    assert!(on.to_node_config().mdns, "显式 mdns = true 开启生效");
 }
 
 /// 缺省路径派生契约：~/.fabric 布局 + 显式 tokens_file 优先

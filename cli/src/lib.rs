@@ -56,7 +56,7 @@ pub enum Cmd {
     },
     /// 列出可达对端（三级发现结果快照）
     Discover {
-        /// fabric.toml 路径（缺省使用默认参数 + mDNS）
+        /// fabric.toml 路径（缺省使用默认参数；mDNS 默认关，显式开启生效）
         #[arg(long)]
         config: Option<PathBuf>,
         /// 发现等待时长（秒）
@@ -1613,7 +1613,7 @@ async fn status(json: bool, config: Option<PathBuf>) -> Result<()> {
             (n.quic_port, n.tcp_port, n.mdns, n.relay_role)
         }
         None => {
-            // 无 fabric.toml 时与缺省口径同源（NodeConfig::default：4001/4001/mDNS 开/relay 关），
+            // 无 fabric.toml 时与缺省口径同源（NodeConfig::default：4001/4001/mDNS 默认关/relay 关），
             // 避免硬编码与 fabric-node 默认值漂移
             let d = NodeConfig::default();
             (d.quic_port, d.tcp_port, d.mdns, d.relay_role)

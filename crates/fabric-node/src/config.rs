@@ -15,7 +15,7 @@ pub struct NodeConfig {
     pub tcp_port: u16,
     /// 身份密钥文件（Ed25519 protobuf 编码）；None = 默认 `~/.fabric/ed25519.key`（PFA 4.2：缺省时首次启动生成）
     pub key_file: Option<PathBuf>,
-    /// L1 mDNS 同网段零配置发现（FR-CONN-01）
+    /// L1 mDNS 同网段发现开关（FR-CONN-01；缺省关——发现开关最小化，显式开启生效）
     pub mdns: bool,
     /// L2 rendezvous 登记点地址（跨网段首选）
     pub rendezvous: Vec<String>,
@@ -70,7 +70,8 @@ impl Default for NodeConfig {
             quic_port: 4001,
             tcp_port: 4001,
             key_file: None,
-            mdns: true,
+            // mDNS 缺省关（发现开关最小化；requirement.md v0.2"自动发现开关默认关"）
+            mdns: false,
             rendezvous: Vec::new(),
             dht: false,
             rendezvous_namespace: "fabric".to_string(),
@@ -201,7 +202,8 @@ pub struct DiscoverySection {
 
 impl Default for DiscoverySection {
     fn default() -> Self {
-        Self { mdns: true, rendezvous: Vec::new(), dht: false }
+        // mDNS 缺省关（发现开关最小化；显式 mdns = true 开启）
+        Self { mdns: false, rendezvous: Vec::new(), dht: false }
     }
 }
 
@@ -353,7 +355,7 @@ role = true
         let cfg = FileConfig::load("/nonexistent/fabric.toml").unwrap();
         let nc = cfg.to_node_config();
         assert_eq!(nc.quic_port, 4001);
-        assert!(nc.mdns);
+        assert!(!nc.mdns, "mDNS 缺省关（发现开关最小化）");
     }
 
     #[test]
