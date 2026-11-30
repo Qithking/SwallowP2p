@@ -1127,6 +1127,7 @@ fn full_proto(name: &str) -> String {
         "udp" => "/peercap/udp/1.0.0".into(),
         "uds" => "/peercap/uds/1.0.0".into(),
         "serial" => "/peercap/serial/1.0.0".into(),
+        "socks" => "/peercap/socks/1.0.0".into(),
         "echo" => crate::behaviour::ECHO_PROTO.into(),
         other => other.into(),
     }

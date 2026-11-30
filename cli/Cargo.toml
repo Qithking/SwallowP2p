@@ -15,6 +15,7 @@ fabric.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+futures.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
@@ -23,4 +24,3 @@ serde_json.workspace = true
 [dev-dependencies]
 fabric-convert = { path = "../crates/fabric-convert" }
 fabric-node = { path = "../crates/fabric-node" }
-futures.workspace = true

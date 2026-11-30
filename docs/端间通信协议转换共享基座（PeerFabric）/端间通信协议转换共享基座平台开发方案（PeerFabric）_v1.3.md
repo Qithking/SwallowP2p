@@ -545,6 +545,14 @@ pub struct BaseSessionCtx {
 
 **上层参考口径（屏幕共享）**：采集 API（Android MediaProjection / iOS ReplayKit Broadcast Extension 仅观看 / Windows WGC / macOS ScreenCaptureKit / Linux PipeWire portal）、硬编（MediaCodec / VideoToolbox / MF / VAAPI）、五档自适应阶梯（1080p60@8Mbps → 360p30@0.8Mbps）与滞回阈值、旋转重协商 ≤1s、观端 letterbox / 缩放、反控注入（Android 无障碍；iOS 仅观看）——全部登记于 PFR 11 章 FR-SCM（参数权威），架构挂 PFA 2.4；授权语义（confirm / 配额 / ACL）为上层 12 步管线叠加，基座零感知。
 
+### 6.13 SocksProxy —— 对端流量代理（v1.3 新增）
+
+- **语义**：提供端授权后，消费端可经提供端出站访问**动态目标**——RFC 1928 SOCKS5 子集（无认证 0x00、仅 CONNECT、IPv4/域名/IPv6 三类地址；无 BIND / UDP ASSOCIATE）。"端 C 给了流量代理权限 → 端 A 可走端 C 的流量"。
+- **线上模型**：每个 SOCKS5 CONNECT = 一条 `/peercap/socks/1.0.0` 子流，open 信封 `target = host:port`；目标解析在消费端完成（CLI 本地 SOCKS5 监听把 CONNECT 请求译为 open 信封），提供端转换器行为与 TcpForward 同款（连接上游 + 双向搬运 + EOM/CLOSE 收尾）；SOCKS5 reply 码是消费端本地协议态（05 00 成功 / 05 01 失败 / 05 02 被规则拒绝），非线上错误码。
+- **权限口径（授权中立红线不变）**：代理权限 = Gate 白名单独立条目 `allow add --proto /peercap/socks/1.0.0 --target <单星通配|*>`（如 `10.0.0.*` 或 `*`；allow add 的 proto 为协议全名或 '*'，Gate 精确匹配），与端口镜像（proto tcp）分开授权；默认拒绝；Gate Deny → 子流拒绝（不产生出站连接，AC-M2-04 口径），消费端回 05 02 且会话继续。
+- **CLI**：`tunnel open <local_port> --proto socks`（本地 SOCKS5 监听仅绑 127.0.0.1，不需要 --target）；serve `[[tunnel]]` 声明式同口径。
+- 错误段位：`SK-`（SK-001 并发上限 / SK-002 白名单外目标 / SK-003 上游连接失败）；消费端本地 SOCKS5 解析违规（非法 greeting/request）直接断本地连接，不产生违规台账。
+
 ---
 
 ## 7. 管控挂钩与本地安全基线
@@ -693,6 +701,7 @@ fabric
 ├── peer list                       # 目标表清单
 ├── peer rm <短id>                  # 删除目标表条目
 ├── tunnel open <local_port> --via <peer> --proto tcp --target <host:port>
+│                    [--token <口令> --id <短id>]    # --proto 含 socks（v1.3 6.13：动态目标流量代理，无需 --target；本地 SOCKS5 监听仅绑 127.0.0.1）
 │                    [--token <口令> --id <短id>]    # --token/--id 临时直传凭据，不落盘（4.6.4）
 ├── gw http --base http://127.0.0.1:8123 --allow "GET /api/*" --for <peer>
 │                                  # --allow 接受 "METHOD /path"（前缀仅作标注，ACL 为路径维度）或纯路径 "/api/*"
@@ -824,10 +833,11 @@ Frame { len: u32 LE (≤1 MiB), kind: u8 (0x01 DATA|0x02 CLOSE|0x03 ACK|0x04 PIN
 | /peercap/httpapi/1.0.0 | request-response | HttpGw | M3 |
 | /peercap/mqtt/1.0.0 | 双向子流 | MqttGw | M3 |
 | /peercap/cast/1.0.0 | datagram 优先 + 可靠流双承载 | StreamCast | M3 |
+| /peercap/socks/1.0.0 | 双向子流（SocksProxy，v1.3 新增） | SocksProxy | v1.3 |
 
 > 注：BlockStream（块流）是上层 `/peercap/fs/1.0.0`（上层维护）内部的传输载体机制，不单列协议名；TunIp 封载经成员间子流投递，承载协议名随 M3 定稿时登记（实验特性，登记前以内部帧标识）。
 
-**基座错误段位**：NET-（001 不可达、002 握手失败、003 协议违规断连、004 relay 预留失败）+ AUTH-（v1.3：001 口令错/未登记、002 信封非法、003 尝试过频临时封禁）+ 各转换器段位（TP-/UDP-/UDS-/SER-/USB-/HTTP-/MQTT-/FS-，与上层共用线上错误码）。
+**基座错误段位**：NET-（001 不可达、002 握手失败、003 协议违规断连、004 relay 预留失败）+ AUTH-（v1.3：001 口令错/未登记、002 信封非法、003 尝试过频临时封禁）+ 各转换器段位（TP-/UDP-/UDS-/SER-/USB-/HTTP-/MQTT-/FS-/CAST-/SK-，与上层共用线上错误码；SK- 随 6.13 v1.3 新增：001 并发上限、002 白名单外目标、003 上游连接失败）。
 
 ## 附录C 与上层文档的映射与同步约束
 

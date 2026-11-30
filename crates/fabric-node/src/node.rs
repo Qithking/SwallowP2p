@@ -575,6 +575,22 @@ impl FabricNode {
         Ok(Framed::new(stream.compat(), FrameCodec))
     }
 
+    /// SOCKS 代理隧道子流（PF v1.3 §6.13）：消费端本地握手取得动态目标后发起 open
+    /// 信封（target=host:port），准入由对端 Gate 白名单判定；返回 open 就绪的
+    /// SessionIo 供上层回 SOCKS5 reply 后双向搬运。
+    pub async fn open_tunnel_stream(
+        &self,
+        addr: &str,
+        proto: &str,
+        target: &str,
+        timeout: Duration,
+    ) -> Result<SessionIo, FabricError> {
+        let addr: Multiaddr = addr
+            .parse()
+            .map_err(|e| FabricError::Config(format!("multiaddr 解析失败: {e}")))?;
+        runtime::open_transport_stream(self, &addr, proto, target, timeout).await
+    }
+
     /// 传输类隧道管道（M2 `tunnel open` / serve [[tunnel]]）：本地 TCP 镜像端口 ↔ 加密子流。
     /// 支持 proto ∈ {tcp, uds, serial}（字节流镜像）。
     pub async fn tunnel_pipe(

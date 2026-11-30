@@ -196,6 +196,7 @@ PeerFabric 此前仅有《开发方案》（PF v1.1，机制设计视角）与�
 | FR-CONV-09 | MqttGw 主题代理：伪装客户端连真实 broker；CONNECT 时 client_id 强制改写为 `fabric-<会话ID前8>`（防冒充） | PUB/SUB 双白名单（`+`/`#` 通配，`#` 仅末层；`$SYS` 等保留前缀默认拒绝）；QoS 上限 1；消息速率限速；RETAIN 转发打标；错误段位 MQTT-001.. | P1 · M3 | 承袭 PF 6.9 |
 | FR-CONV-10 | TunIp L3 虚拟网卡（实验，默认关闭）：稳定虚拟 IP 分配与成员加入顺序无关、成员退出不改变他端 IP；仅 mesh 内网段进 TUN，不劫持系统默认路由 | `ip = 10.66.0.(BLAKE3("<盐前缀>:" + mesh_id + ":" + peer_id) 取模 253 + 2)`，冲突二次哈希探测；网段 10.66.0.0/24；MTU 1280；boringtun 用户态封载；密钥与成员集合由上层注入；盐前缀现状值登记于 D-REQ-01⑤；接口命名平台自适应（v1.1a 澄清）：Linux/Windows `ftun-<mesh_id 前 10>`（恰 15 字符，合规 IFNAMSIZ），macOS 由内核分配 utun 名并本地记录映射；残留治理按 10.66.0.0/24 属主标记 + PID 状态文件识别，启动自检清理 + 退出卸载 | P2 · M3·实验 | 承袭 PF 6.10 |
 | FR-CONV-11 | 新增转换器标准四步（机制扩展需求，全程有效）：实现 Converter → 协议名进附录B 双向同步 → 错误段位分配 → 单测 + 对拍器 + 性能基线 | 新增一类资源共享时连接、帧、流控、准入代码零改动 | P0 · 全程 | 承袭 PF 6.11 |
+| FR-CONV-12 | 对端流量代理（SocksProxy，PF 6.13，v1.3 新增）：消费端 `tunnel open --proto socks` 本地 SOCKS5 监听（RFC 1928 无认证 + CONNECT，IPv4/域名/IPv6），每个 CONNECT = 一条 /peercap/socks/1.0.0 子流（open 信封 target=host:port）；提供端经 Gate 白名单 `--proto /peercap/socks/1.0.0 --target <单星通配|*>` 独立授予代理权限（与 proto tcp 分开；allow add 的 proto 为协议全名或 '*'），默认拒绝 | curl --socks5 经消费端走提供端出站成功；未授权目标回 05 02 且提供端零出站连接；本地监听仅绑 127.0.0.1；serve [[tunnel]] 同口径 | P1 · v1.3 | 承袭 PF 6.13 |
 
 ---
 

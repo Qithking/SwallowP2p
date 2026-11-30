@@ -136,7 +136,9 @@ impl Registry {
 
     /// 内建转换器注册（PF 6.1：编译期注册内建转换器，feature 门控全默认开启）
     /// M2：传输类（tcp/udp/uds + serial）；M3：网关类 MqttGw（default 配置白名单空=全拒，
-    /// 保持默认拒绝语义）与 StreamCast。HttpGw 不入内建——base 为必填部署参数且构造期即校验
+    /// 保持默认拒绝语义）与 StreamCast。v1.3：SocksProxy（PF 6.13，default targets 仅
+    /// 127.0.0.1:* 回环纵深，准入由 Gate 白名单裁定，与 TcpForward 同款口径）。
+    /// HttpGw 不入内建——base 为必填部署参数且构造期即校验
     /// （PF 6.8），default 配置无法构造，由部署方/CLI 显式构造注册。
     pub fn builtin() -> Self {
         let mut r = Self::new();
@@ -145,6 +147,7 @@ impl Registry {
         let _ = r.register(Arc::new(crate::converters::UdsForward::default()));
         #[cfg(feature = "serial")]
         let _ = r.register(Arc::new(crate::converters::SerialTap::default()));
+        let _ = r.register(Arc::new(crate::converters::SocksProxy::default()));
         let _ = r.register(Arc::new(crate::converters::MqttGw::new(
             crate::converters::MqttGwConfig::default(),
         )));
@@ -236,6 +239,7 @@ mod tests {
             "/peercap/tcp/1.0.0",
             "/peercap/udp/1.0.0",
             "/peercap/uds/1.0.0",
+            "/peercap/socks/1.0.0",
             "/peercap/mqtt/1.0.0",
             "/peercap/cast/1.0.0",
         ] {

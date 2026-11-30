@@ -16,6 +16,7 @@
 pub mod http;
 pub mod mqtt;
 pub mod cast;
+pub mod socks;
 pub mod tcp;
 pub mod udp;
 pub mod uds;
@@ -33,6 +34,7 @@ pub use cast::{
     frame_header, parse_frame_header,
 };
 pub use tcp::{TcpForward, TcpForwardConfig};
+pub use socks::{SocksProxy, SocksProxyConfig};
 pub use udp::{UdpSession, UdpSessionConfig};
 pub use uds::{UdsForward, UdsForwardConfig};
 #[cfg(feature = "serial")]

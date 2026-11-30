@@ -20,6 +20,8 @@ use fabric::{
     MqttGw, MqttGwConfig, NodeConfig, NodeEvent, PeerSection, PeerView, Registry, TokenStore,
 };
 
+pub mod socks5;
+
 /// 顶层命令树（clap derive，#[command(...)] 属性随迁移原样保留）
 #[derive(Parser)]
 #[command(name = "fabric", version, about = "PeerFabric 独立使用形态：跨 NAT 加密隧道与协议网关基座")]
@@ -525,12 +527,17 @@ async fn tunnel_open(
     init_tracing();
     match proto {
         "echo" => {}
+        "socks" => {
+            if !target.is_empty() {
+                bail!("--proto socks 无需 --target（目标由 SOCKS5 客户端 CONNECT 动态决定，授权走对端 Gate 白名单）");
+            }
+        }
         "tcp" | "udp" | "uds" | "serial" => {
             if target.is_empty() {
                 bail!("--proto {proto} 需要 --target（对端白名单内资源）");
             }
         }
-        other => bail!("不支持的协议 {other}（echo/tcp/udp/uds/serial）"),
+        other => bail!("不支持的协议 {other}（echo/tcp/udp/uds/serial/socks）"),
     }
     // [[peer]] 持久目标表接线（PF v1.3 4.6.4）：fabric.toml 存在则读入（凭据/身份/发现参数
     // 一并生效），缺失时回退纯临时凭据形态；隧道客户端强制关闭监听传输（FR-CONN-08）
@@ -684,6 +691,9 @@ async fn mirror_tunnel(
                     }
                     let r = if proto == "echo" {
                         node.echo_pipe(&addr, sock, timeout).await
+                    } else if proto == "socks" {
+                        // SOCKS 代理：先本地握手拿动态目标，再 open 子流（PF v1.3 §6.13）
+                        socks5::pipe(&node, &addr, sock, timeout).await
                     } else {
                         node.tunnel_pipe(&addr, &proto, &target, sock, timeout).await
                     };
@@ -837,10 +847,10 @@ async fn serve(config: PathBuf, force_relay: bool) -> Result<()> {
         println!("服务角色已启用");
     }
 
-    // 共享面：[[tunnel]] 拉起（M2 支持 echo/tcp/udp/uds/serial）
+    // 共享面：[[tunnel]] 拉起（M2 支持 echo/tcp/udp/uds/serial；v1.3 增 socks 动态代理）
     for t in &fc.tunnel {
         match t.proto.as_str() {
-            "echo" | "tcp" | "udp" | "uds" | "serial" => {}
+            "echo" | "tcp" | "udp" | "uds" | "serial" | "socks" => {}
             other => {
                 tracing::warn!(proto = %other, "不支持的隧道协议，该隧道跳过");
                 continue;

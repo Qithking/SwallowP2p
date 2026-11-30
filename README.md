@@ -121,6 +121,10 @@ cargo build --release
 # 6) 端侧网关（M3）：HTTP 反向代理 / MQTT broker 受控访问（PF 9 章命令树）
 ./target/release/fabric gw http --base http://127.0.0.1:8123 --allow "GET /api/*" --for <对端 PeerId>
 ./target/release/fabric gw mqtt --broker 127.0.0.1:1883 --sub "home/+/state" --for <对端 PeerId>
+
+# 7) 对端流量代理（v1.3 / PF 6.13）：经对端出站访问其可达的动态目标
+./target/release/fabric tunnel open 1080 --via <对端 PeerId> --proto socks
+curl --socks5-hostname 127.0.0.1:1080 http://10.0.0.5:8123/api/status
 ```
 
 ## fabric CLI 使用手册
@@ -136,7 +140,7 @@ cargo build --release
 | `peer add/list/rm` | 发起端持久目标表（写 fabric.toml `[[peer]]`，PF 4.6.4） | 消费端 |
 | `discover` | 三级发现快照（mDNS / rendezvous / DHT） | 联调 |
 | `allow add/list` | 本地 Gate 白名单（allow.toml，FR-GATE-06） | 服务端 |
-| `tunnel open` | 远程端口镜像（echo/tcp/udp/uds/serial） | 消费端常驻 |
+| `tunnel open` | 远程端口镜像（echo/tcp/udp/uds/serial）+ 对端流量代理（socks，v1.3） | 消费端常驻 |
 | `gw http` / `gw mqtt` | HTTP / MQTT 端侧网关（PF 6.8 / 6.9） | 提供端常驻 |
 | `serve` | 声明式常驻：一份配置拉起全部角色（FR-SRV-01） | 服务端常驻 |
 | `relay run` | 自建 relay + rendezvous 服务角色（PF 4.4） | 服务端常驻 |
@@ -236,7 +240,7 @@ fabric allow list [--file allow.toml]
 | 参数 | 说明 | 缺省 |
 | -- | -- | -- |
 | PeerId（位置参数） | 授权对端完整 PeerId | 必填 |
-| `--proto` | 协议名 | `*` |
+| `--proto` | 协议全名（见下表）或 `*`；Gate 精确匹配，短名（如 tcp/socks）不会命中 | `*` |
 | `--target` | 资源模式（`*` 单段通配） | `*` |
 | `--file` | allow.toml 路径 | 当前目录 `allow.toml` |
 
@@ -248,7 +252,8 @@ fabric allow list [--file allow.toml]
 | -- | -- | -- | -- |
 | echo | `/peercap/echo/1.0.0` | uds | `/peercap/uds/1.0.0` |
 | tcp | `/peercap/tcp/1.0.0` | serial | `/peercap/serial/1.0.0` |
-| udp | `/peercap/udp/1.0.0` | httpapi / mqtt / cast | `/peercap/httpapi/1.0.0` 等 |
+| udp | `/peercap/udp/1.0.0` | socks | `/peercap/socks/1.0.0`（v1.3 对端流量代理） |
+| | | httpapi / mqtt / cast | `/peercap/httpapi/1.0.0` 等 |
 
 allow.toml 格式（`[[allow]]` 数组，未列出的一律拒绝）：
 
@@ -270,8 +275,8 @@ fabric tunnel open <local_port> --via <multiaddr> [--proto echo] [--target <资�
 | -- | -- | -- |
 | local_port（位置参数） | 本机镜像监听端口（仅绑 127.0.0.1，FR-GATE-05） | 必填 |
 | `--via`（别名 `--addr`） | 对端 multiaddr（须含 `/p2p/` 段） | 必填 |
-| `--proto` | echo / tcp / udp / uds / serial | echo |
-| `--target` | 资源目标，须在对端白名单内 | 必填（echo 除外） |
+| `--proto` | echo / tcp / udp / uds / serial / socks（v1.3） | echo |
+| `--target` | 资源目标，须在对端白名单内 | 必填（echo / socks 除外） |
 | `--timeout` | 子流建连超时（秒） | 20 |
 | `--key-file` | 本端身份密钥（多实例时各自指定） | `~/.fabric/ed25519.key` |
 | `--id` / `--token` | 临时凭据直传（须成对提供），仅内存登记不落盘（PF 4.6.4） | 缺省读 `[[peer]]` |
@@ -286,8 +291,34 @@ proto × target 对照：
 | udp | host:port | `127.0.0.1:53` |
 | uds | socket 路径 | `/var/run/docker.sock` |
 | serial | 路径[@波特率] | `/dev/ttyUSB0@115200` |
+| socks | 忽略（目标由 SOCKS5 客户端 CONNECT 动态决定） | — |
 
 凭据来源三选一：`--id`+`--token` 成对直传（不落盘）＞ fabric.toml `[[peer]]` 按短 id 匹配 ＞ 无凭据（由对端 Gate 裁决）。隧道客户端强制关闭自身监听传输（quic_port = tcp_port = 0），保持纯消费形态。
+
+#### 对端流量代理（`--proto socks`，v1.3 / PF 6.13）
+
+端 A 连接端 C 并获代理授权后，端 A 可走端 C 的出站流量访问端 C 可达的**动态目标**（RFC 1928 SOCKS5 子集：无认证 + 仅 CONNECT，IPv4/域名/IPv6）。每个 SOCKS5 CONNECT 对应一条 `/peercap/socks/1.0.0` 加密子流。
+
+提供端（端 C）授权——代理权限独立授权，与端口镜像（proto tcp）分开。注意：`allow add --proto` 取协议全名或 `*`（Gate 精确匹配，短名会全拒）；短名 `socks` 仅用于 `tunnel open`：
+
+```bash
+fabric allow add <端A的PeerId> --proto /peercap/socks/1.0.0 --target "127.0.0.1:*" --file ~/.fabric/allow.toml
+# --target 为单星通配（如 10.0.0.* / *）；默认拒绝，未授权目标回 05 02 且端 C 零出站连接
+```
+
+消费端（端 A）拉起本地 SOCKS5 监听（仅绑 127.0.0.1）：
+
+```bash
+fabric tunnel open 1080 --via <端C multiaddr> --proto socks
+```
+
+之后任意 SOCKS5 客户端即可经端 C 出站（SOCKS5 reply：05 00 成功 / 05 01 失败 / 05 02 被规则拒绝）：
+
+```bash
+curl --socks5-hostname 127.0.0.1:1080 http://10.0.0.5:8123/api/status
+```
+
+serve 声明式同口径（[[tunnel]]）：`proto = "socks"` 且不填 target。
 
 ### gw —— 端侧网关（提供端）
 
@@ -359,8 +390,15 @@ role = false        # true：随 serve 拉起 relay + rendezvous（限额预设 
 [[tunnel]]
 local_port = 15222
 via = "12D3KooW…"                       # 对端 PeerId
-proto = "tcp"                           # echo/tcp/udp/uds/serial
+proto = "tcp"                           # echo/tcp/udp/uds/serial/socks（v1.3）
 target = "127.0.0.1:22"
+addr = "/ip4/192.168.1.5/udp/4001/quic-v1/p2p/12D3KooW…"
+
+# 对端流量代理（v1.3 / PF 6.13）：socks 无 target，目标由 SOCKS5 客户端 CONNECT 动态决定
+[[tunnel]]
+local_port = 1080
+via = "12D3KooW…"
+proto = "socks"
 addr = "/ip4/192.168.1.5/udp/4001/quic-v1/p2p/12D3KooW…"
 
 # 持久目标表（peer add 写入；口令明文，0600）
@@ -500,7 +538,31 @@ fabric gw mqtt --broker 127.0.0.1:1883 \
 # 订阅白名单为 MQTT 通配语义（+ 单层 / # 多层）；空 --sub = 全拒
 ```
 
-#### 场景七：systemd 常驻部署
+#### 场景七：对端流量代理（SOCKS5 经对端出站，v1.3 / PF 6.13）
+
+```bash
+# 机器 A（提供端，可直达内网资源）：授权代理（独立于端口镜像授权，单星通配限定可达域）
+fabric id init                                  # 记录 PeerId（12D3KooWAAA…）
+cat > fabric.toml <<'EOF'
+[gate]
+allow_file = "allow.toml"
+EOF
+fabric allow add 12D3KooWCCC… --proto /peercap/socks/1.0.0 --target "10.0.0.*" --file allow.toml
+fabric serve
+
+# 机器 C（消费端）：拉起本地 SOCKS5 监听（仅绑 127.0.0.1，无需 --target）
+fabric id init
+fabric discover --timeout 10                    # 取 A 的 multiaddr
+fabric tunnel open 1080 --via /ip4/192.168.1.5/udp/4001/quic-v1/p2p/12D3KooWAAA… --proto socks
+
+# 任意 SOCKS5 客户端经 A 的出站访问 A 可达的动态目标（目标由 CONNECT 请求决定）
+curl --socks5-hostname 127.0.0.1:1080 http://10.0.0.5:8123/api/status
+# 未授权目标（10.0.0.* 之外）回 05 02 且 A 零出站连接（防探测）
+```
+
+每个 SOCKS5 CONNECT 对应一条 `/peercap/socks/1.0.0` 加密子流；代理权限与端口镜像分开授权，`--target` 单星通配限定端 C 可代理的目标域。
+
+#### 场景八：systemd 常驻部署
 
 ```bash
 sudo cp target/release/fabric /usr/local/bin/
