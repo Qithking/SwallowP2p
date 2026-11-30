@@ -92,11 +92,13 @@ pub(crate) struct PeerConn {
     pub via_relay: bool,
 }
 
-/// 活跃会话句柄（优雅停机 FR-SRV-03：逐会话发 CLOSE，超时 abort）+ 查询元数据（v1.3 4.6.6）
+/// 活跃会话句柄（优雅停机 FR-SRV-03：逐会话发 CLOSE，超时 abort）+ 查询元数据（v1.3 4.6.6）。
+/// target = 入站请求资源参数（双 TTL 到期断会话的条目匹配用，PF v1.4 7.4.1；出站 = 空串）
 pub(crate) struct SessionHandle {
     pub(crate) close_tx: mpsc::Sender<()>,
     pub(crate) peer: String,
     pub(crate) proto: String,
+    pub(crate) target: String,
     pub(crate) direction: ConnDirection,
     pub(crate) via_relay: bool,
     pub(crate) stats: Arc<SessionStats>,
@@ -599,6 +601,34 @@ impl FabricNode {
             .values()
             .map(|h| h.close_tx.clone())
             .collect()
+    }
+
+    /// 按权限条目匹配断开在建会话（PF v1.4 7.4.1 双 TTL 到期回收）：
+    /// peer/proto 精确或 "*" 通配；target 走单段通配（glob_single_star，与 allow 条目同语义）。
+    /// 返回断开的会话数（CLOSE 发送尽力而为，会话闭合同步通道满则由超时 abort 兜底）。
+    pub(crate) fn close_sessions_matching(&self, peer: &str, proto: &str, target: &str) -> usize {
+        let hits: Vec<mpsc::Sender<()>> = self
+            .sessions
+            .lock()
+            .expect("poisoned")
+            .values()
+            .filter(|h| {
+                (peer == "*" || h.peer == peer)
+                    && (proto == "*" || h.proto == proto)
+                    && fabric_convert::allowfile::glob_single_star(target, &h.target)
+            })
+            .map(|h| h.close_tx.clone())
+            .collect();
+        let n = hits.len();
+        for tx in hits {
+            let _ = tx.try_send(());
+        }
+        n
+    }
+
+    /// allow renew（PF v1.4 7.4.1 使用有效期续期）：重置该消费端匹配条目的墙钟起点
+    pub fn allow_renew(&self, peer: &str, proto: &str, target: &str) -> usize {
+        self.auth.allow_renew(peer, proto, target)
     }
 
     pub(crate) fn sessions_active(&self) -> usize {

@@ -3,7 +3,8 @@
 //! 形态：UDS `~/.fabric/ipc.sock`（非 unix 平台无此通道）；JSON 行协议——请求一行
 //! `{"op":...}`，应答一行 JSON。查询 op=query（运行态快照）；组动作 op（PF v1.4 第 9 章，
 //! serve [group] 形态）：group_view / group_grant / group_revoke / group_remove / group_rotate，
-//! 仅分组角色端（G）生效。仅本机受信面；单连接单查询，读行 5s 超时防悬挂。
+//! 仅分组角色端（G）生效；allow_renew（PF v1.4 7.4.1 使用有效期续期，独立/组形态通用）。
+//! 仅本机受信面；单连接单查询，读行 5s 超时防悬挂。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -148,6 +149,18 @@ async fn dispatch(node: &Arc<FabricNode>, v: &serde_json::Value) -> serde_json::
             Ok(token) => json!({ "ok": true, "token": token }),
             Err(e) => json!({ "ok": false, "error": e }),
         },
+        // 使用有效期续期（PF v1.4 7.4.1）：重置该消费端匹配条目的墙钟起点（allow renew）
+        Some("allow_renew") => {
+            let (Some(peer), Some(proto), Some(target)) = (
+                v.get("peer").and_then(|x| x.as_str()),
+                v.get("proto").and_then(|x| x.as_str()),
+                v.get("target").and_then(|x| x.as_str()),
+            ) else {
+                return json!({ "ok": false, "error": "缺少 peer/proto/target" });
+            };
+            let renewed = node.allow_renew(peer, proto, target);
+            json!({ "ok": renewed > 0, "renewed": renewed })
+        }
         _ => json!({ "error": "未知 op，须为 query 或 group_*" }),
     }
 }

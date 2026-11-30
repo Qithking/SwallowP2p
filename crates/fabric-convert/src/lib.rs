@@ -23,7 +23,7 @@ pub mod peer;
 pub mod violation;
 
 pub mod prelude {
-    pub use crate::allowfile::{AllowEntry, AllowFileGate};
+    pub use crate::allowfile::{glob_single_star, AllowEntry, AllowFileGate};
     pub use crate::backpressure::{frame_channel, FrameRx, FrameTx, TokenBucket};
     pub use crate::blockstream::{
         Begin, BlockStreamConfig, InMemoryResumeStore, ResumeKey, ResumeStore, ACK_WINDOW,

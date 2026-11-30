@@ -229,6 +229,8 @@ pub(crate) fn spawn_loop(
 ) {
     tokio::spawn(async move {
         let mut snapshot = interval(Duration::from_secs(SNAPSHOT_SECS));
+        // 权限条目双 TTL 到期回收（PF v1.4 7.4.1）：与 group share sweeper 同节奏 30s
+        let mut ttl_tick = interval(Duration::from_secs(30));
         snapshot.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut renew = interval(Duration::from_secs(RENDEZVOUS_RENEW_SECS));
         renew.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -321,6 +323,22 @@ pub(crate) fn spawn_loop(
                 _ = renew.tick() => {
                     // rendezvous 租约续期（NFR-REL-02；地址变化重注册由 AddressChanged 承载，M2 完整化）
                     re_register_rendezvous(&node, &mut swarm);
+                }
+                _ = ttl_tick.tick() => {
+                    // 权限条目双 TTL 到期回收（PF v1.4 7.4.1）：
+                    // ① usage（按墙钟自首次使用起）：到期硬限制——立即断该端该条目在建会话，
+                    //    此后新子流由 Gate admit 现算拒绝（条目保留，allow renew 重置墙钟）
+                    for (peer, proto, target) in node.auth.allow_usage_expired(crate::auth::unix_now()) {
+                        let closed = node.close_sessions_matching(&peer, &proto, &target);
+                        tracing::info!(%peer, %proto, %target, sessions = closed,
+                            "usage_ttl 到期：断开在建会话+拒新子流（条目保留，7.4.1）");
+                    }
+                    // ② share（自开放登记起算）：到期自动回收条目（下线落盘）+ 断在建会话；历史统计保留
+                    for e in node.auth.sweep_allow_ttl(crate::auth::unix_now()) {
+                        let closed = node.close_sessions_matching(&e.peer, &e.proto, &e.target);
+                        tracing::info!(peer = %e.peer, proto = %e.proto, target = %e.target, sessions = closed,
+                            "share_ttl 到期：条目下线并断开在建会话（统计保留，7.4.1）");
+                    }
                 }
             }
         }
@@ -833,6 +851,7 @@ async fn session_entry(
             close_tx,
             peer: peer.to_string(),
             proto: proto.clone(),
+            target: params.clone(),
             direction: crate::node::ConnDirection::Inbound,
             via_relay: node.peer_via_relay(&peer.to_string()),
             stats: stats.clone(),
@@ -985,6 +1004,8 @@ fn register_outbound_session(
             close_tx: mpsc::channel(1).0,
             peer: peer.to_string(),
             proto: proto_full.to_string(),
+            // 出站会话无资源参数语义（消费端发起；登记方双 TTL 断连只针对入站匹配）
+            target: String::new(),
             direction: crate::node::ConnDirection::Outbound,
             via_relay: node.peer_via_relay(peer),
             stats,

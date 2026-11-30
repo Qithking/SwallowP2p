@@ -520,6 +520,22 @@ impl AuthState {
         );
         let allow_view = AllowFileGate::load(allow_path.as_ref().expect("allow_path 已设置"))
             .map_err(|e| e.to_string())?;
+        // share 基准固化（PF v1.4 7.4.1）：手编条目只写了 share_ttl 时，按本次装配时刻起算
+        // 到期时刻并落盘——此后运行态 reload 读到固化值，不随重读漂移
+        let mut view = allow_view;
+        let mut fixed = false;
+        let now = unix_now();
+        for e in view.entries_mut() {
+            if e.share_ttl.is_some() && e.share_expires_at.is_none() {
+                e.share_expires_at = Some(now + e.share_ttl.unwrap_or(0));
+                fixed = true;
+            }
+        }
+        if fixed {
+            if let Err(e) = view.save(allow_path.as_ref().expect("allow_path 已设置")) {
+                tracing::warn!(err = %e, "allow.toml share 基准固化落盘失败");
+            }
+        }
         Ok(Arc::new(Self {
             own_short_id: short_id_from_lp(own),
             tokens: Mutex::new(tokens),
@@ -527,7 +543,7 @@ impl AuthState {
             rate: RateLimiter::default(),
             verified: VerifiedSet::default(),
             targets: TargetStore::default(),
-            allow_view: std::sync::RwLock::new(allow_view),
+            allow_view: std::sync::RwLock::new(view),
             allow_path,
             tokens_path,
         }))
@@ -545,12 +561,16 @@ impl AuthState {
     }
 
     /// 运行态重读 allow.toml（CLI allow/grant 直写文件后 serve 实例感知；与 reload_tokens 同模式）。
-    /// 自动登记（register_allow）已落盘，全量替换不丢运行态条目；无 allow 文件时跳过。
+    /// replace_entries 换条目集但保留仍命中条目的 usage 首用墙钟（reload 不丢计时，
+    /// 否则到期中的条目被意外续期）；无 allow 文件时跳过。
     pub fn reload_allow(&self) {
         let Some(p) = &self.allow_path else { return };
         match AllowFileGate::load(p) {
             Ok(fresh) => {
-                *self.allow_view.write().expect("poisoned") = fresh;
+                self.allow_view
+                    .write()
+                    .expect("poisoned")
+                    .replace_entries(fresh.into_entries());
             }
             Err(e) => tracing::warn!(err = %e, "allow.toml 运行态重读失败，沿用内存旧表"),
         }
@@ -570,12 +590,12 @@ impl AuthState {
         }
     }
 
-    /// 撤销对端 allow 条目（过期连带撤销）
+    /// 撤销对端 allow 条目（过期连带撤销）；replace_entries 同步清理该端首用记录（保留其余墙钟）
     pub fn revoke_allow(&self, peer: &str) {
         let mut view = self.allow_view.write().expect("poisoned");
         let kept: Vec<AllowEntry> =
             view.entries().iter().filter(|e| e.peer != peer).cloned().collect();
-        *view = AllowFileGate::from_entries(kept);
+        view.replace_entries(kept);
         if let Some(p) = &self.allow_path {
             if let Err(e) = view.save(p) {
                 tracing::warn!(peer, err = %e, "allow.toml 撤销落盘失败");
@@ -620,6 +640,38 @@ impl AuthState {
             }
         }
         peers
+    }
+
+    /// share 到期回收（PF v1.4 7.4.1 serve 侧定时器）：到期条目下线并落盘；返回回收条目
+    /// （调用方按条目断在建会话；历史统计保留）。
+    pub fn sweep_allow_ttl(&self, now: u64) -> Vec<AllowEntry> {
+        let mut view = self.allow_view.write().expect("poisoned");
+        let expired = view.sweep_share_expired(now);
+        if !expired.is_empty() {
+            if let Some(p) = &self.allow_path {
+                if let Err(e) = view.save(p) {
+                    tracing::warn!(err = %e, "allow.toml share 到期回收落盘失败");
+                }
+            }
+        }
+        expired
+    }
+
+    /// usage 到期清单（serve 定时器断会话数据源）：(消费端 PeerId, 条目 proto, 条目 target 模式)
+    pub fn allow_usage_expired(&self, now: u64) -> Vec<(String, String, String)> {
+        self.allow_view
+            .read()
+            .expect("poisoned")
+            .usage_expired(now)
+    }
+
+    /// usage 续期（PF v1.4 7.4.1）：重置该消费端匹配条目的墙钟起点（allow renew IPC 数据面）；
+    /// 返回重置条目数（0 = 无匹配）
+    pub fn allow_renew(&self, peer: &str, proto: &str, target: &str) -> usize {
+        self.allow_view
+            .read()
+            .expect("poisoned")
+            .renew_usage(peer, proto, target)
     }
 }
 
@@ -784,7 +836,7 @@ async fn auth_server_flow(
 
 // ---------- 内部工具 ----------
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

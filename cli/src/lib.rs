@@ -255,8 +255,24 @@ pub enum AllowOp {
         proto: String,
         #[arg(long, default_value = "*")]
         target: String,
+        /// 使用有效期（按墙钟自该端首次使用起硬限制，7.4.1；1h/30m/30s/秒数；缺省不过期）
+        #[arg(long)]
+        usage_ttl: Option<String>,
+        /// 共享有效期（自登记起算，到期自动回收条目，7.4.1；缺省不过期）
+        #[arg(long)]
+        share_ttl: Option<String>,
         #[arg(long, default_value = "allow.toml")]
         file: PathBuf,
+    },
+    /// 使用有效期续期（7.4.1）：重置该端匹配条目的墙钟起点（serve 运行中经 IPC 生效）
+    Renew {
+        peer: String,
+        #[arg(long, default_value = "*")]
+        proto: String,
+        #[arg(long, default_value = "*")]
+        target: String,
+        #[arg(long, default_value = "fabric.toml")]
+        config: PathBuf,
     },
     /// 列出白名单条目
     List {
@@ -373,7 +389,7 @@ pub async fn run() -> Result<()> {
         Cmd::Token { op } => token_op(op)?,
         Cmd::Peer { op } => peer_op(op)?,
         Cmd::Discover { config, timeout } => discover(config, timeout).await?,
-        Cmd::Allow { op } => allow(op)?,
+        Cmd::Allow { op } => allow(op).await?,
         Cmd::Tunnel {
             op: TunnelOp::Open { local_port, via, proto, target, timeout, key_file, id, token, config },
         } => {
@@ -567,14 +583,54 @@ async fn discover(config: Option<PathBuf>, timeout_secs: u64) -> Result<()> {
     Ok(())
 }
 
-/// allow.toml 白名单管理（FR-GATE-06）
-fn allow(op: AllowOp) -> Result<()> {
+/// allow.toml 白名单管理（FR-GATE-06 + 双有效期 7.4.1）
+async fn allow(op: AllowOp) -> Result<()> {
     match op {
-        AllowOp::Add { peer, proto, target, file } => {
+        AllowOp::Add { peer, proto, target, usage_ttl, share_ttl, file } => {
+            let usage = match usage_ttl.as_deref() {
+                Some(s) => parse_ttl(s)?,
+                None => 0,
+            };
+            let share = match share_ttl.as_deref() {
+                Some(s) => parse_ttl(s)?,
+                None => 0,
+            };
             let mut gate = AllowFileGate::load(&file).map_err(|e| anyhow::anyhow!("{e}"))?;
-            gate.add(AllowEntry::new(peer.clone(), proto.clone()).with_target(target.clone()));
+            // share 到期时刻随 with_share_ttl 登记时固化落盘（重启保真"自开放起算"）
+            gate.add(
+                AllowEntry::new(peer.clone(), proto.clone())
+                    .with_target(target.clone())
+                    .with_usage_ttl(usage)
+                    .with_share_ttl(share),
+            );
             gate.save(&file).map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("已写入 {}：peer={peer} proto={proto} target={target}", file.display());
+            if usage > 0 {
+                println!("usage_ttl={usage}s（自该端首次使用起硬限制，allow renew 续期）");
+            }
+            if share > 0 {
+                println!("share_ttl={share}s（自登记起算，到期自动回收条目）");
+            }
+            // serve 运行中由 sweep_expired 周期重读 allow.toml 感知（≤60s）
+        }
+        AllowOp::Renew { peer, proto, target, config } => {
+            let _ = load_config(&config)?; // 配置存在性校验（ipc.sock 路径由 HOME 布局决定）
+            let sock = NodeConfig::default_fabric_dir().join(fabric::IPC_SOCK_NAME);
+            let v = ipc_request(
+                &sock,
+                &serde_json::json!({ "op": "allow_renew", "peer": peer, "proto": proto, "target": target }),
+            )
+            .await
+            .with_context(|| format!("serve 进程未响应（IPC {}）；使用有效期续期需 serve 运行中", sock.display()))?;
+            if let Some(e) = v.get("error").and_then(|x| x.as_str()) {
+                bail!("IPC 请求被拒绝：{e}");
+            }
+            let renewed = v.get("renewed").and_then(|x| x.as_u64()).unwrap_or(0);
+            if renewed > 0 {
+                println!("已续期 {renewed} 条：peer={peer} proto={proto} target={target}（墙钟起点已重置）");
+            } else {
+                bail!("无匹配的使用有效期条目（确认 peer/proto/target 与 allow.toml 登记一致）");
+            }
         }
         AllowOp::List { file } => {
             let gate = AllowFileGate::load(&file).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -583,6 +639,15 @@ fn allow(op: AllowOp) -> Result<()> {
             } else {
                 for e in gate.entries() {
                     println!("peer={} proto={} target={}", e.peer, e.proto, e.target);
+                    if let Some(u) = e.usage_ttl {
+                        println!("  usage_ttl={u}s（自该端首次使用起）");
+                    }
+                    if let Some(s) = e.share_ttl {
+                        match e.share_expires_at {
+                            Some(t) => println!("  share_ttl={s}s（自登记起算，到期 unix 秒={t}）"),
+                            None => println!("  share_ttl={s}s（到期时刻未登记，视为不过期）"),
+                        }
+                    }
                 }
             }
         }
@@ -1323,7 +1388,13 @@ async fn group_grant(
         .clone()
         .unwrap_or_else(|| NodeConfig::default_fabric_dir().join("allow.toml"));
     let mut view = AllowFileGate::load(&allow_path).unwrap_or_default();
-    view.add(AllowEntry::new("*", proto).with_target(target));
+    // 本地开放条目与组池登记字段对齐（双 TTL：usage 自首用起、share 自登记起算，7.4.1）
+    view.add(
+        AllowEntry::new("*", proto)
+            .with_target(target)
+            .with_usage_ttl(usage)
+            .with_share_ttl(share),
+    );
     view.save(&allow_path)
         .map_err(|e| anyhow::anyhow!("allow.toml 写入失败: {e}"))?;
     // 2. 池登记同步

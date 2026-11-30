@@ -299,10 +299,15 @@ async fn group_protocol_full_flow() {
         .await
         .expect_err("非成员登记必须被拒");
     assert_eq!(kicked, GROUP_ERR_BAD_ROLE, "组凭据/角色非法");
-    let removed_snap = group_snapshot(&env.c, &env.dial_addr)
-        .await
-        .expect_err("被移除成员拉快照必须被拒");
-    assert_eq!(removed_snap, GROUP_ERR_BAD_ROLE);
+    // ---- 被移除成员重连语义（4.7.2 既定行为）：remove = 除名 + 条目回收 + 断连（4.7.4），
+    // 但首版共享组口令无法对单个成员撤销（4.7.1），C 凭有效口令重连 AUTH 通过后重新入组；
+    // 彻底踢出持共享口令的成员须管理员 group rotate 轮换口令（4.7.1）----
+    let rejoin = group_snapshot(&env.c, &env.dial_addr).await.expect("被移除成员凭有效共享口令重连重新入组");
+    assert!(
+        rejoin.members.iter().any(|m| m.peer_id == env.c.peer_id()),
+        "C 重连 AUTH 通过后经 on_verified 重新入组"
+    );
+    assert_eq!(rejoin.members.len(), 2, "管理员 + 重新入组的 C");
 
     // ---- 池持久化事实：group_pool.toml 落盘（0600 由单测覆盖）----
     assert!(env.dir.join("group_pool.toml").exists(), "池文件须落盘");
