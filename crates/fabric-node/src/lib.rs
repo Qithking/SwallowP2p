@@ -8,6 +8,7 @@ pub mod auth;
 pub mod behaviour;
 pub mod config;
 pub mod events;
+pub mod group;
 pub mod ipc;
 pub mod node;
 pub mod runtime;
@@ -15,8 +16,14 @@ pub mod runtime;
 pub use auth::{short_id_of, GrantStore, TargetEntry, TokenStore};
 
 pub use behaviour::protos;
-pub use config::{AuthConfig, AuthSection, FileConfig, NodeConfig, PeerSection};
+pub use config::{AuthConfig, AuthSection, FileConfig, GroupConfig, NodeConfig, PeerSection};
 pub use events::NodeEvent;
+pub use group::{
+    group_leave, group_register, group_remove, group_request, group_revoke, group_snapshot,
+    group_usage_report, group_use, GroupEntry, GroupError, GroupMember, GroupNotify, GroupRequest,
+    GroupResponse, GroupRole, GroupState, GroupUsageAgg, GroupUsageEvent, LocalSnapshot, UseTarget,
+    GROUP_ERR_BAD_ENVELOPE, GROUP_ERR_BAD_ROLE, GROUP_ERR_NOT_OWNER, GROUP_PROTO,
+};
 pub use node::{identity_init, ConnDirection, FabricNode, PeerView, SessionView, SharedState};
 pub use runtime::EchoConverter;
 

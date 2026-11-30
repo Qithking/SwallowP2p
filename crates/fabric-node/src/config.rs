@@ -41,6 +41,9 @@ pub struct NodeConfig {
     pub auth: AuthConfig,
     /// 持久目标表（[[peer]]：短 id + 地址 + 口令；PF v1.3 4.6.4，FileConfig.peer 透传）
     pub peers: Vec<PeerSection>,
+    /// 分组角色（PF v1.4 4.7：G = 分组角色节点；crate 层内部参数，
+    /// fabric.toml [group] 段映射与 serve [group] 形态属批次②）
+    pub group: GroupConfig,
 }
 
 /// [auth] 段（PF v1.3 4.6.3；None 路径 = ~/.fabric/ 缺省布局）
@@ -49,6 +52,16 @@ pub struct NodeConfig {
 pub struct AuthConfig {
     /// 口令哈希存储；None = `~/.fabric/tokens.toml`（grants.toml 同目录）
     pub tokens_file: Option<PathBuf>,
+}
+
+/// 分组角色内部参数（PF v1.4 4.7；fabric.toml [group] 段映射属批次②）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupConfig {
+    /// true = 本节点以 G（分组角色）运行：创建者 = 管理员（4.7.1）
+    pub enabled: bool,
+    /// 组权限池持久化文件；None = `~/.fabric/group_pool.toml`（0600，4.7.3）
+    pub pool_file: Option<PathBuf>,
 }
 
 impl Default for NodeConfig {
@@ -70,6 +83,7 @@ impl Default for NodeConfig {
             ipc_sock: None,
             auth: AuthConfig::default(),
             peers: Vec::new(),
+            group: GroupConfig::default(),
         }
     }
 }
@@ -92,6 +106,14 @@ impl NodeConfig {
             .tokens_file
             .clone()
             .unwrap_or_else(|| Self::default_fabric_dir().join("tokens.toml"))
+    }
+
+    /// 组权限池路径（缺省 `~/.fabric/group_pool.toml`；PF v1.4 4.7.3）
+    pub fn group_pool_file(&self) -> PathBuf {
+        self.group
+            .pool_file
+            .clone()
+            .unwrap_or_else(|| Self::default_fabric_dir().join("group_pool.toml"))
     }
 }
 

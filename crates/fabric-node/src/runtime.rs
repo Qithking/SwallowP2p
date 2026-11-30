@@ -614,6 +614,11 @@ fn handle_behaviour_event(
             // 协议协商完成事实（PF 4.1）：/rendezvous/1.0.0 协商通过后才注册——
             // ConnectionEstablished 时刻协议升级未完成，register 会 NoConnection
             if let libp2p::identify::Event::Received { peer_id, info, .. } = identify_ev {
+                // 对端自报监听地址登记（4.7.3 use 应答"登记方可达地址"数据源；
+                // LAN 优先排序复用 insert_lan_first；目录仅元数据，最终准入在登记方 Gate）
+                for addr in &info.listen_addrs {
+                    node.add_known_peer(peer_id.to_string(), addr.to_string());
+                }
                 if info.protocols.iter().any(|p| *p == "/rendezvous/1.0.0") {
                     maybe_register_rendezvous(node, swarm, peer_id);
                 }
@@ -640,6 +645,10 @@ pub(crate) fn spawn_accept(
 ) {
     // 强制首协议（PF v1.3 4.6.2）：AUTH 入站验证服务器，先于一切业务协议
     spawn_auth_accept(node.clone(), control.clone());
+    // 组协调协议（PF v1.4 4.7.3：G 处理动作集请求；成员处理 notify 推送；共用 accept 按 op 分流）
+    spawn_group_accept(node.clone(), control.clone());
+    // 共享有效期到期回收定时器（7.4：G 侧双定时器冗余之一；登记方侧属批次③）
+    crate::group::spawn_group_share_sweeper(node.clone());
     // echo 联调协议（无 op 信封）
     spawn_proto_accept(
         node.clone(),
@@ -674,6 +683,29 @@ fn spawn_auth_accept(node: Arc<FabricNode>, mut control: libp2p_stream::Control)
             let node = node.clone();
             tokio::spawn(async move {
                 crate::auth::handle_auth_inbound(node, peer, stream).await;
+            });
+        }
+    });
+}
+
+/// 组协调协议入站接受（PF v1.4 4.7.3：G 与成员共用 accept，op 分流见 handle_group_inbound）
+fn spawn_group_accept(node: Arc<FabricNode>, mut control: libp2p_stream::Control) {
+    tokio::spawn(async move {
+        let protocol = match StreamProtocol::try_from_owned(crate::group::GROUP_PROTO.to_string()) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let mut incoming = match control.accept(protocol) {
+            Ok(inc) => inc,
+            Err(e) => {
+                tracing::error!(err = %e, "group 入站接受失败");
+                return;
+            }
+        };
+        while let Some((peer, stream)) = incoming.next().await {
+            let node = node.clone();
+            tokio::spawn(async move {
+                crate::group::handle_group_inbound(node, peer, stream).await;
             });
         }
     });

@@ -114,8 +114,8 @@ async fn wait_tunnel_ready(port: u16, payload: &str) -> bool {
             let mut got = Vec::with_capacity(want.len());
             while got.len() < want.len() {
                 let mut buf = [0u8; 256];
-                // readable 无数据且对端不回时可能挂住：单步读受 PROBE_TIMEOUT 约束
-                tokio::time::timeout(PROBE_TIMEOUT, s.readable()).await.ok()?;
+                // readable 无数据且对端不回时可能挂住：单步读受 PROBE_TIMEOUT 约束（超时错误忽略，try_read 处理）
+                let _ = tokio::time::timeout(PROBE_TIMEOUT, s.readable()).await;
                 match s.try_read(&mut buf) {
                     Ok(0) | Err(_) => return None::<()>, // EOF / RST
                     Ok(n) => got.extend_from_slice(&buf[..n]),

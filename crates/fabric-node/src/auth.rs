@@ -79,6 +79,9 @@ pub struct TokenRecord {
     /// 0 = 永久；否则 Unix 秒
     pub expires_at: u64,
     pub created_at: u64,
+    /// 组角色位（PF v1.4 4.7.1：组口令含角色位，管理员/成员；None = 普通凭据非组口令）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::group::GroupRole>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -145,8 +148,27 @@ impl TokenStore {
             fixed,
             expires_at,
             created_at: now,
+            role: None,
         };
         self.tokens.push(rec.clone());
+        self.save()?;
+        Ok((rec, plaintext))
+    }
+
+    /// 签发组口令（PF v1.4 4.7.1：组口令含角色位，首版单个共享组口令；管理员轮换随 rotate）
+    pub fn create_group(
+        &mut self,
+        name: &str,
+        role: crate::group::GroupRole,
+        fixed: bool,
+        ttl_secs: u64,
+        token_id: Option<String>,
+    ) -> Result<(TokenRecord, String), String> {
+        let (mut rec, plaintext) = self.create(name, fixed, ttl_secs, token_id)?;
+        rec.role = Some(role);
+        if let Some(t) = self.tokens.iter_mut().find(|t| t.id == rec.id) {
+            t.role = Some(role);
+        }
         self.save()?;
         Ok((rec, plaintext))
     }
@@ -731,6 +753,13 @@ async fn auth_server_flow(
     node.auth.register_allow(peer);
     node.auth.verified.mark(peer);
     node.auth.rate.clear(peer);
+    // 组角色入组（PF v1.4 4.7.2：组口令（含角色位）验证通过进入成员表；普通凭据无角色位不入组；
+    // 重复入组（重连）幂等无变更。变更时推送 notify，其余成员靠 revision 补拉同步）
+    if let Some(role) = token_rec.role {
+        if node.group.on_verified(peer, role) {
+            crate::group::group_push_notify(node);
+        }
+    }
     let payload = serde_json::to_vec(&AuthResponse { ok: true, error: None })
         .map_err(|e| (AUTH_ERR_BAD_ENVELOPE.into(), format!("响应编码失败: {e}"), false))?;
     io.writer

@@ -20,6 +20,7 @@ use crate::auth::{AuthAllowGate, AuthState};
 use crate::behaviour::ECHO_PROTO;
 use crate::config::NodeConfig;
 use crate::events::NodeEvent;
+use crate::group::{GroupEntry, GroupError, GroupMember, GroupState, LocalSnapshot};
 use crate::{runtime, ConnState};
 
 /// 事件通道深度
@@ -186,6 +187,8 @@ pub struct FabricNode {
     pub(crate) convert: Arc<ConvertComponents>,
     /// id+口令连接认证组件（PF v1.3 4.6）
     pub(crate) auth: Arc<AuthState>,
+    /// 分组域组件（PF v1.4 4.7：组权限池 + 协调协议；G 角色持池，成员角色持本地快照缓存）
+    pub(crate) group: Arc<GroupState>,
 }
 
 impl FabricNode {
@@ -204,6 +207,9 @@ impl FabricNode {
         let auth = AuthState::new(&config, &lp_peer_id)
             .map_err(|e| FabricError::Config(format!("auth 组件装配失败: {e}")))?;
         auth.targets.load_config(&config.peers);
+
+        // 2.1 组域组件装配（PF v1.4 4.7：G 角色加载/新建组权限池；创建者 = 管理员成员首条）
+        let group = Arc::new(crate::group::GroupState::new(&config, &lp_peer_id));
 
         // 3. Gate：显式注入 > auth 管理的 allow 视图（FR-GATE-06；验证通过自动登记后立即生效）> 缺省空 allow（全拒，FR-GATE-02）
         let gate: Arc<dyn Gate> = match gate {
@@ -246,6 +252,7 @@ impl FabricNode {
                 budget_ledger: BudgetLedger::new(),
             }),
             auth,
+            group,
         });
 
         // 5. 事件循环 + 入站子流接受循环 + 本地 IPC 查询通道（PF 4.6.6：M2 IPC 上线，
@@ -404,6 +411,30 @@ impl FabricNode {
     /// 返回被撤销的对端 PeerId 列表（PF v1.3 4.6.3 过期连带撤销）。
     pub fn sweep_expired_grants(&self) -> Vec<String> {
         self.auth.sweep_expired()
+    }
+
+    /// 组权限池权威视图（G 侧；revision + 成员表 + 池条目，集成测试 / 后续 CLI pool/members 数据源）
+    pub fn group_view(&self) -> (u64, Vec<GroupMember>, Vec<GroupEntry>) {
+        self.group.snapshot()
+    }
+
+    /// 成员端本地快照缓存视图（补拉观测；未拉取时 revision=0 且 g_addr=None）
+    pub fn group_local_view(&self) -> LocalSnapshot {
+        self.group.local_snapshot()
+    }
+
+    /// 管理员移除成员（G 本机动作，CLI `group remove` 数据面；目标以短 id 指定）。
+    /// 成员被移除 → 其登记条目整批回收 + revision+1 广播在线成员（PF v1.4 4.7.4）。
+    pub fn group_remove_member(&self, target_short_id: &str) -> Result<Option<u64>, GroupError> {
+        let target = self
+            .group
+            .find_by_short(target_short_id)
+            .ok_or(GroupError::BadRole)?;
+        let changed = self.group.remove_member(&target.peer_id)?;
+        if changed.is_some() {
+            crate::group::group_push_notify(self);
+        }
+        Ok(changed)
     }
 
     pub(crate) fn peer_via_relay(&self, peer: &str) -> bool {
