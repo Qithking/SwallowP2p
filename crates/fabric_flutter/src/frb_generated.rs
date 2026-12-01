@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1394483581;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -2005637818;
 
 // Section: executor
 
@@ -215,6 +215,44 @@ fn wire__crate__api__status_impl(
         },
     )
 }
+fn wire__crate__api__subscribe_events_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "subscribe_events",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_sink = <StreamSink<
+                crate::api::NodeEventDto,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::api::subscribe_events(api_sink)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
 
 // Section: dart2rust
 
@@ -223,6 +261,16 @@ impl SseDecode for flutter_rust_bridge::for_generated::anyhow::Error {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut inner = <String>::sse_decode(deserializer);
         return flutter_rust_bridge::for_generated::anyhow::anyhow!("{}", inner);
+    }
+}
+
+impl SseDecode
+    for StreamSink<crate::api::NodeEventDto, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
     }
 }
 
@@ -302,6 +350,66 @@ impl SseDecode for Vec<crate::api::SessionDto> {
             ans_.push(<crate::api::SessionDto>::sse_decode(deserializer));
         }
         return ans_;
+    }
+}
+
+impl SseDecode for crate::api::NodeEventDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut tag_ = <i32>::sse_decode(deserializer);
+        match tag_ {
+            0 => {
+                let mut var_peerId = <String>::sse_decode(deserializer);
+                return crate::api::NodeEventDto::PeerConnected {
+                    peer_id: var_peerId,
+                };
+            }
+            1 => {
+                let mut var_peerId = <String>::sse_decode(deserializer);
+                return crate::api::NodeEventDto::PeerDisconnected {
+                    peer_id: var_peerId,
+                };
+            }
+            2 => {
+                let mut var_peerId = <String>::sse_decode(deserializer);
+                let mut var_proto = <String>::sse_decode(deserializer);
+                return crate::api::NodeEventDto::StreamInbound {
+                    peer_id: var_peerId,
+                    proto: var_proto,
+                };
+            }
+            3 => {
+                let mut var_peerId = <String>::sse_decode(deserializer);
+                let mut var_kind = <String>::sse_decode(deserializer);
+                let mut var_count = <u32>::sse_decode(deserializer);
+                return crate::api::NodeEventDto::Violation {
+                    peer_id: var_peerId,
+                    kind: var_kind,
+                    count: var_count,
+                };
+            }
+            4 => {
+                let mut var_peerId = <String>::sse_decode(deserializer);
+                let mut var_proto = <String>::sse_decode(deserializer);
+                let mut var_reason = <String>::sse_decode(deserializer);
+                let mut var_bytesTx = <u64>::sse_decode(deserializer);
+                let mut var_bytesRx = <u64>::sse_decode(deserializer);
+                return crate::api::NodeEventDto::SessionClosed {
+                    peer_id: var_peerId,
+                    proto: var_proto,
+                    reason: var_reason,
+                    bytes_tx: var_bytesTx,
+                    bytes_rx: var_bytesRx,
+                };
+            }
+            5 => {
+                let mut var_addrs = <Vec<String>>::sse_decode(deserializer);
+                return crate::api::NodeEventDto::AddressChanged { addrs: var_addrs };
+            }
+            _ => {
+                unimplemented!("");
+            }
+        }
     }
 }
 
@@ -434,6 +542,7 @@ fn pde_ffi_dispatcher_primary_impl(
         3 => wire__crate__api__peers_impl(port, ptr, rust_vec_len, data_len),
         4 => wire__crate__api__short_id_impl(port, ptr, rust_vec_len, data_len),
         5 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
+        6 => wire__crate__api__subscribe_events_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -467,6 +576,63 @@ impl flutter_rust_bridge::IntoDart for crate::api::InitInfo {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::InitInfo {}
 impl flutter_rust_bridge::IntoIntoDart<crate::api::InitInfo> for crate::api::InitInfo {
     fn into_into_dart(self) -> crate::api::InitInfo {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::NodeEventDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            crate::api::NodeEventDto::PeerConnected { peer_id } => {
+                [0.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
+            }
+            crate::api::NodeEventDto::PeerDisconnected { peer_id } => {
+                [1.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
+            }
+            crate::api::NodeEventDto::StreamInbound { peer_id, proto } => [
+                2.into_dart(),
+                peer_id.into_into_dart().into_dart(),
+                proto.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::api::NodeEventDto::Violation {
+                peer_id,
+                kind,
+                count,
+            } => [
+                3.into_dart(),
+                peer_id.into_into_dart().into_dart(),
+                kind.into_into_dart().into_dart(),
+                count.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::api::NodeEventDto::SessionClosed {
+                peer_id,
+                proto,
+                reason,
+                bytes_tx,
+                bytes_rx,
+            } => [
+                4.into_dart(),
+                peer_id.into_into_dart().into_dart(),
+                proto.into_into_dart().into_dart(),
+                reason.into_into_dart().into_dart(),
+                bytes_tx.into_into_dart().into_dart(),
+                bytes_rx.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::api::NodeEventDto::AddressChanged { addrs } => {
+                [5.into_dart(), addrs.into_into_dart().into_dart()].into_dart()
+            }
+            _ => {
+                unimplemented!("");
+            }
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::NodeEventDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::NodeEventDto> for crate::api::NodeEventDto {
+    fn into_into_dart(self) -> crate::api::NodeEventDto {
         self
     }
 }
@@ -540,6 +706,15 @@ impl SseEncode for flutter_rust_bridge::for_generated::anyhow::Error {
     }
 }
 
+impl SseEncode
+    for StreamSink<crate::api::NodeEventDto, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
 impl SseEncode for String {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -600,6 +775,58 @@ impl SseEncode for Vec<crate::api::SessionDto> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::SessionDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for crate::api::NodeEventDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        match self {
+            crate::api::NodeEventDto::PeerConnected { peer_id } => {
+                <i32>::sse_encode(0, serializer);
+                <String>::sse_encode(peer_id, serializer);
+            }
+            crate::api::NodeEventDto::PeerDisconnected { peer_id } => {
+                <i32>::sse_encode(1, serializer);
+                <String>::sse_encode(peer_id, serializer);
+            }
+            crate::api::NodeEventDto::StreamInbound { peer_id, proto } => {
+                <i32>::sse_encode(2, serializer);
+                <String>::sse_encode(peer_id, serializer);
+                <String>::sse_encode(proto, serializer);
+            }
+            crate::api::NodeEventDto::Violation {
+                peer_id,
+                kind,
+                count,
+            } => {
+                <i32>::sse_encode(3, serializer);
+                <String>::sse_encode(peer_id, serializer);
+                <String>::sse_encode(kind, serializer);
+                <u32>::sse_encode(count, serializer);
+            }
+            crate::api::NodeEventDto::SessionClosed {
+                peer_id,
+                proto,
+                reason,
+                bytes_tx,
+                bytes_rx,
+            } => {
+                <i32>::sse_encode(4, serializer);
+                <String>::sse_encode(peer_id, serializer);
+                <String>::sse_encode(proto, serializer);
+                <String>::sse_encode(reason, serializer);
+                <u64>::sse_encode(bytes_tx, serializer);
+                <u64>::sse_encode(bytes_rx, serializer);
+            }
+            crate::api::NodeEventDto::AddressChanged { addrs } => {
+                <i32>::sse_encode(5, serializer);
+                <Vec<String>>::sse_encode(addrs, serializer);
+            }
+            _ => {
+                unimplemented!("");
+            }
         }
     }
 }

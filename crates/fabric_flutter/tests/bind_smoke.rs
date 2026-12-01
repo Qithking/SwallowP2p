@@ -13,10 +13,15 @@ async fn init_identity_status_smoke() {
     let dir = std::env::temp_dir().join(format!("fabric-bind-smoke-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
-    let info =
-        init_with_ports(Some(dir.to_string_lossy().into_owned()), 0, 0).await.expect("init 冒烟");
+    let info = init_with_ports(Some(dir.to_string_lossy().into_owned()), 0, 0)
+        .await
+        .expect("init 冒烟");
     assert!(!info.peer_id.is_empty(), "PeerId 非空");
-    assert_eq!(info.short_id.len(), 16, "短 id = SHA-256 前 8 字节 hex（16 字符）");
+    assert_eq!(
+        info.short_id.len(),
+        16,
+        "短 id = SHA-256 前 8 字节 hex（16 字符）"
+    );
 
     // 全局单节点读取面：short_id/peer_id/status/peers 与 init 返回一致
     assert_eq!(short_id(), info.short_id);
@@ -31,8 +36,7 @@ async fn init_identity_status_smoke() {
     assert_eq!(status().unwrap().peer_id, info.peer_id);
 
     // 幂等保护：重复 init 必须拒绝（全局单节点红线）
-    let again =
-        init_with_ports(Some(dir.to_string_lossy().into_owned()), 0, 0).await;
+    let again = init_with_ports(Some(dir.to_string_lossy().into_owned()), 0, 0).await;
     assert!(again.is_err(), "重复 init 须报错");
 
     let _ = std::fs::remove_dir_all(&dir);

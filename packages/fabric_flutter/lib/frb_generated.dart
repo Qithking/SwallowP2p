@@ -67,7 +67,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1394483581;
+  int get rustContentHash => -2005637818;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -88,6 +88,8 @@ abstract class RustLibApi extends BaseApi {
   Future<String> crateApiShortId();
 
   Future<StatusDto> crateApiStatus();
+
+  Stream<NodeEventDto> crateApiSubscribeEvents();
 }
 
 class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
@@ -234,10 +236,50 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiStatusConstMeta =>
       const TaskConstMeta(debugName: "status", argNames: []);
 
+  @override
+  Stream<NodeEventDto> crateApiSubscribeEvents() {
+    final sink = RustStreamSink<NodeEventDto>();
+    unawaited(
+      handler.executeNormal(
+        NormalTask(
+          callFfi: (port_) {
+            final serializer = SseSerializer(generalizedFrbRustBinding);
+            sse_encode_StreamSink_node_event_dto_Sse(sink, serializer);
+            pdeCallFfi(
+              generalizedFrbRustBinding,
+              serializer,
+              funcId: 6,
+              port: port_,
+            );
+          },
+          codec: SseCodec(
+            decodeSuccessData: sse_decode_unit,
+            decodeErrorData: sse_decode_AnyhowException,
+          ),
+          constMeta: kCrateApiSubscribeEventsConstMeta,
+          argValues: [sink],
+          apiImpl: this,
+        ),
+      ),
+    );
+    return sink.stream;
+  }
+
+  TaskConstMeta get kCrateApiSubscribeEventsConstMeta =>
+      const TaskConstMeta(debugName: "subscribe_events", argNames: ["sink"]);
+
   @protected
   AnyhowException dco_decode_AnyhowException(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return AnyhowException(raw as String);
+  }
+
+  @protected
+  RustStreamSink<NodeEventDto> dco_decode_StreamSink_node_event_dto_Sse(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    throw UnimplementedError();
   }
 
   @protected
@@ -288,6 +330,42 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<SessionDto> dco_decode_list_session_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_session_dto).toList();
+  }
+
+  @protected
+  NodeEventDto dco_decode_node_event_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    switch (raw[0]) {
+      case 0:
+        return NodeEventDto_PeerConnected(peerId: dco_decode_String(raw[1]));
+      case 1:
+        return NodeEventDto_PeerDisconnected(peerId: dco_decode_String(raw[1]));
+      case 2:
+        return NodeEventDto_StreamInbound(
+          peerId: dco_decode_String(raw[1]),
+          proto: dco_decode_String(raw[2]),
+        );
+      case 3:
+        return NodeEventDto_Violation(
+          peerId: dco_decode_String(raw[1]),
+          kind: dco_decode_String(raw[2]),
+          count: dco_decode_u_32(raw[3]),
+        );
+      case 4:
+        return NodeEventDto_SessionClosed(
+          peerId: dco_decode_String(raw[1]),
+          proto: dco_decode_String(raw[2]),
+          reason: dco_decode_String(raw[3]),
+          bytesTx: dco_decode_u_64(raw[4]),
+          bytesRx: dco_decode_u_64(raw[5]),
+        );
+      case 5:
+        return NodeEventDto_AddressChanged(
+          addrs: dco_decode_list_String(raw[1]),
+        );
+      default:
+        throw Exception("unreachable");
+    }
   }
 
   @protected
@@ -384,6 +462,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  RustStreamSink<NodeEventDto> sse_decode_StreamSink_node_event_dto_Sse(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    throw UnimplementedError('Unreachable ()');
+  }
+
+  @protected
   String sse_decode_String(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_list_prim_u_8_strict(deserializer);
@@ -452,6 +538,52 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       ans_.add(sse_decode_session_dto(deserializer));
     }
     return ans_;
+  }
+
+  @protected
+  NodeEventDto sse_decode_node_event_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var tag_ = sse_decode_i_32(deserializer);
+    switch (tag_) {
+      case 0:
+        var var_peerId = sse_decode_String(deserializer);
+        return NodeEventDto_PeerConnected(peerId: var_peerId);
+      case 1:
+        var var_peerId = sse_decode_String(deserializer);
+        return NodeEventDto_PeerDisconnected(peerId: var_peerId);
+      case 2:
+        var var_peerId = sse_decode_String(deserializer);
+        var var_proto = sse_decode_String(deserializer);
+        return NodeEventDto_StreamInbound(peerId: var_peerId, proto: var_proto);
+      case 3:
+        var var_peerId = sse_decode_String(deserializer);
+        var var_kind = sse_decode_String(deserializer);
+        var var_count = sse_decode_u_32(deserializer);
+        return NodeEventDto_Violation(
+          peerId: var_peerId,
+          kind: var_kind,
+          count: var_count,
+        );
+      case 4:
+        var var_peerId = sse_decode_String(deserializer);
+        var var_proto = sse_decode_String(deserializer);
+        var var_reason = sse_decode_String(deserializer);
+        var var_bytesTx = sse_decode_u_64(deserializer);
+        var var_bytesRx = sse_decode_u_64(deserializer);
+        return NodeEventDto_SessionClosed(
+          peerId: var_peerId,
+          proto: var_proto,
+          reason: var_reason,
+          bytesTx: var_bytesTx,
+          bytesRx: var_bytesRx,
+        );
+      case 5:
+        var var_addrs = sse_decode_list_String(deserializer);
+        return NodeEventDto_AddressChanged(addrs: var_addrs);
+      default:
+        throw UnimplementedError('');
+    }
   }
 
   @protected
@@ -571,6 +703,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_StreamSink_node_event_dto_Sse(
+    RustStreamSink<NodeEventDto> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(
+      self.setupAndSerialize(
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_node_event_dto,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+      ),
+      serializer,
+    );
+  }
+
+  @protected
   void sse_encode_String(String self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_list_prim_u_8_strict(utf8.encoder.convert(self), serializer);
@@ -628,6 +777,48 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_session_dto(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_node_event_dto(NodeEventDto self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    switch (self) {
+      case NodeEventDto_PeerConnected(peerId: final peerId):
+        sse_encode_i_32(0, serializer);
+        sse_encode_String(peerId, serializer);
+      case NodeEventDto_PeerDisconnected(peerId: final peerId):
+        sse_encode_i_32(1, serializer);
+        sse_encode_String(peerId, serializer);
+      case NodeEventDto_StreamInbound(peerId: final peerId, proto: final proto):
+        sse_encode_i_32(2, serializer);
+        sse_encode_String(peerId, serializer);
+        sse_encode_String(proto, serializer);
+      case NodeEventDto_Violation(
+        peerId: final peerId,
+        kind: final kind,
+        count: final count,
+      ):
+        sse_encode_i_32(3, serializer);
+        sse_encode_String(peerId, serializer);
+        sse_encode_String(kind, serializer);
+        sse_encode_u_32(count, serializer);
+      case NodeEventDto_SessionClosed(
+        peerId: final peerId,
+        proto: final proto,
+        reason: final reason,
+        bytesTx: final bytesTx,
+        bytesRx: final bytesRx,
+      ):
+        sse_encode_i_32(4, serializer);
+        sse_encode_String(peerId, serializer);
+        sse_encode_String(proto, serializer);
+        sse_encode_String(reason, serializer);
+        sse_encode_u_64(bytesTx, serializer);
+        sse_encode_u_64(bytesRx, serializer);
+      case NodeEventDto_AddressChanged(addrs: final addrs):
+        sse_encode_i_32(5, serializer);
+        sse_encode_list_String(addrs, serializer);
     }
   }
 

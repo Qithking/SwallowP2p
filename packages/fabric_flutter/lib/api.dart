@@ -6,10 +6,14 @@
 import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
+part 'api.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `node`, `session_dto`, `status_dto`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `from`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventBus`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `init_with_ports`
+// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `new`, `publish`, `subscribe`
 
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
 ///
@@ -18,6 +22,12 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 /// runtime 上下文，FRB async 函数运行在其托管 runtime 上（R2 验证点）。
 Future<InitInfo> init({String? dataDir}) =>
     RustLib.instance.api.crateApiInit(dataDir: dataDir);
+
+/// 事件流（批次②步骤1，AC-6）：订阅全局事件总线，经 FRB 流推给 Dart。
+/// 每次调用独立订阅；lag 时跳过错失消息（Dart 侧订阅后立即拉全量快照兜底，
+/// 触发器原则）；总线关闭（进程退出）才结束转发线程。
+Stream<NodeEventDto> subscribeEvents() =>
+    RustLib.instance.api.crateApiSubscribeEvents();
 
 /// 本机设备代码（SHA-256 前 16 hex；未 init 返回空串）
 Future<String> shortId() => RustLib.instance.api.crateApiShortId();
@@ -61,6 +71,42 @@ class InitInfo {
           shortId == other.shortId &&
           quicPort == other.quicPort &&
           tcpPort == other.tcpPort;
+}
+
+@freezed
+sealed class NodeEventDto with _$NodeEventDto {
+  const NodeEventDto._();
+
+  const factory NodeEventDto.peerConnected({required String peerId}) =
+      NodeEventDto_PeerConnected;
+  const factory NodeEventDto.peerDisconnected({required String peerId}) =
+      NodeEventDto_PeerDisconnected;
+
+  /// 入站子流（协议名即转换器注册名）
+  const factory NodeEventDto.streamInbound({
+    required String peerId,
+    required String proto,
+  }) = NodeEventDto_StreamInbound;
+
+  /// 协议违规（kind=错误段位，count=累计次数）
+  const factory NodeEventDto.violation({
+    required String peerId,
+    required String kind,
+    required int count,
+  }) = NodeEventDto_Violation;
+
+  /// 会话关闭（reason + 双向字节计量完整上抛，FR-SESS-06 审计口径）
+  const factory NodeEventDto.sessionClosed({
+    required String peerId,
+    required String proto,
+    required String reason,
+    required BigInt bytesTx,
+    required BigInt bytesRx,
+  }) = NodeEventDto_SessionClosed;
+
+  /// 本机地址变化
+  const factory NodeEventDto.addressChanged({required List<String> addrs}) =
+      NodeEventDto_AddressChanged;
 }
 
 /// 单对端视图（peers 查询面；usage 四元组批次⑥统计页接入时再补）
