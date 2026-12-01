@@ -1,0 +1,23 @@
+[package]
+name = "fabric_flutter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PeerFabric 基座 FFI 绑定（FR-BIND-01：FRB 注解层，Rust 侧仅依赖 fabric facade）"
+
+[lib]
+# cdylib 供桌面端动态库产物（macOS .dylib / Windows .dll / Linux .so）；lib 供 Rust 冒烟测试
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+# 基座唯一依赖面（FR-BIND-06：禁止触及 fabric-node / fabric-convert 内部）
+fabric = { workspace = true }
+# 绑定层技术选型核查报告 v1.0 口径：锁定 2.13 系列
+flutter_rust_bridge = "=2.13.0"
+tokio = { workspace = true }
+anyhow = { workspace = true }
+
+# FRB 宏展开内部使用 cfg(frb_expand)，消除宏自身的 unexpected_cfgs 警告
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(frb_expand)'] }

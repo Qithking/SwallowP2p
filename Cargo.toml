@@ -5,6 +5,7 @@ members = [
     "crates/fabric-node",
     "crates/fabric",
     "crates/fabric-tun",
+    "crates/fabric_flutter",
     "cli",
 ]
 
