@@ -421,6 +421,31 @@ impl FabricNode {
         self.auth.rate.is_banned(peer)
     }
 
+    // ---------- 口令签发面（批次③绑定层数据源；CLI serve 实例走 IPC 通道） ----------
+
+    /// 签发临时口令（明文仅返回一次；fixed 恒 false——用户自设固定口令属演示断层二，不在此暴露）
+    pub fn token_create(
+        &self,
+        name: &str,
+        ttl_secs: u64,
+    ) -> Result<(crate::auth::TokenRecord, String), String> {
+        self.auth
+            .tokens
+            .lock()
+            .expect("tokens 锁中毒")
+            .create(name, false, ttl_secs, None)
+    }
+
+    /// 口令条目清单（不含哈希与明文）
+    pub fn token_list(&self) -> Vec<crate::auth::TokenRecord> {
+        self.auth.tokens.lock().expect("tokens 锁中毒").list()
+    }
+
+    /// 撤销口令（撤销不存在 id 返回 false；撤销连带 grants 由 save/revoke 内部处理）
+    pub fn token_revoke(&self, id: &str) -> Result<bool, String> {
+        self.auth.tokens.lock().expect("tokens 锁中毒").revoke(id)
+    }
+
     /// 手动触发过期口令连带撤销（grants→allow→verified；断连由运行时快照 tick 执行）。
     /// 返回被撤销的对端 PeerId 列表（PF v1.3 4.6.3 过期连带撤销）。
     pub fn sweep_expired_grants(&self) -> Vec<String> {

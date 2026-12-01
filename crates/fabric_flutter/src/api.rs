@@ -6,10 +6,11 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use fabric::{
     short_id_of, AuthConfig, FabricNode, NodeConfig, NodeEvent, PeerView, Registry, SessionView,
-    SharedState,
+    SharedState, TokenRecord,
 };
 
 /// 全局单节点（一个应用进程一个基座节点，ADR Option A）
@@ -67,6 +68,37 @@ pub struct PeerDto {
     pub sessions: Vec<SessionDto>,
     /// fixed-token / temp-token；None = 未登记授权
     pub grant: Option<String>,
+}
+
+/// 口令条目视图（token_list/temp_token_rotate 数据源；hash/role 不出绑定层——明文只在签发瞬间存在）
+#[derive(Debug, Clone)]
+pub struct TokenDto {
+    pub id: String,
+    pub name: String,
+    /// 固定口令（批次③恒 false：用户自设固定口令属演示断层二，v1 首页仅临时口令）
+    pub fixed: bool,
+    /// 0 = 永久；否则 Unix 秒
+    pub expires_at: u64,
+    pub created_at: u64,
+}
+
+impl From<TokenRecord> for TokenDto {
+    fn from(rec: TokenRecord) -> Self {
+        Self {
+            id: rec.id,
+            name: rec.name,
+            fixed: rec.fixed,
+            expires_at: rec.expires_at,
+            created_at: rec.created_at,
+        }
+    }
+}
+
+/// 临时口令签发结果（明文仅本次响应可见，重签/重启后不可再取）
+#[derive(Debug, Clone)]
+pub struct TokenCreated {
+    pub token: TokenDto,
+    pub plaintext: String,
 }
 
 impl From<&PeerView> for PeerDto {
@@ -317,4 +349,86 @@ pub fn status() -> anyhow::Result<StatusDto> {
 /// 对端连接视图（传输页设备列表数据源）
 pub fn peers() -> anyhow::Result<Vec<PeerDto>> {
     Ok(node()?.peers_snapshot().iter().map(PeerDto::from).collect())
+}
+
+/// 轮换临时口令（批次③步骤1，首页「刷新口令」与启动签发共用）：
+/// 撤销全部旧临时口令 + 签发新口令。已准入设备（allow 登记）不受影响；
+/// 新设备须凭新口令 AUTH。明文仅本次返回（TokenStore 只存 hash）。
+pub fn temp_token_rotate(name: String, expires_secs: u32) -> anyhow::Result<TokenCreated> {
+    let node = node()?;
+    for old in node.token_list().iter().filter(|t| !t.fixed) {
+        node.token_revoke(&old.id).map_err(|e| anyhow::anyhow!(e))?;
+    }
+    let (rec, plain) = node
+        .token_create(&name, expires_secs as u64)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(TokenCreated {
+        token: rec.into(),
+        plaintext: plain,
+    })
+}
+
+/// 口令条目清单（不含哈希与明文）
+pub fn token_list() -> anyhow::Result<Vec<TokenDto>> {
+    Ok(node()?.token_list().into_iter().map(TokenDto::from).collect())
+}
+
+/// 撤销口令（撤销不存在 id 返回 false）
+pub fn token_revoke(id: String) -> anyhow::Result<bool> {
+    node()?.token_revoke(&id).map_err(|e| anyhow::anyhow!(e))
+}
+
+/// 凭对端口令发起 AUTH 连接（批次③步骤2 / spec AC-2）。
+///
+/// 一步式：登记出站凭据（short_id 索引；addr 必须含 /p2p/<完整PeerId> 段，
+/// short_id 无法反推完整身份）→ dial → 等待 AUTH 验证。出站验证由基座
+/// 自动发起（ConnectionEstablished → run_auth_client，凭据按对端短 id 命中才发起）。
+/// 断连事实走事件总线订阅（口令错时对端验证失败快速断连，Connected 可能
+/// 一闪而过，轮询 peer_state 会错过瞬态——auth_flow TC-F-AUTH-02 同口径）。
+/// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 对端不可达/超时。
+/// 成功返回对端完整 PeerId（recents 记录与联调断言用）。
+pub async fn connect(
+    short_id: String,
+    addr: String,
+    token: String,
+    timeout_secs: u32,
+) -> anyhow::Result<String> {
+    let node = node()?;
+    let bus = EVENT_BUS
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
+    let peer = addr
+        .rsplit_once("/p2p/")
+        .map(|(_, pid)| pid.to_string())
+        .filter(|pid| !pid.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("NET-001 对端地址缺少 /p2p/<PeerId> 段: {addr}"))?;
+    node.add_credential(&short_id, &addr, &token, "swallowdesk");
+    node.dial(&addr).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let mut rx = bus.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
+    let mut saw_connected = false;
+    loop {
+        if node.is_verified(&peer) {
+            return Ok(peer);
+        }
+        // 事件驱动断连事实 + 50ms 轮询兜底（Lagged 漏事件时仍能凭超时退出）
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(NodeEvent::PeerConnected(p)) if p.as_str() == peer => saw_connected = true,
+                Ok(NodeEvent::PeerDisconnected(p)) if p.as_str() == peer => anyhow::bail!(
+                    "AUTH-001 口令验证未通过，对端断开了连接（口令错误或凭据失效）"
+                ),
+                _ => {}
+            },
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if tokio::time::Instant::now() >= deadline {
+                    if saw_connected {
+                        anyhow::bail!("NET-001 口令验证等待超时（对端未完成准入）");
+                    }
+                    anyhow::bail!("NET-001 等待对端建连超时（对端离线或地址不可达）");
+                }
+            }
+        }
+    }
 }

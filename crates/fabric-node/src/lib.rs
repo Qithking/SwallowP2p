@@ -16,7 +16,7 @@ pub mod node;
 pub mod runtime;
 pub mod usage;
 
-pub use auth::{short_id_of, GrantStore, TargetEntry, TokenStore};
+pub use auth::{short_id_of, GrantStore, TargetEntry, TokenRecord, TokenStore};
 
 pub use behaviour::protos;
 pub use config::{AuthConfig, AuthSection, FileConfig, GroupConfig, NodeConfig, PeerSection, PrintSection};

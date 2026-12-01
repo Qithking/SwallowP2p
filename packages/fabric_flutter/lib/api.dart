@@ -11,7 +11,7 @@ part 'api.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `node`, `session_dto`, `status_dto`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventBus`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `init_with_ports`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `new`, `publish`, `subscribe`
 
@@ -40,6 +40,45 @@ Future<StatusDto> status() => RustLib.instance.api.crateApiStatus();
 
 /// 对端连接视图（传输页设备列表数据源）
 Future<List<PeerDto>> peers() => RustLib.instance.api.crateApiPeers();
+
+/// 轮换临时口令（批次③步骤1，首页「刷新口令」与启动签发共用）：
+/// 撤销全部旧临时口令 + 签发新口令。已准入设备（allow 登记）不受影响；
+/// 新设备须凭新口令 AUTH。明文仅本次返回（TokenStore 只存 hash）。
+Future<TokenCreated> tempTokenRotate({
+  required String name,
+  required int expiresSecs,
+}) => RustLib.instance.api.crateApiTempTokenRotate(
+  name: name,
+  expiresSecs: expiresSecs,
+);
+
+/// 口令条目清单（不含哈希与明文）
+Future<List<TokenDto>> tokenList() => RustLib.instance.api.crateApiTokenList();
+
+/// 撤销口令（撤销不存在 id 返回 false）
+Future<bool> tokenRevoke({required String id}) =>
+    RustLib.instance.api.crateApiTokenRevoke(id: id);
+
+/// 凭对端口令发起 AUTH 连接（批次③步骤2 / spec AC-2）。
+///
+/// 一步式：登记出站凭据（short_id 索引；addr 必须含 /p2p/<完整PeerId> 段，
+/// short_id 无法反推完整身份）→ dial → 等待 AUTH 验证。出站验证由基座
+/// 自动发起（ConnectionEstablished → run_auth_client，凭据按对端短 id 命中才发起）。
+/// 断连事实走事件总线订阅（口令错时对端验证失败快速断连，Connected 可能
+/// 一闪而过，轮询 peer_state 会错过瞬态——auth_flow TC-F-AUTH-02 同口径）。
+/// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 对端不可达/超时。
+/// 成功返回对端完整 PeerId（recents 记录与联调断言用）。
+Future<String> connect({
+  required String shortId,
+  required String addr,
+  required String token,
+  required int timeoutSecs,
+}) => RustLib.instance.api.crateApiConnect(
+  shortId: shortId,
+  addr: addr,
+  token: token,
+  timeoutSecs: timeoutSecs,
+);
 
 /// init 装配结果（身份面 + 监听端口）
 class InitInfo {
@@ -243,4 +282,63 @@ class StatusDto {
           totalBytesTx == other.totalBytesTx &&
           totalBytesRx == other.totalBytesRx &&
           listenAddrs == other.listenAddrs;
+}
+
+/// 临时口令签发结果（明文仅本次响应可见，重签/重启后不可再取）
+class TokenCreated {
+  final TokenDto token;
+  final String plaintext;
+
+  const TokenCreated({required this.token, required this.plaintext});
+
+  @override
+  int get hashCode => token.hashCode ^ plaintext.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TokenCreated &&
+          runtimeType == other.runtimeType &&
+          token == other.token &&
+          plaintext == other.plaintext;
+}
+
+/// 口令条目视图（token_list/temp_token_rotate 数据源；hash/role 不出绑定层——明文只在签发瞬间存在）
+class TokenDto {
+  final String id;
+  final String name;
+
+  /// 固定口令（批次③恒 false：用户自设固定口令属演示断层二，v1 首页仅临时口令）
+  final bool fixed;
+
+  /// 0 = 永久；否则 Unix 秒
+  final BigInt expiresAt;
+  final BigInt createdAt;
+
+  const TokenDto({
+    required this.id,
+    required this.name,
+    required this.fixed,
+    required this.expiresAt,
+    required this.createdAt,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      fixed.hashCode ^
+      expiresAt.hashCode ^
+      createdAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TokenDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          fixed == other.fixed &&
+          expiresAt == other.expiresAt &&
+          createdAt == other.createdAt;
 }

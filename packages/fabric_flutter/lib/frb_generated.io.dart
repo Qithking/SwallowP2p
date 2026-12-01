@@ -51,6 +51,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<SessionDto> dco_decode_list_session_dto(dynamic raw);
 
   @protected
+  List<TokenDto> dco_decode_list_token_dto(dynamic raw);
+
+  @protected
   NodeEventDto dco_decode_node_event_dto(dynamic raw);
 
   @protected
@@ -64,6 +67,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   StatusDto dco_decode_status_dto(dynamic raw);
+
+  @protected
+  TokenCreated dco_decode_token_created(dynamic raw);
+
+  @protected
+  TokenDto dco_decode_token_dto(dynamic raw);
 
   @protected
   int dco_decode_u_16(dynamic raw);
@@ -110,6 +119,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<SessionDto> sse_decode_list_session_dto(SseDeserializer deserializer);
 
   @protected
+  List<TokenDto> sse_decode_list_token_dto(SseDeserializer deserializer);
+
+  @protected
   NodeEventDto sse_decode_node_event_dto(SseDeserializer deserializer);
 
   @protected
@@ -123,6 +135,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   StatusDto sse_decode_status_dto(SseDeserializer deserializer);
+
+  @protected
+  TokenCreated sse_decode_token_created(SseDeserializer deserializer);
+
+  @protected
+  TokenDto sse_decode_token_dto(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_16(SseDeserializer deserializer);
@@ -182,6 +200,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_token_dto(List<TokenDto> self, SseSerializer serializer);
+
+  @protected
   void sse_encode_node_event_dto(NodeEventDto self, SseSerializer serializer);
 
   @protected
@@ -195,6 +216,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_status_dto(StatusDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_token_created(TokenCreated self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_token_dto(TokenDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_16(int self, SseSerializer serializer);
