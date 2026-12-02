@@ -275,8 +275,9 @@ pub async fn init_with_ports(
         auth: AuthConfig {
             tokens_file: Some(dir.join("tokens.toml")),
         },
-        // mDNS 缺省关（发现开关最小化，与基座口径一致）
-        mdns: false,
+        // mDNS 开启：设备代码 id = 唯一对接凭证、不限局域网（requirement §11 2.7，设计之初原则）；
+        // v1 实现同网段 mDNS 自动发现，跨网段 rendezvous 属后续批次
+        mdns: true,
         ..NodeConfig::default()
     };
 
@@ -378,35 +379,56 @@ pub fn token_revoke(id: String) -> anyhow::Result<bool> {
     node()?.token_revoke(&id).map_err(|e| anyhow::anyhow!(e))
 }
 
-/// 凭对端口令发起 AUTH 连接（批次③步骤2 / spec AC-2）。
+/// 凭设备代码 + 对端口令发起 AUTH 连接（批次③步骤2 / spec AC-2；v1 发现驱动口径）。
 ///
-/// 一步式：登记出站凭据（short_id 索引；addr 必须含 /p2p/<完整PeerId> 段，
-/// short_id 无法反推完整身份）→ dial → 等待 AUTH 验证。出站验证由基座
-/// 自动发起（ConnectionEstablished → run_auth_client，凭据按对端短 id 命中才发起）。
-/// 断连事实走事件总线订阅（口令错时对端验证失败快速断连，Connected 可能
-/// 一闪而过，轮询 peer_state 会错过瞬态——auth_flow TC-F-AUTH-02 同口径）。
-/// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 对端不可达/超时。
-/// 成功返回对端完整 PeerId（recents 记录与联调断言用）。
-pub async fn connect(
-    short_id: String,
-    addr: String,
-    token: String,
-    timeout_secs: u32,
-) -> anyhow::Result<String> {
+/// 一步式：mDNS 发现等待（known_peers 中 short_id 命中即得对端地址；2026-12-01 用户
+/// 决策移除地址输入——设备代码 id 为唯一对接凭证、不限局域网，requirement §11 2.7；
+/// v1 实现同网段 mDNS 发现，跨网段 rendezvous 属后续批次）→ 登记出站凭据（short_id
+/// 索引）→ dial →
+/// 等待 AUTH 验证。出站验证由基座自动发起（ConnectionEstablished → run_auth_client，
+/// 凭据按对端短 id 命中才发起）。断连事实走事件总线订阅（口令错时对端验证失败快速
+/// 断连，Connected 可能一闪而过，轮询 peer_state 会错过瞬态——auth_flow
+/// TC-F-AUTH-02 同口径）。
+/// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 同网段未发现 /
+/// 对端不可达 / 超时。成功返回对端完整 PeerId（recents 记录与联调断言用）。
+pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyhow::Result<String> {
     let node = node()?;
     let bus = EVENT_BUS
         .get()
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
-    let peer = addr
-        .rsplit_once("/p2p/")
-        .map(|(_, pid)| pid.to_string())
-        .filter(|pid| !pid.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("NET-001 对端地址缺少 /p2p/<PeerId> 段: {addr}"))?;
-    node.add_credential(&short_id, &addr, &token, "swallowdesk");
-    node.dial(&addr).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
+
+    // 阶段 1：mDNS 发现等待——known_peers（发现即登记 PeerId→地址）按 short_id 反查。
+    // short_id 是 PeerId 单向哈希无法反推，依赖发现事件回填映射；100ms 轮询至 deadline。
+    let (peer, addr) = tokio::time::timeout_at(deadline, async {
+        loop {
+            for (pid, addrs) in node.known_peers() {
+                if short_id_of(&pid).as_deref() == Some(short_id.as_str()) {
+                    if let Some(a) = addrs.first() {
+                        return (pid, a.clone());
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("NET-001 同网段未发现设备 {short_id}（对端未运行或不在同一网络）")
+    })?;
+
+    // 阶段 2：登记凭据 + 拨号 + 等待 AUTH 验证（deadline 与阶段 1 共享，发现耗时计入总窗）
+    let full_addr = if addr.contains("/p2p/") {
+        addr
+    } else {
+        format!("{addr}/p2p/{peer}")
+    };
+    node.add_credential(&short_id, &full_addr, &token, "swallowdesk");
+    node.dial(&full_addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("NET-001 拨号失败: {e}"))?;
 
     let mut rx = bus.subscribe();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
     let mut saw_connected = false;
     loop {
         if node.is_verified(&peer) {

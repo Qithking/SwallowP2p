@@ -81,7 +81,6 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
 abstract class RustLibApi extends BaseApi {
   Future<String> crateApiConnect({
     required String shortId,
-    required String addr,
     required String token,
     required int timeoutSecs,
   });
@@ -119,7 +118,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @override
   Future<String> crateApiConnect({
     required String shortId,
-    required String addr,
     required String token,
     required int timeoutSecs,
   }) {
@@ -128,7 +126,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(shortId, serializer);
-          sse_encode_String(addr, serializer);
           sse_encode_String(token, serializer);
           sse_encode_u_32(timeoutSecs, serializer);
           pdeCallFfi(
@@ -143,7 +140,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_AnyhowException,
         ),
         constMeta: kCrateApiConnectConstMeta,
-        argValues: [shortId, addr, token, timeoutSecs],
+        argValues: [shortId, token, timeoutSecs],
         apiImpl: this,
       ),
     );
@@ -151,7 +148,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiConnectConstMeta => const TaskConstMeta(
     debugName: "connect",
-    argNames: ["shortId", "addr", "token", "timeoutSecs"],
+    argNames: ["shortId", "token", "timeoutSecs"],
   );
 
   @override

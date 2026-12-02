@@ -70,20 +70,14 @@ fn wire__crate__api__connect_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_short_id = <String>::sse_decode(&mut deserializer);
-            let api_addr = <String>::sse_decode(&mut deserializer);
             let api_token = <String>::sse_decode(&mut deserializer);
             let api_timeout_secs = <u32>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || async move {
-                        let output_ok = crate::api::connect(
-                            api_short_id,
-                            api_addr,
-                            api_token,
-                            api_timeout_secs,
-                        )
-                        .await?;
+                        let output_ok =
+                            crate::api::connect(api_short_id, api_token, api_timeout_secs).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,

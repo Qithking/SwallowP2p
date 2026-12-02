@@ -12,7 +12,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use fabric::{short_id_of, AuthConfig, FabricNode, NodeConfig, Registry, TokenStore};
 
@@ -23,23 +22,8 @@ fn next_base() -> u16 {
     42000 + ((std::process::id() % 64) as u16) * 40
 }
 
-/// 等节点监听就绪并返回可 dial 的 loopback 地址（多网卡下 listen_addrs 顺序不定，
-/// 非环回地址在双实例联调中可能不可达，优先取 /ip4/127.0.0.1/）
-async fn wait_listen(node: &FabricNode, what: &str) -> String {
-    for _ in 0..150 {
-        let addrs = node.state().listen_addrs.clone();
-        if let Some(loopback) = addrs.iter().find(|a| a.contains("/ip4/127.0.0.1/")) {
-            return loopback.clone();
-        }
-        if !addrs.is_empty() {
-            return addrs[0].clone();
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("{what} 监听就绪超时");
-}
-
-/// 独立装配一个对端节点（gate=None → AuthAllowGate 缺省：口令 + allow 准入）
+/// 独立装配一个对端节点（gate=None → AuthAllowGate 缺省：口令 + allow 准入；
+/// mdns=true：v1 设备代码直连依赖 mDNS 双向应答，对端不开则 app 发现不了）
 fn spawn_peer(dir: &Path, quic: u16, tcp: u16) -> Arc<FabricNode> {
     let cfg = NodeConfig {
         quic_port: quic,
@@ -50,7 +34,7 @@ fn spawn_peer(dir: &Path, quic: u16, tcp: u16) -> Arc<FabricNode> {
         auth: AuthConfig {
             tokens_file: Some(dir.join("tokens.toml")),
         },
-        mdns: false,
+        mdns: true,
         ..NodeConfig::default()
     };
     FabricNode::new(cfg, None, Registry::new())
@@ -101,7 +85,7 @@ async fn ac2_token_face_and_connect_three_branches() {
     assert!(api::token_revoke(reissued.token.id.clone()).expect("token_revoke 失败"));
     assert!(!api::token_revoke("no-such-id".to_string()).expect("token_revoke 失败"));
 
-    // ---------- 连接面三分支（批次③步骤2 / spec AC-2） ----------
+    // ---------- 连接面三分支（批次③步骤2 / spec AC-2；v1 发现驱动口径） ----------
     // 对端 P1（对口令）/ P2（错口令分支用）：独立目录独立 tokens，端口错开。
     // 口令先于节点装配签发（auth_flow 范式：AuthState::new 装载同一 tokens 文件）
     std::fs::create_dir_all(root.join("p1")).expect("p1 目录");
@@ -110,19 +94,17 @@ async fn ac2_token_face_and_connect_three_branches() {
     let _p2_token = mint_token(&root.join("p2").join("tokens.toml"), "p2-correct");
     let p1 = spawn_peer(&root.join("p1"), base + 2, base + 3);
     let p2 = spawn_peer(&root.join("p2"), base + 4, base + 5);
-    let p1_addr = format!("{}/p2p/{}", wait_listen(&p1, "P1").await, p1.peer_id());
-    let p2_addr = format!("{}/p2p/{}", wait_listen(&p2, "P2").await, p2.peer_id());
     let p1_short = short_id_of(&p1.peer_id()).expect("P1 short_id");
     let p2_short = short_id_of(&p2.peer_id()).expect("P2 short_id");
 
-    // 分支 1：凭对口令连接 → 成功返回对端完整 PeerId
-    let connected = api::connect(p1_short.clone(), p1_addr.clone(), p1_token.clone(), 10)
+    // 分支 1：凭设备代码 + 对端口令连接（mDNS 发现驱动）→ 成功返回对端完整 PeerId
+    let connected = api::connect(p1_short.clone(), p1_token.clone(), 15)
         .await
         .expect("凭对口令连接应成功");
     assert_eq!(connected, p1.peer_id(), "connect 应返回对端完整 PeerId");
 
     // 分支 2：口令错 → AUTH-001 拒绝（对端验证失败快速断连）
-    let wrong = api::connect(p2_short.clone(), p2_addr, "wrong-token".to_string(), 10)
+    let wrong = api::connect(p2_short.clone(), "wrong-token".to_string(), 15)
         .await
         .expect_err("口令错应失败");
     assert!(
@@ -130,10 +112,10 @@ async fn ac2_token_face_and_connect_three_branches() {
         "口令错应报 AUTH-001 拒绝语义，实际: {wrong}"
     );
 
-    // 分支 3：对端离线 → NET-001 建连超时（P1 shutdown 后地址不可达）
+    // 分支 3：对端离线 → NET-001 建连语义（P1 shutdown 后 dial/等待超时）
     p1.shutdown().await.expect("P1 shutdown 失败");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let offline = api::connect(p1_short, p1_addr, p1_token, 4)
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let offline = api::connect(p1_short, p1_token, 4)
         .await
         .expect_err("对端离线应失败");
     assert!(

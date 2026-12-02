@@ -863,9 +863,10 @@ fn random_hex(n_bytes: usize) -> String {
     hex_str(&buf)
 }
 
-/// 一次性明文口令：32 hex 字符（16 随机字节）
+/// 一次性明文口令：8 hex 字符（4 随机字节；2026-12-01 用户决策由 32 位收窄，
+/// 32bit 熵 + 1h TTL + AUTH-003 限速封禁兜底）
 fn random_token() -> String {
-    random_hex(16)
+    random_hex(4)
 }
 
 /// 随机填充（rand crate 前端；失败回退 /dev/urandom）
@@ -941,6 +942,18 @@ mod tests {
         assert!(store.verify(&plaintext).is_none());
         let store3 = TokenStore::load(&path).unwrap();
         assert!(store3.list().is_empty());
+    }
+
+    /// 临时口令明文 8 位 hex（2026-12-01 用户决策：32 位太长难手输；
+    /// 熵 32bit + 1h TTL + AUTH-003 限速封禁兜底，爆破不可行）
+    #[test]
+    fn random_token_is_8hex() {
+        let t = random_token();
+        assert_eq!(t.len(), 8, "口令明文应为 8 字符");
+        assert!(t.chars().all(|c| c.is_ascii_hexdigit()), "口令明文应为 hex");
+        let mut store = TokenStore::load(&tmp_path("tokens-len.toml")).unwrap();
+        let (_, plaintext) = store.create("长度", false, 3600, None).unwrap();
+        assert_eq!(plaintext.len(), 8, "签发明文应为 8 字符");
     }
 
     #[test]

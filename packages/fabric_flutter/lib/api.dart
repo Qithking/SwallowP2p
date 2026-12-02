@@ -59,23 +59,24 @@ Future<List<TokenDto>> tokenList() => RustLib.instance.api.crateApiTokenList();
 Future<bool> tokenRevoke({required String id}) =>
     RustLib.instance.api.crateApiTokenRevoke(id: id);
 
-/// 凭对端口令发起 AUTH 连接（批次③步骤2 / spec AC-2）。
+/// 凭设备代码 + 对端口令发起 AUTH 连接（批次③步骤2 / spec AC-2；v1 发现驱动口径）。
 ///
-/// 一步式：登记出站凭据（short_id 索引；addr 必须含 /p2p/<完整PeerId> 段，
-/// short_id 无法反推完整身份）→ dial → 等待 AUTH 验证。出站验证由基座
-/// 自动发起（ConnectionEstablished → run_auth_client，凭据按对端短 id 命中才发起）。
-/// 断连事实走事件总线订阅（口令错时对端验证失败快速断连，Connected 可能
-/// 一闪而过，轮询 peer_state 会错过瞬态——auth_flow TC-F-AUTH-02 同口径）。
-/// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 对端不可达/超时。
-/// 成功返回对端完整 PeerId（recents 记录与联调断言用）。
+/// 一步式：mDNS 发现等待（known_peers 中 short_id 命中即得对端地址；2026-12-01 用户
+/// 决策移除地址输入——设备代码 id 为唯一对接凭证、不限局域网，requirement §11 2.7；
+/// v1 实现同网段 mDNS 发现，跨网段 rendezvous 属后续批次）→ 登记出站凭据（short_id
+/// 索引）→ dial →
+/// 等待 AUTH 验证。出站验证由基座自动发起（ConnectionEstablished → run_auth_client，
+/// 凭据按对端短 id 命中才发起）。断连事实走事件总线订阅（口令错时对端验证失败快速
+/// 断连，Connected 可能一闪而过，轮询 peer_state 会错过瞬态——auth_flow
+/// TC-F-AUTH-02 同口径）。
+/// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 同网段未发现 /
+/// 对端不可达 / 超时。成功返回对端完整 PeerId（recents 记录与联调断言用）。
 Future<String> connect({
   required String shortId,
-  required String addr,
   required String token,
   required int timeoutSecs,
 }) => RustLib.instance.api.crateApiConnect(
   shortId: shortId,
-  addr: addr,
   token: token,
   timeoutSecs: timeoutSecs,
 );

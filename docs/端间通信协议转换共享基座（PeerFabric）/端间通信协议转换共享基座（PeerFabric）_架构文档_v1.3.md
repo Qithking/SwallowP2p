@@ -422,7 +422,7 @@ fabric
 ├── discover [--mdns|--rendezvous URL]       # 列出可达对端
 ├── allow add <peer> [--proto tcp --target 127.0.0.1:9090 --usage-ttl 2h --share-ttl 7d]   # 最小 Gate 白名单（双有效期可选，v1.2；未设置 = 不过期）
 ├── allow renew <peer> [--proto tcp --target ...]           # 重置使用有效期墙钟起点（v1.2；条目保留语义下的恢复操作）
-├── token create [--fixed|--ttl 24h] [--name <名称>]        # 签发口令：输出一次性明文（v1.3 补录；--ttl 默认 24h，4.6.3）
+├── token create [--fixed|--ttl 24h] [--name <名称>]        # 签发口令：输出一次性明文（8 位 hex；v1.3 补录；--ttl 默认 24h，4.6.3；明文长度 2026-12-01 用户决策由 32 位收窄）
 ├── token list                               # 口令清单（不回显明文，v1.3 补录）
 ├── token revoke <id>                        # 撤销口令：连带撤销 grants/allow/verified 并断连（v1.3 补录）
 ├── peer add <multiaddr> --id <短id> --token <口令> [--name <名称>]   # 持久目标表 fabric.toml [[peer]]（v1.3 补录）
