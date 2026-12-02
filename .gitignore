@@ -10,3 +10,4 @@
 # Dart/Flutter 产物（packages/fabric_flutter 为库包：不提交 .dart_tool 与 pubspec.lock）
 .dart_tool/
 packages/fabric_flutter/pubspec.lock
+target/

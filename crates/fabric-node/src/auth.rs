@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+use fabric_convert::error::FabricError;
 use fabric_convert::prelude::{
     AllowEntry, AllowFileGate, BudgetVerdict, Frame, FrameKind, Gate, GateDecision,
     SessionIo, StreamRequest,
@@ -601,6 +602,56 @@ impl AuthState {
                 tracing::warn!(peer, err = %e, "allow.toml 撤销落盘失败");
             }
         }
+    }
+
+    /// 设备页绑定面登记（批次④）：peer×proto×target + 双 TTL（秒；0 = 不过期不设置）。
+    /// 与 register_allow（AUTH 验证自动登记）同持久化路径；重复条目语义上视为同一权限，不去重。
+    pub fn allow_add(
+        &self,
+        peer: &str,
+        proto: &str,
+        target: &str,
+        usage_ttl_secs: u64,
+        share_ttl_secs: u64,
+    ) -> Result<(), FabricError> {
+        let mut view = self.allow_view.write().expect("poisoned");
+        view.add(
+            AllowEntry::new(peer, proto)
+                .with_target(target)
+                .with_usage_ttl(usage_ttl_secs)
+                .with_share_ttl(share_ttl_secs),
+        );
+        let p = self.allow_path.as_ref();
+        match p {
+            Some(p) => view.save(p),
+            None => Ok(()),
+        }
+    }
+
+    /// 精确匹配回收（批次④ 设备页：二级行 = 端×proto×target；一级行 peer="*" 同组跨端下线）。
+    /// 返回移除条目数（0 = 无匹配，绑定层转错误提示）；replace_entries 同步清理被移除
+    /// 条目的 usage 首用记录；落盘失败沿用 revoke_allow 口径（运行态已下线，告警不阻断）。
+    pub fn allow_revoke(&self, peer: &str, proto: &str, target: &str) -> usize {
+        let mut view = self.allow_view.write().expect("poisoned");
+        let kept: Vec<AllowEntry> = view
+            .entries()
+            .iter()
+            .filter(|e| {
+                !((peer == "*" || e.peer == peer) && e.proto == proto && e.target == target)
+            })
+            .cloned()
+            .collect();
+        let removed = view.entries().len() - kept.len();
+        if removed == 0 {
+            return 0;
+        }
+        view.replace_entries(kept);
+        if let Some(p) = &self.allow_path {
+            if let Err(e) = view.save(p) {
+                tracing::warn!(peer, err = %e, "allow.toml 回收落盘失败");
+            }
+        }
+        removed
     }
 
     /// 连带撤销（PF 4.6.3）：过期临时口令 + 已被 CLI revoke 删除的口令（stale grants）

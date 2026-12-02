@@ -171,16 +171,24 @@ impl AllowFileGate {
 
     /// 使用有效期续期（PF v1.4 7.4.1）：重置该消费端匹配条目的墙钟起点——清除首用记录，
     /// 该端下次使用重新起算（条目保留语义下的恢复操作）。返回重置的条目数（0 = 无匹配）。
+    /// peer="*" 为通配续期（设备页一级行口径，与 allow_revoke 的同组跨端下线对称）：
+    /// 忽略条目 peer 字段、清除命中条目下全部对端的首用记录（整组墙钟重置）。
     pub fn renew_usage(&self, peer: &str, proto: &str, target: &str) -> usize {
         let mut fu = self.first_used.lock().expect("poisoned");
         let mut n = 0;
         for e in &self.entries {
             if e.usage_ttl.is_some()
-                && (e.peer == "*" || e.peer == peer)
+                && (peer == "*" || e.peer == "*" || e.peer == peer)
                 && (e.proto == "*" || e.proto == proto)
                 && glob_single_star(&e.target, target)
             {
-                fu.remove(&(peer.to_string(), entry_id(e)));
+                let eid = entry_id(e);
+                if peer == "*" {
+                    // 通配续期：首用记录键为真实 peer_id，须清除该条目下所有对端
+                    fu.retain(|(_p, id), _| id != &eid);
+                } else {
+                    fu.remove(&(peer.to_string(), eid));
+                }
                 n += 1;
             }
         }

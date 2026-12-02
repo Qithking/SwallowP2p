@@ -264,6 +264,55 @@ fn register_allow_idempotent_and_revocable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 批次④ 设备页绑定面：allow_add 双 TTL 登记（落盘保真）+ allow_revoke 精确匹配回收
+#[test]
+fn allow_add_double_ttl_persists_and_revoke_exact_removes() {
+    let (dir, cfg) = auth_config("allow-add");
+    let st = AuthState::new(&cfg, &LpPeerId::random()).unwrap();
+    // 双 TTL 登记：usage_ttl=1800s、share_ttl=86400s（share_expires_at 登记时固化落盘）
+    st.allow_add("peerA", "/peercap/tcp/1.0.0", "127.0.0.1:22", 1800, 86400)
+        .expect("allow_add 登记成功");
+    // 显式 0 = 不过期不设置（与 AllowEntry::with_usage_ttl/with_share_ttl 口径一致）
+    st.allow_add("peerB", "/peercap/tcp/1.0.0", "127.0.0.1:22", 0, 0)
+        .expect("allow_add 无 TTL 登记");
+
+    let path = dir.join("allow.toml");
+    let view = AllowFileGate::load(&path).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let a = view.entries().iter().find(|e| e.peer == "peerA").expect("peerA 条目落盘");
+    assert_eq!(a.proto, "/peercap/tcp/1.0.0");
+    assert_eq!(a.target, "127.0.0.1:22");
+    assert_eq!(a.usage_ttl, Some(1800), "使用有效期落盘（秒）");
+    assert_eq!(a.share_ttl, Some(86400), "共享有效期落盘（秒）");
+    assert!(a.share_expires_at.is_some_and(|t| t > now), "共享到期时刻登记时固化");
+    let b = view.entries().iter().find(|e| e.peer == "peerB").expect("peerB 条目落盘");
+    assert!(b.usage_ttl.is_none() && b.share_ttl.is_none(), "0 = 不过期不设置");
+
+    // 精确匹配回收（设备页二级行）：peerA 该条目移除，peerB 保留；返回移除数
+    assert_eq!(st.allow_revoke("peerA", "/peercap/tcp/1.0.0", "127.0.0.1:22"), 1);
+    let view = AllowFileGate::load(&path).unwrap();
+    assert!(view.entries().iter().all(|e| e.peer != "peerA"), "回收后条目下线（落盘）");
+    assert!(view.entries().iter().any(|e| e.peer == "peerB"), "其它条目不受影响");
+
+    // 通配整体回收（设备页一级行 = 同 proto×target 跨对端下线）：peer="*" 跨端匹配
+    assert_eq!(st.allow_revoke("*", "/peercap/tcp/1.0.0", "127.0.0.1:22"), 1);
+    let view = AllowFileGate::load(&path).unwrap();
+    assert!(
+        !view
+            .entries()
+            .iter()
+            .any(|e| e.proto == "/peercap/tcp/1.0.0" && e.target == "127.0.0.1:22"),
+        "通配回收移除同组全部条目"
+    );
+
+    // 无匹配 = 0（绑定层转错误提示）
+    assert_eq!(st.allow_revoke("ghost", "*", "*"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// own_short_id 与自身 PeerId 派生一致（短 id 即防冒充比对键）
 #[test]
 fn own_short_id_derives_from_peer() {

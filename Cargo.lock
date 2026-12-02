@@ -1243,7 +1243,9 @@ dependencies = [
  "anyhow",
  "fabric",
  "flutter_rust_bridge",
+ "serde",
  "tokio",
+ "toml",
 ]
 
 [[package]]

@@ -134,3 +134,24 @@ fn ssh_reserved_target_is_literal_only() {
         "通配条目不授权回环外地址（既有口径）"
     );
 }
+
+/// Given 同组多条目多对端首用记录 → When 通配续期（peer="*"，设备页一级行口径，
+/// 与 allow_revoke 的"peer=* 同组跨端下线"对称）→ Then 全部对端的首用墙钟重置
+/// （再 admit 同对端按新首用放行，而非按旧起点判过期拒绝）。
+#[test]
+fn renew_usage_wildcard_peer_resets_all_peers_wall_clock() {
+    let g = AllowFileGate::from_entries(vec![
+        AllowEntry::new("peerA", "tcp").with_target("127.0.0.1:22").with_usage_ttl(60),
+        AllowEntry::new("peerB", "tcp").with_target("127.0.0.1:22").with_usage_ttl(60),
+    ]);
+    let req_a = StreamRequest::op(PeerId::new("peerA"), "tcp", "open", "127.0.0.1:22");
+    let req_b = StreamRequest::op(PeerId::new("peerB"), "tcp", "open", "127.0.0.1:22");
+    // 两个对端分别在 t=100 记录首用起点
+    assert!(matches!(g.admit_at(&req_a, 100), GateDecision::Allow));
+    assert!(matches!(g.admit_at(&req_b, 100), GateDecision::Allow));
+    // 通配续期：同组两条目均重置（返回重置条目数）
+    assert_eq!(g.renew_usage("*", "tcp", "127.0.0.1:22"), 2, "同组两条目都应被重置");
+    // t=200：若墙钟未重置，t0=100 + ttl=60 <= 200 应判过期；重置成功则按新首用放行
+    assert!(matches!(g.admit_at(&req_a, 200), GateDecision::Allow), "PeerA 墙钟应被通配续期重置");
+    assert!(matches!(g.admit_at(&req_b, 200), GateDecision::Allow), "PeerB 墙钟应被通配续期重置");
+}

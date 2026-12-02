@@ -9,11 +9,11 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `node`, `session_dto`, `status_dto`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventBus`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `init_with_ports`
-// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `new`, `publish`, `subscribe`
+// These functions are ignored because they are not marked as `pub`: `ensure_member_conn`, `group_peers_load_from`, `group_peers_load`, `group_peers_save`, `member_snapshot`, `min_opt`, `node`, `quad_dto`, `session_dto`, `short_of`, `src_used_of`, `status_dto`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventBus`, `GroupPeerFile`, `GroupPeerRec`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `grants_tree`, `group_entries_dto`, `group_members_dto`, `init_with_ports`, `out_stats_tree`, `peer_id_of_addr`, `shares_tree`, `use_stats_tree`
+// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `new`, `publish`, `subscribe`
 
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
 ///
@@ -80,6 +80,330 @@ Future<String> connect({
   token: token,
   timeoutSecs: timeoutSecs,
 );
+
+/// 源端树（设备页「我的设备」tab）：allow.toml 重读后映射（CLI 直写文件即时可见）
+Future<List<ShareDto>> allowEntries() =>
+    RustLib.instance.api.crateApiAllowEntries();
+
+/// 消费端树（设备页「连接设备」tab）：快照 out 方向对端 + 本端消费记账视图
+Future<List<GrantDto>> grants() => RustLib.instance.api.crateApiGrants();
+
+/// 添加权限：peer×proto×target + 双 TTL（秒；0 = 不过期不设置），与 CLI allow add 同落盘路径
+Future<void> allowAdd({
+  required String peerId,
+  required String proto,
+  required String target,
+  required BigInt usageTtlSecs,
+  required BigInt shareTtlSecs,
+}) => RustLib.instance.api.crateApiAllowAdd(
+  peerId: peerId,
+  proto: proto,
+  target: target,
+  usageTtlSecs: usageTtlSecs,
+  shareTtlSecs: shareTtlSecs,
+);
+
+/// 续期：重置该消费端匹配条目的使用墙钟（0 命中 = 无匹配条目）
+Future<void> allowRenew({
+  required String peerId,
+  required String proto,
+  required String target,
+}) => RustLib.instance.api.crateApiAllowRenew(
+  peerId: peerId,
+  proto: proto,
+  target: target,
+);
+
+/// 回收：精确匹配移除；peer_id="*" 时同组跨端下线（设备页一级行回收）
+Future<void> allowRevoke({
+  required String peerId,
+  required String proto,
+  required String target,
+}) => RustLib.instance.api.crateApiAllowRevoke(
+  peerId: peerId,
+  proto: proto,
+  target: target,
+);
+
+/// 源端统计视图（统计页「我的统计」AC-5）：我开通出去的权限被用量
+Future<List<OutStatDto>> usageOutStats() =>
+    RustLib.instance.api.crateApiUsageOutStats();
+
+/// 消费端统计视图（统计页「使用统计」AC-5）：我使用别人的用量（按设备聚合）
+Future<List<UseStatDto>> usageUseStats() =>
+    RustLib.instance.api.crateApiUsageUseStats();
+
+/// 单对端双向用量汇总（源端视角 as_source / 消费端视角 as_consumer，四元组×2）
+Future<PeerUsageDto> usagePeerSummary({required String peerId}) =>
+    RustLib.instance.api.crateApiUsagePeerSummary(peerId: peerId);
+
+/// 「创建分组」判定：组口令记录存在（cli issue_group_token 同口径）
+Future<bool> groupCreated() => RustLib.instance.api.crateApiGroupCreated();
+
+/// 创建分组（签发组口令，明文一次性；已创建报错——轮换走 group_rotate）
+Future<TokenCreated> groupCreate() =>
+    RustLib.instance.api.crateApiGroupCreate();
+
+/// 组口令轮换（管理员；新明文一次性；基座断开全部成员连接并复位组认证态，4.7.2）
+Future<TokenCreated> groupRotate() =>
+    RustLib.instance.api.crateApiGroupRotate();
+
+/// 我的组视图（G 面权威视图；未创建组 = 仅管理员首条 + 空池，UI 以 group_created 决定展示）
+Future<GroupViewDto> groupMyView() =>
+    RustLib.instance.api.crateApiGroupMyView();
+
+/// 入组（成员）：addr 须含 /p2p/ 段 → 凭据登记 + group_peers.toml 落盘（幂等 upsert）
+/// → dial → AUTH（通过即自动入组 4.7.3）→ 快照返回（组 id = G 短 id）
+/// 入组（成员面）：凭组口令 + G 地址 → AUTH 通过自动入组（4.7.3）→ 快照。
+/// addr 为空走发现驱动（connect 阶段1 同款：组短 id 反查 known_peers，UI 凭组 id 入组）；
+/// 显式地址直拨（双实例联调）。成功后条目落盘 group_peers.toml（重启重连）。
+Future<GroupViewDto> groupJoin({
+  required String groupId,
+  required String addr,
+  required String token,
+  required int timeoutSecs,
+}) => RustLib.instance.api.crateApiGroupJoin(
+  groupId: groupId,
+  addr: addr,
+  token: token,
+  timeoutSecs: timeoutSecs,
+);
+
+/// 加入的组视图清单：每条目惰性重连后实时拉快照（G 不可达 → None，R4 不造数据）
+Future<List<(String, GroupViewDto?)>> groupJoinedViews() =>
+    RustLib.instance.api.crateApiGroupJoinedViews();
+
+/// 组池登记（自己的组 = G 本机权威动作；加入的组 = 成员面 group_register 自报 owner）。
+/// 双 TTL 秒（0 = 不过期，7.4 口径）；同 owner×proto×target 幂等覆盖（revision 递增）
+Future<BigInt> groupGrant({
+  required String groupId,
+  required String proto,
+  required String target,
+  required BigInt usageTtlSecs,
+  required BigInt shareTtlSecs,
+}) => RustLib.instance.api.crateApiGroupGrant(
+  groupId: groupId,
+  proto: proto,
+  target: target,
+  usageTtlSecs: usageTtlSecs,
+  shareTtlSecs: shareTtlSecs,
+);
+
+/// 组池撤销（自己的组 = G 本机动作；加入的组 = 成员面 group_revoke；条目不存在返回 None）
+Future<BigInt?> groupRevoke({
+  required String groupId,
+  required String proto,
+  required String target,
+}) => RustLib.instance.api.crateApiGroupRevoke(
+  groupId: groupId,
+  proto: proto,
+  target: target,
+);
+
+/// 退出分组（成员面；管理员不可退出——基座 Leave 对 G 自身拒绝）。
+/// 成功后删除本地条目（重启不再恢复该组）
+Future<BigInt> groupLeave({required String groupId}) =>
+    RustLib.instance.api.crateApiGroupLeave(groupId: groupId);
+
+/// 移除成员（管理员，自己的组；条目整批回收 + 断开其连接，4.7.4）
+Future<BigInt?> groupRemoveMember({
+  required String groupId,
+  required String targetShortId,
+}) => RustLib.instance.api.crateApiGroupRemoveMember(
+  groupId: groupId,
+  targetShortId: targetShortId,
+);
+
+/// 消费端子行：按 proto 聚合的本端用量（跨 target 求和）
+class GrantChildDto {
+  final String proto;
+
+  /// 本端使用该端资源的次数
+  final BigInt used;
+
+  /// 最近一次使用（Unix 秒）
+  final BigInt lastAt;
+
+  const GrantChildDto({
+    required this.proto,
+    required this.used,
+    required this.lastAt,
+  });
+
+  @override
+  int get hashCode => proto.hashCode ^ used.hashCode ^ lastAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GrantChildDto &&
+          runtimeType == other.runtimeType &&
+          proto == other.proto &&
+          used == other.used &&
+          lastAt == other.lastAt;
+}
+
+/// 设备页消费端树节点：我连接的设备 → 该端资源在本端的记账事实
+class GrantDto {
+  final String peerId;
+  final String shortId;
+
+  /// fixed-token / temp-token；None = 未登记授权
+  final String? grant;
+  final List<GrantChildDto> children;
+
+  const GrantDto({
+    required this.peerId,
+    required this.shortId,
+    this.grant,
+    required this.children,
+  });
+
+  @override
+  int get hashCode =>
+      peerId.hashCode ^ shortId.hashCode ^ grant.hashCode ^ children.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GrantDto &&
+          runtimeType == other.runtimeType &&
+          peerId == other.peerId &&
+          shortId == other.shortId &&
+          grant == other.grant &&
+          children == other.children;
+}
+
+/// 组权限池条目视图（owner×proto×target×双有效期）
+class GroupEntryDto {
+  /// 登记方完整 PeerId（== 本端 peer_id 即「我共享的」）
+  final String owner;
+
+  /// 登记方短 id（展示）
+  final String ownerShort;
+  final String proto;
+  final String target;
+
+  /// 使用有效期秒（0 = 不过期，7.4 口径）
+  final BigInt usageTtlSecs;
+
+  /// 共享有效期秒（0 = 不过期）
+  final BigInt shareTtlSecs;
+
+  /// 登记时间（Unix 秒）
+  final BigInt registeredAt;
+
+  /// 共享到期 Unix 秒（0 = 不过期，GroupEntry 原口径）
+  final BigInt shareExpiresAt;
+
+  const GroupEntryDto({
+    required this.owner,
+    required this.ownerShort,
+    required this.proto,
+    required this.target,
+    required this.usageTtlSecs,
+    required this.shareTtlSecs,
+    required this.registeredAt,
+    required this.shareExpiresAt,
+  });
+
+  @override
+  int get hashCode =>
+      owner.hashCode ^
+      ownerShort.hashCode ^
+      proto.hashCode ^
+      target.hashCode ^
+      usageTtlSecs.hashCode ^
+      shareTtlSecs.hashCode ^
+      registeredAt.hashCode ^
+      shareExpiresAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GroupEntryDto &&
+          runtimeType == other.runtimeType &&
+          owner == other.owner &&
+          ownerShort == other.ownerShort &&
+          proto == other.proto &&
+          target == other.target &&
+          usageTtlSecs == other.usageTtlSecs &&
+          shareTtlSecs == other.shareTtlSecs &&
+          registeredAt == other.registeredAt &&
+          shareExpiresAt == other.shareExpiresAt;
+}
+
+/// 组成员视图（成员表条目；基座无名字概念，展示层用短 id）
+class GroupMemberDto {
+  final String peerId;
+  final String shortId;
+
+  /// admin / member
+  final String role;
+
+  /// 加入时间（Unix 秒）
+  final BigInt joinedAt;
+
+  const GroupMemberDto({
+    required this.peerId,
+    required this.shortId,
+    required this.role,
+    required this.joinedAt,
+  });
+
+  @override
+  int get hashCode =>
+      peerId.hashCode ^ shortId.hashCode ^ role.hashCode ^ joinedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GroupMemberDto &&
+          runtimeType == other.runtimeType &&
+          peerId == other.peerId &&
+          shortId == other.shortId &&
+          role == other.role &&
+          joinedAt == other.joinedAt;
+}
+
+/// 组视图（G 面权威视图 / 成员面快照统一形态；组名基座无承载，展示层用组 id）
+class GroupViewDto {
+  /// 组 id = G 节点短 id
+  final String id;
+
+  /// 本端在组内角色：admin / member
+  final String role;
+  final BigInt revision;
+  final List<GroupMemberDto> members;
+  final List<GroupEntryDto> entries;
+
+  const GroupViewDto({
+    required this.id,
+    required this.role,
+    required this.revision,
+    required this.members,
+    required this.entries,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      role.hashCode ^
+      revision.hashCode ^
+      members.hashCode ^
+      entries.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GroupViewDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          role == other.role &&
+          revision == other.revision &&
+          members == other.members &&
+          entries == other.entries;
+}
 
 /// init 装配结果（身份面 + 监听端口）
 class InitInfo {
@@ -149,6 +473,54 @@ sealed class NodeEventDto with _$NodeEventDto {
       NodeEventDto_AddressChanged;
 }
 
+/// 源端统计——单权限（proto 聚合）行（「我的统计」占比表 + 谁在使用明细卡）
+class OutStatDto {
+  final String proto;
+
+  /// 使用设备数（distinct consumer）
+  final int peers;
+  final BigInt count;
+  final BigInt bytes;
+  final BigInt secs;
+  final BigInt lastAt;
+
+  /// 谁在使用明细（consumer 维度四元组）
+  final List<UsageUserDto> users;
+
+  const OutStatDto({
+    required this.proto,
+    required this.peers,
+    required this.count,
+    required this.bytes,
+    required this.secs,
+    required this.lastAt,
+    required this.users,
+  });
+
+  @override
+  int get hashCode =>
+      proto.hashCode ^
+      peers.hashCode ^
+      count.hashCode ^
+      bytes.hashCode ^
+      secs.hashCode ^
+      lastAt.hashCode ^
+      users.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is OutStatDto &&
+          runtimeType == other.runtimeType &&
+          proto == other.proto &&
+          peers == other.peers &&
+          count == other.count &&
+          bytes == other.bytes &&
+          secs == other.secs &&
+          lastAt == other.lastAt &&
+          users == other.users;
+}
+
 /// 单对端视图（peers 查询面；usage 四元组批次⑥统计页接入时再补）
 class PeerDto {
   final String shortId;
@@ -193,6 +565,28 @@ class PeerDto {
           grant == other.grant;
 }
 
+/// 单对端双向用量汇总（usage_peer_summary）
+class PeerUsageDto {
+  /// 源端视角：本机开放给该端的资源被用量
+  final UsageQuadDto asSource;
+
+  /// 消费端视角：本机使用该端资源的用量
+  final UsageQuadDto asConsumer;
+
+  const PeerUsageDto({required this.asSource, required this.asConsumer});
+
+  @override
+  int get hashCode => asSource.hashCode ^ asConsumer.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PeerUsageDto &&
+          runtimeType == other.runtimeType &&
+          asSource == other.asSource &&
+          asConsumer == other.asConsumer;
+}
+
 /// 单会话视图（PeerView.sessions 元）
 class SessionDto {
   final String proto;
@@ -229,6 +623,76 @@ class SessionDto {
           viaRelay == other.viaRelay &&
           bytesTx == other.bytesTx &&
           bytesRx == other.bytesRx;
+}
+
+/// 源端子行：一个对端在我方 (proto, target) 共享上的一条授权
+class ShareChildDto {
+  /// 完整 PeerId（续期/回收动作参数）
+  final String peerId;
+
+  /// 设备代码（快照解析；离线对端回退 sha 派生）
+  final String shortId;
+
+  /// 使用有效期（秒，自首用起）；None = 未设置（剩余倒计时为运行态，不暴露）
+  final BigInt? usageTtl;
+
+  /// 该端对我方资源的累计使用次数（peer_summary as_source，按端聚合口径）
+  final BigInt used;
+
+  const ShareChildDto({
+    required this.peerId,
+    required this.shortId,
+    this.usageTtl,
+    required this.used,
+  });
+
+  @override
+  int get hashCode =>
+      peerId.hashCode ^ shortId.hashCode ^ usageTtl.hashCode ^ used.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ShareChildDto &&
+          runtimeType == other.runtimeType &&
+          peerId == other.peerId &&
+          shortId == other.shortId &&
+          usageTtl == other.usageTtl &&
+          used == other.used;
+}
+
+/// 设备页源端树节点：proto×target 分组 + 每对端子行（AllowEntry 双 TTL 直传，剩余由展示层换算）
+class ShareDto {
+  final String proto;
+  final String target;
+
+  /// 共享到期 Unix 秒；None = 不过期（组内取最早非空，保守展示）
+  final BigInt? shareExpiresAt;
+  final List<ShareChildDto> children;
+
+  const ShareDto({
+    required this.proto,
+    required this.target,
+    this.shareExpiresAt,
+    required this.children,
+  });
+
+  @override
+  int get hashCode =>
+      proto.hashCode ^
+      target.hashCode ^
+      shareExpiresAt.hashCode ^
+      children.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ShareDto &&
+          runtimeType == other.runtimeType &&
+          proto == other.proto &&
+          target == other.target &&
+          shareExpiresAt == other.shareExpiresAt &&
+          children == other.children;
 }
 
 /// 运行态快照（对应基座 status --json；计数窄化为 u32/u64 保跨端一致）
@@ -342,4 +806,159 @@ class TokenDto {
           fixed == other.fixed &&
           expiresAt == other.expiresAt &&
           createdAt == other.createdAt;
+}
+
+/// 四元组（FR-STAT-03 最小集：次数/字节/时长/最近一次）
+class UsageQuadDto {
+  final BigInt count;
+  final BigInt bytes;
+
+  /// 累计时长（秒）
+  final BigInt secs;
+
+  /// 最近一次使用（Unix 秒）
+  final BigInt lastAt;
+
+  const UsageQuadDto({
+    required this.count,
+    required this.bytes,
+    required this.secs,
+    required this.lastAt,
+  });
+
+  @override
+  int get hashCode =>
+      count.hashCode ^ bytes.hashCode ^ secs.hashCode ^ lastAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UsageQuadDto &&
+          runtimeType == other.runtimeType &&
+          count == other.count &&
+          bytes == other.bytes &&
+          secs == other.secs &&
+          lastAt == other.lastAt;
+}
+
+/// 源端明细行：一个消费端在该权限上的用量
+class UsageUserDto {
+  final String peerId;
+  final String shortId;
+  final BigInt count;
+  final BigInt bytes;
+  final BigInt secs;
+  final BigInt lastAt;
+
+  const UsageUserDto({
+    required this.peerId,
+    required this.shortId,
+    required this.count,
+    required this.bytes,
+    required this.secs,
+    required this.lastAt,
+  });
+
+  @override
+  int get hashCode =>
+      peerId.hashCode ^
+      shortId.hashCode ^
+      count.hashCode ^
+      bytes.hashCode ^
+      secs.hashCode ^
+      lastAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UsageUserDto &&
+          runtimeType == other.runtimeType &&
+          peerId == other.peerId &&
+          shortId == other.shortId &&
+          count == other.count &&
+          bytes == other.bytes &&
+          secs == other.secs &&
+          lastAt == other.lastAt;
+}
+
+/// 消费端行：本端使用某权限的用量
+class UseRowDto {
+  final String proto;
+  final BigInt count;
+  final BigInt bytes;
+  final BigInt secs;
+  final BigInt lastAt;
+
+  const UseRowDto({
+    required this.proto,
+    required this.count,
+    required this.bytes,
+    required this.secs,
+    required this.lastAt,
+  });
+
+  @override
+  int get hashCode =>
+      proto.hashCode ^
+      count.hashCode ^
+      bytes.hashCode ^
+      secs.hashCode ^
+      lastAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UseRowDto &&
+          runtimeType == other.runtimeType &&
+          proto == other.proto &&
+          count == other.count &&
+          bytes == other.bytes &&
+          secs == other.secs &&
+          lastAt == other.lastAt;
+}
+
+/// 消费端统计——单设备（owner 聚合）卡（「使用统计」按设备聚合）
+class UseStatDto {
+  final String peerId;
+  final String shortId;
+  final BigInt count;
+  final BigInt bytes;
+  final BigInt secs;
+  final BigInt lastAt;
+
+  /// 按权限（proto 聚合）行
+  final List<UseRowDto> rows;
+
+  const UseStatDto({
+    required this.peerId,
+    required this.shortId,
+    required this.count,
+    required this.bytes,
+    required this.secs,
+    required this.lastAt,
+    required this.rows,
+  });
+
+  @override
+  int get hashCode =>
+      peerId.hashCode ^
+      shortId.hashCode ^
+      count.hashCode ^
+      bytes.hashCode ^
+      secs.hashCode ^
+      lastAt.hashCode ^
+      rows.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UseStatDto &&
+          runtimeType == other.runtimeType &&
+          peerId == other.peerId &&
+          shortId == other.shortId &&
+          count == other.count &&
+          bytes == other.bytes &&
+          secs == other.secs &&
+          lastAt == other.lastAt &&
+          rows == other.rows;
 }

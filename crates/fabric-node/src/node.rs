@@ -452,6 +452,30 @@ impl FabricNode {
         self.auth.sweep_expired()
     }
 
+    /// 组口令是否已签发（token 表存在 role 记录；「创建分组」判定，cli issue_group_token 同口径）
+    pub fn group_created(&self) -> bool {
+        self.auth
+            .tokens
+            .lock()
+            .expect("poisoned")
+            .list()
+            .iter()
+            .any(|t| t.role.is_some())
+    }
+
+    /// 签发共享组口令（固定 id "group"，与 group_rotate 重签同口径；明文一次性返回）。
+    /// 已签发报错——重复轮换走 group_rotate（PF v1.4 4.7.1/4.7.2）。
+    pub fn group_token_issue(&self) -> Result<(crate::auth::TokenRecord, String), String> {
+        if self.group_created() {
+            return Err("组口令已存在；如需轮换用 group_rotate（4.7.2）".into());
+        }
+        self.auth
+            .tokens
+            .lock()
+            .expect("poisoned")
+            .create_group("group", crate::group::GroupRole::Member, true, 0, Some("group".into()))
+    }
+
     /// 组权限池权威视图（G 侧；revision + 成员表 + 池条目，集成测试 / 后续 CLI pool/members 数据源）
     pub fn group_view(&self) -> (u64, Vec<GroupMember>, Vec<GroupEntry>) {
         self.group.snapshot()
@@ -678,6 +702,40 @@ impl FabricNode {
     /// allow renew（PF v1.4 7.4.1 使用有效期续期）：重置该消费端匹配条目的墙钟起点
     pub fn allow_renew(&self, peer: &str, proto: &str, target: &str) -> usize {
         self.auth.allow_renew(peer, proto, target)
+    }
+
+    /// allow 条目快照（批次④ 设备页源端树）：读前先重读 allow.toml，
+    /// 使 CLI 直写文件的下位变更即时可见（CLI 直写文件后 serve reload 同口径）。
+    pub fn allow_entries(&self) -> Vec<AllowEntry> {
+        self.auth.reload_allow();
+        self.auth.allow_view.read().expect("poisoned").entries().to_vec()
+    }
+
+    /// allow 登记（批次④ 设备页添加权限）：peer×proto×target + 双 TTL（秒；0 = 不过期）
+    pub fn allow_add(
+        &self,
+        peer: &str,
+        proto: &str,
+        target: &str,
+        usage_ttl_secs: u64,
+        share_ttl_secs: u64,
+    ) -> Result<(), FabricError> {
+        self.auth.allow_add(peer, proto, target, usage_ttl_secs, share_ttl_secs)
+    }
+
+    /// allow 回收（批次④ 设备页续期/回收）：精确匹配移除；peer="*" 同组跨端下线；0 = 无匹配
+    pub fn allow_revoke(&self, peer: &str, proto: &str, target: &str) -> usize {
+        self.auth.allow_revoke(peer, proto, target)
+    }
+
+    /// usage 双视图（批次④ 消费端树 / 批次⑥ 统计页共用）：返回 (源端, 消费端) 聚合行
+    pub fn usage_views(&self) -> (Vec<GroupUsageAgg>, Vec<GroupUsageAgg>) {
+        self.usage.views()
+    }
+
+    /// 单对端双向用量汇总（批次⑥ 统计页；FR-STAT-04 PeerUsageSummary 四元组×2）
+    pub fn usage_peer_summary(&self, peer: &str) -> crate::usage::PeerUsageSummary {
+        self.usage.peer_summary(peer)
     }
 
     pub(crate) fn sessions_active(&self) -> usize {

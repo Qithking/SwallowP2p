@@ -1,5 +1,7 @@
 # 发布构建（tag 触发；产物命名与 release.sh download_latest 资产口径一致）
-# 资产：fabric-{tag}-{triple}.zip（三平台）+ fabric-{tag}-{triple}.exe（Windows 裸二进制）
+# 资产：CLI = fabric-{tag}-{triple}.zip（三平台）+ fabric-{tag}-{triple}.exe（Windows 裸二进制）
+#       绑定包动态库 = fabric-bind-{tag}-{triple}.zip（桌面三端 .dylib/.so/.dll，FR-BIND-02 桌面段；
+#       文件名被 fabric-*.zip glob 覆盖，上传/Release 步骤无需单独列举）
 # Release 描述：自动列出上一 tag → 本次 tag 的提交清单（hash + 说明，release-notes.md 注入）
 # 口径说明：Windows 用 mingw-w64 构建 x86_64-pc-windows-gnu（与本地交叉矩阵一致；
 # msvc 的 ml64.exe 为微软专有工具，Linux runner 无法提供）
@@ -65,11 +67,15 @@ jobs:
         run: |
           for target in ${{ matrix.targets }}; do
             cargo build --release --bin fabric --target "$target"
+            # 绑定包动态库与 CLI 同 target 构建（FR-BIND-02 桌面段）
+            cargo build --release -p fabric_flutter --target "$target"
           done
 
       - name: 构建（Windows）
         if: runner.os == 'Windows'
-        run: cargo build --release --bin fabric --target x86_64-pc-windows-gnu
+        run: |
+          cargo build --release --bin fabric --target x86_64-pc-windows-gnu
+          cargo build --release -p fabric_flutter --target x86_64-pc-windows-gnu
 
       - name: 打包（macOS / Linux → zip）
         if: runner.os != 'Windows'
@@ -79,6 +85,10 @@ jobs:
             cp "target/${target}/release/fabric" "fabric-${TAG}-${target}"
             zip -j "fabric-${TAG}-${target}.zip" "fabric-${TAG}-${target}"
             rm "fabric-${TAG}-${target}"
+            # 绑定包动态库独立资产（macOS=.dylib Linux=.so；fabric-bind- 前缀不混 CLI 资产口径）
+            LIB=libfabric_flutter.dylib
+            [ -f "target/${target}/release/${LIB}" ] || LIB=libfabric_flutter.so
+            zip -j "fabric-bind-${TAG}-${target}.zip" "target/${target}/release/${LIB}"
           done
 
       - name: 打包（Windows → 裸 exe）
@@ -86,6 +96,8 @@ jobs:
         run: |
           $tag = '${{ github.ref_name }}'
           Copy-Item 'target\x86_64-pc-windows-gnu\release\fabric.exe' "fabric-${tag}-x86_64-pc-windows-gnu.exe"
+          # 绑定包动态库独立资产（fabric-bind- 前缀不混 CLI 资产口径）
+          Compress-Archive -Path 'target\x86_64-pc-windows-gnu\release\fabric_flutter.dll' -DestinationPath "fabric-bind-${tag}-x86_64-pc-windows-gnu.zip"
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4

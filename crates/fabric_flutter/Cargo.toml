@@ -17,6 +17,9 @@ fabric = { workspace = true }
 flutter_rust_bridge = "=2.13.0"
 tokio = { workspace = true }
 anyhow = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+# 加入的组条目持久化（group_peers.toml，[[peer]] 同 fabric.toml 格式）
+toml = { workspace = true }
 
 # FRB 宏展开内部使用 cfg(frb_expand)，消除宏自身的 unexpected_cfgs 警告
 [lints.rust]

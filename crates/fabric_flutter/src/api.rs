@@ -9,7 +9,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fabric::{
-    short_id_of, AuthConfig, FabricNode, NodeConfig, NodeEvent, PeerView, Registry, SessionView,
+    short_id_of, AllowEntry, AuthConfig, FabricNode, GroupConfig, GroupEntry, GroupMember,
+    GroupRole, GroupUsageAgg, NodeConfig, NodeEvent, PeerSection, PeerView, Registry, SessionView,
     SharedState, TokenRecord,
 };
 
@@ -19,6 +20,8 @@ static NODE: OnceLock<Arc<FabricNode>> = OnceLock::new();
 static SHORT_ID: OnceLock<String> = OnceLock::new();
 /// 全局事件总线（init 装配；subscribe_events 与未来多消费者共用）
 static EVENT_BUS: OnceLock<EventBus> = OnceLock::new();
+/// data_dir 保存点（init 记录；group_peers.toml 等绑定层自管文件的父目录）
+static FABRIC_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// init 装配结果（身份面 + 监听端口）
 #[derive(Clone)]
@@ -275,11 +278,24 @@ pub async fn init_with_ports(
         auth: AuthConfig {
             tokens_file: Some(dir.join("tokens.toml")),
         },
+        // 组角色恒开（批次⑤ AC-4）：桌面节点 = 应用内常驻节点，天然承载组管理员
+        // （空池仅管理员首条；组口令记录存在 = 已创建，plan R1 核实结论）
+        group: GroupConfig {
+            enabled: true,
+            pool_file: Some(dir.join("group_pool.toml")),
+        },
+        // 加入的组恢复：group_peers.toml → targets（add_credential 内存态重启重建）
+        peers: group_peers_load_from(&dir)
+            .into_iter()
+            .map(|r| PeerSection { id: r.id, addr: r.addr, token: r.token, name: r.name })
+            .collect(),
         // mDNS 开启：设备代码 id = 唯一对接凭证、不限局域网（requirement §11 2.7，设计之初原则）；
         // v1 实现同网段 mDNS 自动发现，跨网段 rendezvous 属后续批次
         mdns: true,
         ..NodeConfig::default()
     };
+
+    let _ = FABRIC_DIR.set(dir);
 
     // gate=None → 基座缺省 AuthAllowGate（口令 + allow 准入语义）
     let (node, mut event_rx) = FabricNode::new(cfg, None, Registry::new())
@@ -453,4 +469,786 @@ pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyh
             }
         }
     }
+}
+
+// ===== 设备页绑定面（批次④ AC-3）：allow 树映射 + 动作 =====
+
+/// 设备页源端树节点：proto×target 分组 + 每对端子行（AllowEntry 双 TTL 直传，剩余由展示层换算）
+#[derive(Clone)]
+pub struct ShareDto {
+    pub proto: String,
+    pub target: String,
+    /// 共享到期 Unix 秒；None = 不过期（组内取最早非空，保守展示）
+    pub share_expires_at: Option<u64>,
+    pub children: Vec<ShareChildDto>,
+}
+
+/// 源端子行：一个对端在我方 (proto, target) 共享上的一条授权
+#[derive(Clone)]
+pub struct ShareChildDto {
+    /// 完整 PeerId（续期/回收动作参数）
+    pub peer_id: String,
+    /// 设备代码（快照解析；离线对端回退 sha 派生）
+    pub short_id: String,
+    /// 使用有效期（秒，自首用起）；None = 未设置（剩余倒计时为运行态，不暴露）
+    pub usage_ttl: Option<u64>,
+    /// 该端对我方资源的累计使用次数（peer_summary as_source，按端聚合口径）
+    pub used: u64,
+}
+
+/// 设备页消费端树节点：我连接的设备 → 该端资源在本端的记账事实
+#[derive(Clone)]
+pub struct GrantDto {
+    pub peer_id: String,
+    pub short_id: String,
+    /// fixed-token / temp-token；None = 未登记授权
+    pub grant: Option<String>,
+    pub children: Vec<GrantChildDto>,
+}
+
+/// 消费端子行：按 proto 聚合的本端用量（跨 target 求和）
+#[derive(Clone)]
+pub struct GrantChildDto {
+    pub proto: String,
+    /// 本端使用该端资源的次数
+    pub used: u64,
+    /// 最近一次使用（Unix 秒）
+    pub last_at: u64,
+}
+
+/// 源端树映射纯函数：分组 + 子行解析 + 通配扩展 + 记账事实。
+/// - 分组键 = (proto, target)，保持登记序；组内到期取最早非空（保守展示）；
+/// - 通配条目（peer="*"，组授权）扩展为快照内全部对端；
+/// - 离线对端 short_id 回退 sha 派生；被用次数接快照 as_source 四元组。
+#[flutter_rust_bridge::frb(ignore)]
+pub fn shares_tree(entries: &[AllowEntry], peers: &[PeerView]) -> Vec<ShareDto> {
+    // 分组阶段：保持登记序建组，组内到期取最早非空
+    let mut groups: Vec<ShareDto> = Vec::new();
+    for e in entries {
+        match groups
+            .iter_mut()
+            .find(|g| g.proto == e.proto && g.target == e.target)
+        {
+            Some(g) => g.share_expires_at = min_opt(g.share_expires_at, e.share_expires_at),
+            None => groups.push(ShareDto {
+                proto: e.proto.clone(),
+                target: e.target.clone(),
+                share_expires_at: e.share_expires_at,
+                children: Vec::new(),
+            }),
+        }
+    }
+    // 子行装配阶段：具体条目逐端一行；通配条目扩展为快照全部对端
+    for e in entries {
+        let group = groups
+            .iter_mut()
+            .find(|g| g.proto == e.proto && g.target == e.target)
+            .expect("分组阶段已建组");
+        if e.peer == "*" {
+            for p in peers {
+                group.children.push(ShareChildDto {
+                    peer_id: p.peer_id.clone(),
+                    short_id: p.short_id.clone(),
+                    usage_ttl: e.usage_ttl,
+                    used: src_used_of(p),
+                });
+            }
+        } else if !group.children.iter().any(|c| c.peer_id == e.peer) {
+            group.children.push(ShareChildDto {
+                peer_id: e.peer.clone(),
+                short_id: short_of(&e.peer, peers),
+                usage_ttl: e.usage_ttl,
+                used: peers
+                    .iter()
+                    .find(|p| p.peer_id == e.peer)
+                    .map(src_used_of)
+                    .unwrap_or(0),
+            });
+        }
+    }
+    groups
+}
+
+/// 消费端树映射纯函数：只列我连接的设备（direction=out）；
+/// 子行 = 本端对该端记账事实按 proto 聚合（used 求和 / last_at 取最近）。
+/// 对端授权清单本体 v1 不可读（无远端 allow 读取协议），只展示本地记账事实（R4 不造数据）。
+#[flutter_rust_bridge::frb(ignore)]
+pub fn grants_tree(peers: &[PeerView], consumer_usage: &[GroupUsageAgg]) -> Vec<GrantDto> {
+    peers
+        .iter()
+        .filter(|p| p.direction == "out")
+        .map(|p| {
+            let mut children: Vec<GrantChildDto> = Vec::new();
+            for a in consumer_usage.iter().filter(|a| a.owner == p.peer_id) {
+                match children.iter_mut().find(|c| c.proto == a.proto) {
+                    Some(c) => {
+                        c.used += a.count;
+                        c.last_at = c.last_at.max(a.last_at);
+                    }
+                    None => children.push(GrantChildDto {
+                        proto: a.proto.clone(),
+                        used: a.count,
+                        last_at: a.last_at,
+                    }),
+                }
+            }
+            GrantDto {
+                peer_id: p.peer_id.clone(),
+                short_id: p.short_id.clone(),
+                grant: p.grant.clone(),
+                children,
+            }
+        })
+        .collect()
+}
+
+fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x @ Some(_), None) => x,
+        (None, y) => y,
+    }
+}
+
+fn src_used_of(p: &PeerView) -> u64 {
+    p.usage.as_ref().map(|u| u.as_source.count).unwrap_or(0)
+}
+
+/// 对端 short id：快照直取；非快照对端走 sha 派生；解析失败（非法 PeerId，
+/// 运行态条目均为真实 PeerId，仅 CLI 手输异常触达）回退原串前 16 位作展示占位
+fn short_of(peer: &str, peers: &[PeerView]) -> String {
+    peers
+        .iter()
+        .find(|p| p.peer_id == peer)
+        .map(|p| p.short_id.clone())
+        .or_else(|| short_id_of(peer))
+        .unwrap_or_else(|| peer.chars().take(16).collect())
+}
+
+/// 源端树（设备页「我的设备」tab）：allow.toml 重读后映射（CLI 直写文件即时可见）
+pub async fn allow_entries() -> anyhow::Result<Vec<ShareDto>> {
+    let node = node()?;
+    let entries = node.allow_entries();
+    let peers = node.peers_snapshot();
+    Ok(shares_tree(&entries, &peers))
+}
+
+/// 消费端树（设备页「连接设备」tab）：快照 out 方向对端 + 本端消费记账视图
+pub async fn grants() -> anyhow::Result<Vec<GrantDto>> {
+    let node = node()?;
+    let peers = node.peers_snapshot();
+    let consumer = node.usage_views().1;
+    Ok(grants_tree(&peers, &consumer))
+}
+
+/// 添加权限：peer×proto×target + 双 TTL（秒；0 = 不过期不设置），与 CLI allow add 同落盘路径
+pub async fn allow_add(
+    peer_id: String,
+    proto: String,
+    target: String,
+    usage_ttl_secs: u64,
+    share_ttl_secs: u64,
+) -> anyhow::Result<()> {
+    let node = node()?;
+    node.allow_add(&peer_id, &proto, &target, usage_ttl_secs, share_ttl_secs)
+        .map_err(|e| anyhow::anyhow!("AUTH-002 allow 登记失败: {e}"))
+}
+
+/// 续期：重置该消费端匹配条目的使用墙钟（0 命中 = 无匹配条目）
+pub async fn allow_renew(peer_id: String, proto: String, target: String) -> anyhow::Result<()> {
+    let node = node()?;
+    if node.allow_renew(&peer_id, &proto, &target) == 0 {
+        anyhow::bail!("AUTH-002 无匹配 allow 条目，续期未执行");
+    }
+    Ok(())
+}
+
+/// 回收：精确匹配移除；peer_id="*" 时同组跨端下线（设备页一级行回收）
+pub async fn allow_revoke(peer_id: String, proto: String, target: String) -> anyhow::Result<()> {
+    let node = node()?;
+    if node.allow_revoke(&peer_id, &proto, &target) == 0 {
+        anyhow::bail!("AUTH-002 无匹配 allow 条目，回收未执行");
+    }
+    Ok(())
+}
+
+// ===== 统计域（批次⑥ AC-5）：四元组双视图（FR-STAT-03/04） =====
+//
+// 记账事实 = GroupUsageAgg{owner,consumer,proto,target} × 四元组{count,bytes,secs,last_at}；
+// 统计页展示口径 = proto 维度跨 target 求和（count/bytes/secs 可加，last_at 取 max），
+// UI 特化字段（页数/文件数）无基座承载适配为四元组（R4 不造数据）。
+
+/// 四元组（FR-STAT-03 最小集：次数/字节/时长/最近一次）
+#[derive(Clone)]
+pub struct UsageQuadDto {
+    pub count: u64,
+    pub bytes: u64,
+    /// 累计时长（秒）
+    pub secs: u64,
+    /// 最近一次使用（Unix 秒）
+    pub last_at: u64,
+}
+
+/// 单对端双向用量汇总（usage_peer_summary）
+#[derive(Clone)]
+pub struct PeerUsageDto {
+    /// 源端视角：本机开放给该端的资源被用量
+    pub as_source: UsageQuadDto,
+    /// 消费端视角：本机使用该端资源的用量
+    pub as_consumer: UsageQuadDto,
+}
+
+/// 源端统计——单权限（proto 聚合）行（「我的统计」占比表 + 谁在使用明细卡）
+#[derive(Clone)]
+pub struct OutStatDto {
+    pub proto: String,
+    /// 使用设备数（distinct consumer）
+    pub peers: u32,
+    pub count: u64,
+    pub bytes: u64,
+    pub secs: u64,
+    pub last_at: u64,
+    /// 谁在使用明细（consumer 维度四元组）
+    pub users: Vec<UsageUserDto>,
+}
+
+/// 源端明细行：一个消费端在该权限上的用量
+#[derive(Clone)]
+pub struct UsageUserDto {
+    pub peer_id: String,
+    pub short_id: String,
+    pub count: u64,
+    pub bytes: u64,
+    pub secs: u64,
+    pub last_at: u64,
+}
+
+/// 消费端统计——单设备（owner 聚合）卡（「使用统计」按设备聚合）
+#[derive(Clone)]
+pub struct UseStatDto {
+    pub peer_id: String,
+    pub short_id: String,
+    pub count: u64,
+    pub bytes: u64,
+    pub secs: u64,
+    pub last_at: u64,
+    /// 按权限（proto 聚合）行
+    pub rows: Vec<UseRowDto>,
+}
+
+/// 消费端行：本端使用某权限的用量
+#[derive(Clone)]
+pub struct UseRowDto {
+    pub proto: String,
+    pub count: u64,
+    pub bytes: u64,
+    pub secs: u64,
+    pub last_at: u64,
+}
+
+/// 源端统计树映射纯函数：proto 维度建组（跨 target 求和、last_at 取 max）→
+/// consumer 维度「谁在使用」明细（次数降序 + 短 id 快照解析）。proto 字典序稳定输出。
+#[flutter_rust_bridge::frb(ignore)]
+pub fn out_stats_tree(source: &[GroupUsageAgg], peers: &[PeerView]) -> Vec<OutStatDto> {
+    // 阶段 1：proto 建组 + 四元组求和
+    let mut out: Vec<OutStatDto> = Vec::new();
+    for a in source {
+        match out.iter_mut().find(|o| o.proto == a.proto) {
+            Some(o) => {
+                o.count += a.count;
+                o.bytes += a.bytes;
+                o.secs += a.secs;
+                o.last_at = o.last_at.max(a.last_at);
+            }
+            None => out.push(OutStatDto {
+                proto: a.proto.clone(),
+                peers: 0,
+                count: a.count,
+                bytes: a.bytes,
+                secs: a.secs,
+                last_at: a.last_at,
+                users: Vec::new(),
+            }),
+        }
+    }
+    // 阶段 2：同 proto 下 consumer 明细（跨 target 再求和）+ 次数降序
+    for o in &mut out {
+        let mut users: Vec<UsageUserDto> = Vec::new();
+        for a in source.iter().filter(|a| a.proto == o.proto) {
+            match users.iter_mut().find(|u| u.peer_id == a.consumer) {
+                Some(u) => {
+                    u.count += a.count;
+                    u.bytes += a.bytes;
+                    u.secs += a.secs;
+                    u.last_at = u.last_at.max(a.last_at);
+                }
+                None => users.push(UsageUserDto {
+                    peer_id: a.consumer.clone(),
+                    short_id: short_of(&a.consumer, peers),
+                    count: a.count,
+                    bytes: a.bytes,
+                    secs: a.secs,
+                    last_at: a.last_at,
+                }),
+            }
+        }
+        users.sort_by(|x, y| y.count.cmp(&x.count).then(x.peer_id.cmp(&y.peer_id)));
+        o.peers = users.len() as u32;
+        o.users = users;
+    }
+    out.sort_by(|x, y| x.proto.cmp(&y.proto));
+    out
+}
+
+/// 消费端统计树映射纯函数：owner 维度建卡（四元组求和）→ proto 维度行
+/// （跨 target 求和）；行/卡按次数降序。
+#[flutter_rust_bridge::frb(ignore)]
+pub fn use_stats_tree(consumer: &[GroupUsageAgg], peers: &[PeerView]) -> Vec<UseStatDto> {
+    // 阶段 1：owner 建卡 + 四元组求和
+    let mut out: Vec<UseStatDto> = Vec::new();
+    for a in consumer {
+        match out.iter_mut().find(|s| s.peer_id == a.owner) {
+            Some(s) => {
+                s.count += a.count;
+                s.bytes += a.bytes;
+                s.secs += a.secs;
+                s.last_at = s.last_at.max(a.last_at);
+            }
+            None => out.push(UseStatDto {
+                peer_id: a.owner.clone(),
+                short_id: short_of(&a.owner, peers),
+                count: a.count,
+                bytes: a.bytes,
+                secs: a.secs,
+                last_at: a.last_at,
+                rows: Vec::new(),
+            }),
+        }
+    }
+    // 阶段 2：卡内 proto 行（跨 target 求和）+ 次数降序
+    for s in &mut out {
+        let mut rows: Vec<UseRowDto> = Vec::new();
+        for a in consumer.iter().filter(|a| a.owner == s.peer_id) {
+            match rows.iter_mut().find(|r| r.proto == a.proto) {
+                Some(r) => {
+                    r.count += a.count;
+                    r.bytes += a.bytes;
+                    r.secs += a.secs;
+                    r.last_at = r.last_at.max(a.last_at);
+                }
+                None => rows.push(UseRowDto {
+                    proto: a.proto.clone(),
+                    count: a.count,
+                    bytes: a.bytes,
+                    secs: a.secs,
+                    last_at: a.last_at,
+                }),
+            }
+        }
+        rows.sort_by(|x, y| y.count.cmp(&x.count).then(x.proto.cmp(&y.proto)));
+        s.rows = rows;
+    }
+    out.sort_by(|x, y| y.count.cmp(&x.count).then(x.peer_id.cmp(&y.peer_id)));
+    out
+}
+
+/// UsageQuad → DTO 转换
+fn quad_dto(q: &fabric::UsageQuad) -> UsageQuadDto {
+    UsageQuadDto { count: q.count, bytes: q.bytes, secs: q.secs, last_at: q.last_at }
+}
+
+/// 源端统计视图（统计页「我的统计」AC-5）：我开通出去的权限被用量
+pub async fn usage_out_stats() -> anyhow::Result<Vec<OutStatDto>> {
+    let node = node()?;
+    let (source, _) = node.usage_views();
+    let peers = node.peers_snapshot();
+    Ok(out_stats_tree(&source, &peers))
+}
+
+/// 消费端统计视图（统计页「使用统计」AC-5）：我使用别人的用量（按设备聚合）
+pub async fn usage_use_stats() -> anyhow::Result<Vec<UseStatDto>> {
+    let node = node()?;
+    let (_, consumer) = node.usage_views();
+    let peers = node.peers_snapshot();
+    Ok(use_stats_tree(&consumer, &peers))
+}
+
+/// 单对端双向用量汇总（源端视角 as_source / 消费端视角 as_consumer，四元组×2）
+pub async fn usage_peer_summary(peer_id: String) -> anyhow::Result<PeerUsageDto> {
+    let node = node()?;
+    let s = node.usage_peer_summary(&peer_id);
+    Ok(PeerUsageDto {
+        as_source: quad_dto(&s.as_source),
+        as_consumer: quad_dto(&s.as_consumer),
+    })
+}
+
+
+// ===== 分组域（批次⑤ AC-4）：G 面权威视图 + 成员面快照/动作 =====
+//
+// 组承载（plan R1 核实结论）：组角色 = NodeConfig.group.enabled（节点构造时定型），
+// 桌面节点 init 恒以 G 角色起（空池仅管理员首条；组口令记录存在 = 已创建）；
+// 「创建分组」= 签发组口令（固定 id "group"，明文一次性）+ 组 id = 本端短 id；
+// 成员动作走 client 函数（group_snapshot/register/revoke/leave，fabric:: 全路径
+// 调用避免与本模块同名 API 冲突），需与 G 已认证连接。
+
+/// 加入的组条目（data_dir/group_peers.toml，[[peer]] 同 fabric.toml 格式；
+/// add_credential 仅内存 upsert → init 重载 targets + 成员动作定位 G 地址/口令）
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct GroupPeerRec {
+    /// 组 id = G 短 id
+    id: String,
+    /// G multiaddr（含 /p2p/ 段）
+    addr: String,
+    /// 组口令明文（本端持有端只存明文，同 [[peer]] 口径）
+    token: String,
+    name: String,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct GroupPeerFile {
+    peer: Vec<GroupPeerRec>,
+}
+
+/// 读取加入的组条目（显式 dir 版：init 装配期用）
+#[flutter_rust_bridge::frb(ignore)]
+fn group_peers_load_from(dir: &std::path::Path) -> Vec<GroupPeerRec> {
+    std::fs::read_to_string(dir.join("group_peers.toml"))
+        .ok()
+        .and_then(|raw| toml::from_str::<GroupPeerFile>(&raw).ok())
+        .map(|f| f.peer)
+        .unwrap_or_default()
+}
+
+/// 读取加入的组条目（运行期；文件缺失/损坏 = 空清单，不阻断其余组域功能）
+fn group_peers_load() -> Vec<GroupPeerRec> {
+    FABRIC_DIR
+        .get()
+        .map(|d| group_peers_load_from(d))
+        .unwrap_or_default()
+}
+
+/// 写回加入的组条目（unix 0600，与 tokens.toml / fabric.toml 明文口径一致）
+fn group_peers_save(recs: &[GroupPeerRec]) -> anyhow::Result<()> {
+    let dir = FABRIC_DIR
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
+    let path = dir.join("group_peers.toml");
+    std::fs::write(&path, toml::to_string_pretty(&GroupPeerFile { peer: recs.to_vec() })?)?;
+    // 0600 收紧仅 unix 可表达；Windows 无 mode 语义（ACL 体系不同，由用户 profile 目录保护）
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// 组成员视图（成员表条目；基座无名字概念，展示层用短 id）
+#[derive(Clone)]
+pub struct GroupMemberDto {
+    pub peer_id: String,
+    pub short_id: String,
+    /// admin / member
+    pub role: String,
+    /// 加入时间（Unix 秒）
+    pub joined_at: u64,
+}
+
+/// 组权限池条目视图（owner×proto×target×双有效期）
+#[derive(Clone)]
+pub struct GroupEntryDto {
+    /// 登记方完整 PeerId（== 本端 peer_id 即「我共享的」）
+    pub owner: String,
+    /// 登记方短 id（展示）
+    pub owner_short: String,
+    pub proto: String,
+    pub target: String,
+    /// 使用有效期秒（0 = 不过期，7.4 口径）
+    pub usage_ttl_secs: u64,
+    /// 共享有效期秒（0 = 不过期）
+    pub share_ttl_secs: u64,
+    /// 登记时间（Unix 秒）
+    pub registered_at: u64,
+    /// 共享到期 Unix 秒（0 = 不过期，GroupEntry 原口径）
+    pub share_expires_at: u64,
+}
+
+/// 组视图（G 面权威视图 / 成员面快照统一形态；组名基座无承载，展示层用组 id）
+#[derive(Clone)]
+pub struct GroupViewDto {
+    /// 组 id = G 节点短 id
+    pub id: String,
+    /// 本端在组内角色：admin / member
+    pub role: String,
+    pub revision: u64,
+    pub members: Vec<GroupMemberDto>,
+    pub entries: Vec<GroupEntryDto>,
+}
+
+/// 成员表映射（G 面与成员面共用；角色位 → admin/member 字符串）
+#[flutter_rust_bridge::frb(ignore)]
+pub fn group_members_dto(members: &[GroupMember]) -> Vec<GroupMemberDto> {
+    members
+        .iter()
+        .map(|m| GroupMemberDto {
+            peer_id: m.peer_id.clone(),
+            short_id: m.short_id.clone(),
+            role: match m.role {
+                GroupRole::Admin => "admin".into(),
+                GroupRole::Member => "member".into(),
+            },
+            joined_at: m.joined_at,
+        })
+        .collect()
+}
+
+/// 池条目映射（owner 短 id 经快照/sha 派生；「我共享的」由展示层比对 owner == peer_id()）
+#[flutter_rust_bridge::frb(ignore)]
+pub fn group_entries_dto(entries: &[GroupEntry], peers: &[PeerView]) -> Vec<GroupEntryDto> {
+    entries
+        .iter()
+        .map(|e| GroupEntryDto {
+            owner: e.owner.clone(),
+            owner_short: short_of(&e.owner, peers),
+            proto: e.proto.clone(),
+            target: e.target.clone(),
+            usage_ttl_secs: e.usage_ttl_secs,
+            share_ttl_secs: e.share_ttl_secs,
+            registered_at: e.registered_at,
+            share_expires_at: e.share_expires_at,
+        })
+        .collect()
+}
+
+/// multiaddr /p2p/ 段解析（身份载体段；组地址必须含身份段）
+#[flutter_rust_bridge::frb(ignore)]
+pub fn peer_id_of_addr(addr: &str) -> anyhow::Result<String> {
+    if !addr.contains("/p2p/") {
+        anyhow::bail!("GROUP-001 地址缺少 /p2p/ 身份段: {addr}");
+    }
+    let seg = addr.rsplit("/p2p/").next().unwrap_or_default();
+    if seg.is_empty() || seg.contains('/') {
+        anyhow::bail!("GROUP-001 地址 /p2p/ 段非法: {addr}");
+    }
+    Ok(seg.to_string())
+}
+
+/// 「创建分组」判定：组口令记录存在（cli issue_group_token 同口径）
+pub fn group_created() -> anyhow::Result<bool> {
+    Ok(node()?.group_created())
+}
+
+/// 创建分组（签发组口令，明文一次性；已创建报错——轮换走 group_rotate）
+pub fn group_create() -> anyhow::Result<TokenCreated> {
+    let node = node()?;
+    let (rec, plain) = node
+        .group_token_issue()
+        .map_err(|e| anyhow::anyhow!("GROUP-001 {e}"))?;
+    Ok(TokenCreated { token: rec.into(), plaintext: plain })
+}
+
+/// 组口令轮换（管理员；新明文一次性；基座断开全部成员连接并复位组认证态，4.7.2）
+pub fn group_rotate() -> anyhow::Result<TokenCreated> {
+    let node = node()?;
+    let plain = node.group_rotate().map_err(|e| anyhow::anyhow!("GROUP-003 {e}"))?;
+    let rec = node
+        .token_list()
+        .into_iter()
+        .find(|t| t.id == "group")
+        .ok_or_else(|| anyhow::anyhow!("GROUP-003 轮换后组口令记录缺失"))?;
+    Ok(TokenCreated { token: rec.into(), plaintext: plain })
+}
+
+/// 我的组视图（G 面权威视图；未创建组 = 仅管理员首条 + 空池，UI 以 group_created 决定展示）
+pub fn group_my_view() -> anyhow::Result<GroupViewDto> {
+    let node = node()?;
+    let (rev, members, entries) = node.group_view();
+    let peers = node.peers_snapshot();
+    Ok(GroupViewDto {
+        id: short_id(),
+        role: "admin".into(),
+        revision: rev,
+        members: group_members_dto(&members),
+        entries: group_entries_dto(&entries, &peers),
+    })
+}
+
+/// 成员动作前置：确保与 G 已认证连接（已认证短路；重复拨号属正常竞态，Err 忽略）
+async fn ensure_member_conn(node: &FabricNode, g_addr: &str, timeout_secs: u64) -> anyhow::Result<()> {
+    let pid = peer_id_of_addr(g_addr)?;
+    if node.is_verified(&pid) {
+        return Ok(());
+    }
+    let _ = node.dial(g_addr).await;
+    node.wait_verified(&pid, Duration::from_secs(timeout_secs))
+        .await
+        .map_err(|e| anyhow::anyhow!("GROUP-001 与组管理员认证未完成（对端离线或口令失效）: {e}"))
+}
+
+/// 成员面快照拉取（需与 G 已认证；G 离线 → Err 透传由调用方决定展示）
+async fn member_snapshot(node: &FabricNode, g_addr: &str) -> anyhow::Result<GroupViewDto> {
+    let pid = peer_id_of_addr(g_addr)?;
+    let snap = fabric::group_snapshot(node, g_addr).await.map_err(anyhow::Error::msg)?;
+    Ok(GroupViewDto {
+        id: short_id_of(&pid).unwrap_or_default(),
+        role: "member".into(),
+        revision: snap.revision,
+        members: group_members_dto(&snap.members),
+        entries: group_entries_dto(&snap.entries, &node.peers_snapshot()),
+    })
+}
+
+/// 入组（成员）：addr 须含 /p2p/ 段 → 凭据登记 + group_peers.toml 落盘（幂等 upsert）
+/// → dial → AUTH（通过即自动入组 4.7.3）→ 快照返回（组 id = G 短 id）
+/// 入组（成员面）：凭组口令 + G 地址 → AUTH 通过自动入组（4.7.3）→ 快照。
+/// addr 为空走发现驱动（connect 阶段1 同款：组短 id 反查 known_peers，UI 凭组 id 入组）；
+/// 显式地址直拨（双实例联调）。成功后条目落盘 group_peers.toml（重启重连）。
+pub async fn group_join(
+    group_id: String,
+    addr: String,
+    token: String,
+    timeout_secs: u32,
+) -> anyhow::Result<GroupViewDto> {
+    let node = node()?;
+    let addr = if addr.is_empty() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
+        let found = tokio::time::timeout_at(deadline, async {
+            loop {
+                for (pid, addrs) in node.known_peers() {
+                    if short_id_of(&pid).as_deref() == Some(group_id.as_str()) {
+                        if let Some(a) = addrs.first() {
+                            return (pid, a.clone());
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("NET-001 同网段未发现组 {group_id}（G 节点未运行或不在同一网络）")
+        })?;
+        let (peer, a) = found;
+        if a.contains("/p2p/") { a } else { format!("{a}/p2p/{peer}") }
+    } else {
+        addr
+    };
+    let pid = peer_id_of_addr(&addr)?;
+    let g_short = short_id_of(&pid)
+        .ok_or_else(|| anyhow::anyhow!("GROUP-001 组地址身份解析失败"))?;
+    node.add_credential(&g_short, &addr, &token, "group");
+    node.dial(&addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("GROUP-001 拨号失败: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
+    while tokio::time::Instant::now() < deadline {
+        if node.is_verified(&pid) {
+            let mut recs = group_peers_load();
+            let rec = GroupPeerRec { id: g_short, addr: addr.clone(), token, name: "group".into() };
+            match recs.iter_mut().find(|r| r.id == rec.id) {
+                Some(r) => *r = rec,
+                None => recs.push(rec),
+            }
+            group_peers_save(&recs)?;
+            return member_snapshot(&node, &addr).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("GROUP-001 入组认证未完成（口令错误或对端离线）")
+}
+
+/// 加入的组视图清单：每条目惰性重连后实时拉快照（G 不可达 → None，R4 不造数据）
+pub async fn group_joined_views() -> anyhow::Result<Vec<(String, Option<GroupViewDto>)>> {
+    let node = node()?;
+    let recs = group_peers_load();
+    let mut futs = Vec::with_capacity(recs.len());
+    for rec in recs {
+        let node = node.clone();
+        futs.push(tokio::spawn(async move {
+            let view = match ensure_member_conn(&node, &rec.addr, 5).await {
+                Ok(()) => member_snapshot(&node, &rec.addr).await.ok(),
+                Err(_) => None,
+            };
+            (rec.id, view)
+        }));
+    }
+    let mut out = Vec::with_capacity(futs.len());
+    for f in futs {
+        out.push(f.await.map_err(|e| anyhow::anyhow!("组视图任务失败: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// 组池登记（自己的组 = G 本机权威动作；加入的组 = 成员面 group_register 自报 owner）。
+/// 双 TTL 秒（0 = 不过期，7.4 口径）；同 owner×proto×target 幂等覆盖（revision 递增）
+pub async fn group_grant(
+    group_id: String,
+    proto: String,
+    target: String,
+    usage_ttl_secs: u64,
+    share_ttl_secs: u64,
+) -> anyhow::Result<u64> {
+    let node = node()?;
+    if group_id == short_id() {
+        return node
+            .group_grant(&proto, &target, usage_ttl_secs, share_ttl_secs)
+            .map_err(|e| anyhow::anyhow!("GROUP-002 组池登记失败（{}）", e.code()));
+    }
+    let rec = group_peers_load()
+        .into_iter()
+        .find(|r| r.id == group_id)
+        .ok_or_else(|| anyhow::anyhow!("GROUP-002 未加入该组: {group_id}"))?;
+    ensure_member_conn(&node, &rec.addr, 10).await?;
+    fabric::group_register(&node, &rec.addr, &proto, &target, usage_ttl_secs, share_ttl_secs)
+        .await
+        .map_err(|e| anyhow::anyhow!("GROUP-002 组池登记失败: {e}"))
+}
+
+/// 组池撤销（自己的组 = G 本机动作；加入的组 = 成员面 group_revoke；条目不存在返回 None）
+pub async fn group_revoke(group_id: String, proto: String, target: String) -> anyhow::Result<Option<u64>> {
+    let node = node()?;
+    if group_id == short_id() {
+        return node
+            .group_revoke(&proto, &target)
+            .map_err(|e| anyhow::anyhow!("GROUP-002 组池撤销失败（{}）", e.code()));
+    }
+    let rec = group_peers_load()
+        .into_iter()
+        .find(|r| r.id == group_id)
+        .ok_or_else(|| anyhow::anyhow!("GROUP-002 未加入该组: {group_id}"))?;
+    ensure_member_conn(&node, &rec.addr, 10).await?;
+    fabric::group_revoke(&node, &rec.addr, &proto, &target)
+        .await
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("GROUP-002 组池撤销失败: {e}"))
+}
+
+/// 退出分组（成员面；管理员不可退出——基座 Leave 对 G 自身拒绝）。
+/// 成功后删除本地条目（重启不再恢复该组）
+pub async fn group_leave(group_id: String) -> anyhow::Result<u64> {
+    let node = node()?;
+    let rec = group_peers_load()
+        .into_iter()
+        .find(|r| r.id == group_id)
+        .ok_or_else(|| anyhow::anyhow!("GROUP-001 未加入该组: {group_id}"))?;
+    ensure_member_conn(&node, &rec.addr, 10).await?;
+    let rev = fabric::group_leave(&node, &rec.addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("GROUP-001 退出分组失败: {e}"))?;
+    let recs: Vec<GroupPeerRec> = group_peers_load().into_iter().filter(|r| r.id != group_id).collect();
+    group_peers_save(&recs)?;
+    Ok(rev)
+}
+
+/// 移除成员（管理员，自己的组；条目整批回收 + 断开其连接，4.7.4）
+pub fn group_remove_member(group_id: String, target_short_id: String) -> anyhow::Result<Option<u64>> {
+    let node = node()?;
+    if group_id != short_id() {
+        anyhow::bail!("GROUP-001 仅组管理员（自己的组）可移除成员");
+    }
+    node.group_remove_member(&target_short_id)
+        .map_err(|e| anyhow::anyhow!("GROUP-001 移除成员失败（{}）", e.code()))
 }

@@ -38,10 +38,46 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  GroupViewDto dco_decode_box_autoadd_group_view_dto(dynamic raw);
+
+  @protected
+  BigInt dco_decode_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  GrantChildDto dco_decode_grant_child_dto(dynamic raw);
+
+  @protected
+  GrantDto dco_decode_grant_dto(dynamic raw);
+
+  @protected
+  GroupEntryDto dco_decode_group_entry_dto(dynamic raw);
+
+  @protected
+  GroupMemberDto dco_decode_group_member_dto(dynamic raw);
+
+  @protected
+  GroupViewDto dco_decode_group_view_dto(dynamic raw);
+
+  @protected
   InitInfo dco_decode_init_info(dynamic raw);
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
+  List<GrantChildDto> dco_decode_list_grant_child_dto(dynamic raw);
+
+  @protected
+  List<GrantDto> dco_decode_list_grant_dto(dynamic raw);
+
+  @protected
+  List<GroupEntryDto> dco_decode_list_group_entry_dto(dynamic raw);
+
+  @protected
+  List<GroupMemberDto> dco_decode_list_group_member_dto(dynamic raw);
+
+  @protected
+  List<OutStatDto> dco_decode_list_out_stat_dto(dynamic raw);
 
   @protected
   List<PeerDto> dco_decode_list_peer_dto(dynamic raw);
@@ -50,10 +86,29 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<(String, GroupViewDto?)>
+  dco_decode_list_record_string_opt_box_autoadd_group_view_dto(dynamic raw);
+
+  @protected
   List<SessionDto> dco_decode_list_session_dto(dynamic raw);
 
   @protected
+  List<ShareChildDto> dco_decode_list_share_child_dto(dynamic raw);
+
+  @protected
+  List<ShareDto> dco_decode_list_share_dto(dynamic raw);
+
+  @protected
   List<TokenDto> dco_decode_list_token_dto(dynamic raw);
+
+  @protected
+  List<UsageUserDto> dco_decode_list_usage_user_dto(dynamic raw);
+
+  @protected
+  List<UseRowDto> dco_decode_list_use_row_dto(dynamic raw);
+
+  @protected
+  List<UseStatDto> dco_decode_list_use_stat_dto(dynamic raw);
 
   @protected
   NodeEventDto dco_decode_node_event_dto(dynamic raw);
@@ -62,10 +117,32 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
+  GroupViewDto? dco_decode_opt_box_autoadd_group_view_dto(dynamic raw);
+
+  @protected
+  BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  OutStatDto dco_decode_out_stat_dto(dynamic raw);
+
+  @protected
   PeerDto dco_decode_peer_dto(dynamic raw);
 
   @protected
+  PeerUsageDto dco_decode_peer_usage_dto(dynamic raw);
+
+  @protected
+  (String, GroupViewDto?)
+  dco_decode_record_string_opt_box_autoadd_group_view_dto(dynamic raw);
+
+  @protected
   SessionDto dco_decode_session_dto(dynamic raw);
+
+  @protected
+  ShareChildDto dco_decode_share_child_dto(dynamic raw);
+
+  @protected
+  ShareDto dco_decode_share_dto(dynamic raw);
 
   @protected
   StatusDto dco_decode_status_dto(dynamic raw);
@@ -92,6 +169,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void dco_decode_unit(dynamic raw);
 
   @protected
+  UsageQuadDto dco_decode_usage_quad_dto(dynamic raw);
+
+  @protected
+  UsageUserDto dco_decode_usage_user_dto(dynamic raw);
+
+  @protected
+  UseRowDto dco_decode_use_row_dto(dynamic raw);
+
+  @protected
+  UseStatDto dco_decode_use_stat_dto(dynamic raw);
+
+  @protected
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
 
   @protected
@@ -106,10 +195,54 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  GroupViewDto sse_decode_box_autoadd_group_view_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  GrantChildDto sse_decode_grant_child_dto(SseDeserializer deserializer);
+
+  @protected
+  GrantDto sse_decode_grant_dto(SseDeserializer deserializer);
+
+  @protected
+  GroupEntryDto sse_decode_group_entry_dto(SseDeserializer deserializer);
+
+  @protected
+  GroupMemberDto sse_decode_group_member_dto(SseDeserializer deserializer);
+
+  @protected
+  GroupViewDto sse_decode_group_view_dto(SseDeserializer deserializer);
+
+  @protected
   InitInfo sse_decode_init_info(SseDeserializer deserializer);
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
+  List<GrantChildDto> sse_decode_list_grant_child_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<GrantDto> sse_decode_list_grant_dto(SseDeserializer deserializer);
+
+  @protected
+  List<GroupEntryDto> sse_decode_list_group_entry_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<GroupMemberDto> sse_decode_list_group_member_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<OutStatDto> sse_decode_list_out_stat_dto(SseDeserializer deserializer);
 
   @protected
   List<PeerDto> sse_decode_list_peer_dto(SseDeserializer deserializer);
@@ -118,10 +251,35 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<(String, GroupViewDto?)>
+  sse_decode_list_record_string_opt_box_autoadd_group_view_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<SessionDto> sse_decode_list_session_dto(SseDeserializer deserializer);
 
   @protected
+  List<ShareChildDto> sse_decode_list_share_child_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ShareDto> sse_decode_list_share_dto(SseDeserializer deserializer);
+
+  @protected
   List<TokenDto> sse_decode_list_token_dto(SseDeserializer deserializer);
+
+  @protected
+  List<UsageUserDto> sse_decode_list_usage_user_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<UseRowDto> sse_decode_list_use_row_dto(SseDeserializer deserializer);
+
+  @protected
+  List<UseStatDto> sse_decode_list_use_stat_dto(SseDeserializer deserializer);
 
   @protected
   NodeEventDto sse_decode_node_event_dto(SseDeserializer deserializer);
@@ -130,10 +288,36 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
+  GroupViewDto? sse_decode_opt_box_autoadd_group_view_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  OutStatDto sse_decode_out_stat_dto(SseDeserializer deserializer);
+
+  @protected
   PeerDto sse_decode_peer_dto(SseDeserializer deserializer);
 
   @protected
+  PeerUsageDto sse_decode_peer_usage_dto(SseDeserializer deserializer);
+
+  @protected
+  (String, GroupViewDto?)
+  sse_decode_record_string_opt_box_autoadd_group_view_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SessionDto sse_decode_session_dto(SseDeserializer deserializer);
+
+  @protected
+  ShareChildDto sse_decode_share_child_dto(SseDeserializer deserializer);
+
+  @protected
+  ShareDto sse_decode_share_dto(SseDeserializer deserializer);
 
   @protected
   StatusDto sse_decode_status_dto(SseDeserializer deserializer);
@@ -160,6 +344,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_decode_unit(SseDeserializer deserializer);
 
   @protected
+  UsageQuadDto sse_decode_usage_quad_dto(SseDeserializer deserializer);
+
+  @protected
+  UsageUserDto sse_decode_usage_user_dto(SseDeserializer deserializer);
+
+  @protected
+  UseRowDto sse_decode_use_row_dto(SseDeserializer deserializer);
+
+  @protected
+  UseStatDto sse_decode_use_stat_dto(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
@@ -181,10 +377,64 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_group_view_dto(
+    GroupViewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_grant_child_dto(GrantChildDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_grant_dto(GrantDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_group_entry_dto(GroupEntryDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_group_member_dto(
+    GroupMemberDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_group_view_dto(GroupViewDto self, SseSerializer serializer);
+
+  @protected
   void sse_encode_init_info(InitInfo self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_grant_child_dto(
+    List<GrantChildDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_grant_dto(List<GrantDto> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_group_entry_dto(
+    List<GroupEntryDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_group_member_dto(
+    List<GroupMemberDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_out_stat_dto(
+    List<OutStatDto> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_peer_dto(List<PeerDto> self, SseSerializer serializer);
@@ -196,13 +446,46 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_record_string_opt_box_autoadd_group_view_dto(
+    List<(String, GroupViewDto?)> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_session_dto(
     List<SessionDto> self,
     SseSerializer serializer,
   );
 
   @protected
+  void sse_encode_list_share_child_dto(
+    List<ShareChildDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_share_dto(List<ShareDto> self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_token_dto(List<TokenDto> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_usage_user_dto(
+    List<UsageUserDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_use_row_dto(
+    List<UseRowDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_use_stat_dto(
+    List<UseStatDto> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_node_event_dto(NodeEventDto self, SseSerializer serializer);
@@ -211,10 +494,37 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_group_view_dto(
+    GroupViewDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_out_stat_dto(OutStatDto self, SseSerializer serializer);
+
+  @protected
   void sse_encode_peer_dto(PeerDto self, SseSerializer serializer);
 
   @protected
+  void sse_encode_peer_usage_dto(PeerUsageDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_record_string_opt_box_autoadd_group_view_dto(
+    (String, GroupViewDto?) self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_session_dto(SessionDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_share_child_dto(ShareChildDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_share_dto(ShareDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_status_dto(StatusDto self, SseSerializer serializer);
@@ -239,6 +549,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_unit(void self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_usage_quad_dto(UsageQuadDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_usage_user_dto(UsageUserDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_use_row_dto(UseRowDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_use_stat_dto(UseStatDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
