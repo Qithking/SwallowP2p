@@ -1,6 +1,0 @@
-# flutter_rust_bridge codegen 配置（在 SwallowP2p 仓库根运行 `flutter_rust_bridge_codegen generate`）
-rust_input: crate::api,crate::chat,crate::files,crate::cast
-rust_root: crates/fabric_flutter/
-dart_output: packages/fabric_flutter/lib
-# 冒烟测试等手写文件不受 codegen 重新格式化
-full_dep: false

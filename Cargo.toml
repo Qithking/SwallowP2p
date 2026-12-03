@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
+# 基座底层项目（迁移 2026-12-03：上层绑定面 fabric_flutter 已迁 Swallowdesk，基座不含上层代码）
 members = [
     "crates/fabric-convert",
     "crates/fabric-node",
     "crates/fabric",
     "crates/fabric-tun",
-    "crates/fabric_flutter",
     "cli",
 ]
 
