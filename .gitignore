@@ -11,3 +11,5 @@
 .dart_tool/
 packages/fabric_flutter/pubspec.lock
 target/
+.trae/
+.work/
