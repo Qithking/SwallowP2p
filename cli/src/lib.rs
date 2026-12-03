@@ -1370,6 +1370,8 @@ fn probe_peers(ps: &[PeerView]) -> Vec<serde_json::Value> {
                     })
                     .collect::<Vec<_>>(),
                 "grant": p.grant,
+                // 对端设备别名（2026-12-03 别名广播）：identify 登记，未广播 = null
+                "alias": p.alias,
             })
         })
         .collect()
