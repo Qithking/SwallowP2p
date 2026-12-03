@@ -1,0 +1,25 @@
+# fabric-ffi —— C ABI 通用二进制 facade（FR-BIND-08 / PFA FD-15）
+#
+# 上层项目（Swallowdesk / 其他）经本 crate 产出的动态库/静态库消费基座：
+# - cdylib   → libfabric_ffi.dylib/.so（桌面 dlopen / Android NDK .so）
+# - staticlib→ libfabric_ffi.a（iOS .xcframework：App Store 禁第三方动态库，仅静态链接）
+# 协议与业务逻辑零复制：FFI 层只做句柄/回调/错误码三机制包装（见 .trae/documents 实施计划）。
+
+[package]
+name = "fabric-ffi"
+description = "PeerFabric C ABI facade（通用二进制交付面）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+# 同时产出动态库与静态库；测试目标由 cargo 自动以 rlib 形态编译，无需显式声明
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+# 唯一消费面 = fabric facade（FR-BIND-06 精神延续：禁触及 fabric-node/convert 内部）
+fabric = { path = "../fabric" }
+serde_json.workspace = true
+serde.workspace = true
+tokio.workspace = true

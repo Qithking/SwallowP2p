@@ -6,6 +6,7 @@ members = [
     "crates/fabric-node",
     "crates/fabric",
     "crates/fabric-tun",
+    "crates/fabric-ffi",
     "cli",
 ]
 

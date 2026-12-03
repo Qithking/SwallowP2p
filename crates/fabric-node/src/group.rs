@@ -123,8 +123,9 @@ struct UsageKey {
     target: String,
 }
 
-/// 成员端本地快照缓存（4.7.3：入组/重连 AUTH 后拉全量快照；notify 携带 revision 触发落后补拉）
-#[derive(Debug, Clone, Default)]
+/// 成员端本地快照缓存（4.7.3：入组/重连 AUTH 后拉全量快照；notify 携带 revision 触发落后补拉；
+/// FFI ffi_group_local_view 载荷，FR-BIND-08）
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct LocalSnapshot {
     pub revision: u64,
     /// G 节点地址（多址 /p2p/ 形态，供补拉）

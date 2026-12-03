@@ -2,8 +2,9 @@
 
 use fabric_convert::peer::PeerId;
 
-/// 连接域事件流（经 fabric facade 上抛给上层，FR-BIND-04 消费面）
-#[derive(Debug, Clone)]
+/// 连接域事件流（经 fabric facade 上抛给上层，FR-BIND-04 消费面；
+/// FFI 事件泵逐条序列化为 JSON 推回调，FR-BIND-08）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum NodeEvent {
     PeerConnected(PeerId),
     PeerDisconnected(PeerId),

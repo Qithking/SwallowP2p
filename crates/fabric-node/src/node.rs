@@ -61,8 +61,8 @@ fn insert_lan_first(list: &mut Vec<String>, addr: String) {
     }
 }
 
-/// 共享运行态（status --json 数据源，PFA 5.3）
-#[derive(Debug, Default, Clone)]
+/// 共享运行态（status --json 数据源，PFA 5.3；FFI ffi_status 载荷，FR-BIND-08）
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SharedState {
     pub peer_id: String,
     pub quic_port: u16,

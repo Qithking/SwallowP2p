@@ -38,8 +38,9 @@ impl SessionIo {
     }
 }
 
-/// 会话限额（PF 5.2/6.2/6.3：上层按能力约束注入，基座只承载机制）
-#[derive(Debug, Clone)]
+/// 会话限额（PF 5.2/6.2/6.3：上层按能力约束注入，基座只承载机制；
+/// FFI JSON 载荷口径：Duration 字段序列化为秒数，FR-BIND-08）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Limits {
     /// 并发会话上限（tcp/uds 默认 2；udp 为会话表上限）
     pub max_sessions: usize,
@@ -48,9 +49,25 @@ pub struct Limits {
     /// UDP 包速率上限（PF 6.3 默认 200）
     pub max_pps: u32,
     /// 会话时长上限（udp/uds 默认 30min）
+    #[serde(with = "serde_duration_secs")]
     pub session_timeout: Duration,
     /// 空闲超时（tcp 默认 5min；udp 空闲回收 60s）
+    #[serde(with = "serde_duration_secs")]
     pub idle_timeout: Duration,
+}
+
+/// Duration ↔ 秒数（serde 无 std Duration 紧凑编码；FFI JSON 载荷统一秒口径）
+mod serde_duration_secs {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S: Serializer>(v: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(v.as_secs())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        Ok(Duration::from_secs(u64::deserialize(d)?))
+    }
 }
 
 impl Default for Limits {
