@@ -322,3 +322,79 @@ fn own_short_id_derives_from_peer() {
     assert_eq!(st.own_short_id, short_id_from_lp(&own));
     let _ = std::fs::remove_dir_all(temp_dir("own-id"));
 }
+
+/// 设备固定口令 upsert（2026-12-03）：verify 通过（fixed=true / expires_at=0）→
+/// 轮换后旧明文失效、新明文通过 → 落盘重载仍可验证 → 至多一条设备固定口令
+#[test]
+fn fixed_token_upsert_verify_and_rotate() {
+    let dir = temp_dir("fixed-upsert");
+    let path = dir.join("tokens.toml");
+    let mut store = TokenStore::load(&path).unwrap();
+    let rec1 = store.upsert_fixed("固定口令", " my-pass-1 ").unwrap();
+    assert_eq!(rec1.id, "tk-fixed", "设备固定口令固定 id，便于绑定层识别");
+    assert!(rec1.fixed && rec1.expires_at == 0, "永久有效口径");
+    assert!(store.verify("my-pass-1").is_some(), "trim 后明文可验证");
+
+    // 轮换：旧明文失效、新明文通过、设备固定口令不并存
+    store.upsert_fixed("固定口令", "my-pass-2").unwrap();
+    assert!(store.verify("my-pass-1").is_none(), "轮换后旧明文须失效");
+    assert!(store.verify("my-pass-2").is_some(), "轮换后新明文须通过");
+    let fixed_n = store
+        .list()
+        .iter()
+        .filter(|t| t.fixed && t.role.is_none())
+        .count();
+    assert_eq!(fixed_n, 1, "设备固定口令至多一条");
+
+    // 落盘保真：重载后新明文仍可验证
+    let back = TokenStore::load(&path).unwrap();
+    assert!(back.verify("my-pass-2").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 设备固定口令轮换不牵连临时口令与组口令（upsert 只回收 role=None 的 fixed 记录）
+#[test]
+fn fixed_upsert_keeps_temp_and_group_tokens() {
+    let dir = temp_dir("fixed-scope");
+    let path = dir.join("tokens.toml");
+    let mut store = TokenStore::load(&path).unwrap();
+    let (_, temp_pt) = store.create("临时口令", false, 3600, None).unwrap();
+    let (_, group_pt) = store
+        .create_group(
+            "group",
+            fabric_node::group::GroupRole::Member,
+            true,
+            0,
+            Some("group".into()),
+        )
+        .unwrap();
+    store.upsert_fixed("固定口令", "fixed-pass").unwrap();
+
+    assert!(
+        store.verify(&temp_pt).is_some(),
+        "临时口令不受固定口令轮换影响"
+    );
+    assert!(
+        store.verify(&group_pt).is_some(),
+        "组口令（fixed=true role=Some）不得被设备固定口令轮换回收"
+    );
+    assert!(store.verify("fixed-pass").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 设备固定口令错误路径：空明文 / 超 64 字符拒绝，且不落盘不破坏既有记录
+#[test]
+fn fixed_upsert_rejects_invalid_plaintext() {
+    let dir = temp_dir("fixed-bad");
+    let path = dir.join("tokens.toml");
+    let mut store = TokenStore::load(&path).unwrap();
+    store.upsert_fixed("固定口令", "good-pass").unwrap();
+    assert!(store.upsert_fixed("固定口令", "   ").is_err(), "空明文拒绝");
+    let long = "x".repeat(65);
+    assert!(
+        store.upsert_fixed("固定口令", &long).is_err(),
+        "超 64 字符拒绝"
+    );
+    assert!(store.verify("good-pass").is_some(), "失败 upsert 不得破坏既有记录");
+    let _ = std::fs::remove_dir_all(&dir);
+}

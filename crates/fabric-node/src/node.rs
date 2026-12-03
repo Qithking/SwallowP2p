@@ -134,6 +134,9 @@ pub struct PeerView {
     /// 对端协议能力集（AUTH 握手双向交换登记，PF v1.7；旧版本对端为空集）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// 对端设备别名（2026-12-03 别名广播：identify agent_version 交换；None = 未广播/旧版本对端）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
 }
 
 /// 会话域组件包（fabric-node 装配时注入；调度器在 runtime 层）
@@ -185,6 +188,8 @@ pub struct FabricNode {
     peers: Arc<Mutex<HashMap<String, PeerConn>>>,
     /// 发现结果缓存（discover 命令数据源；peer → multiaddr 列表）
     known_peers: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// 对端设备别名表（2026-12-03 别名广播：identify Received 登记；节点级保留不清除）
+    peers_alias: Arc<Mutex<HashMap<String, String>>>,
     sessions: Arc<Mutex<HashMap<u64, SessionHandle>>>,
     session_seq: AtomicU64,
     /// 运行时循环命令通道（Dial / Shutdown / Disconnect；auth 模块断连复用）
@@ -259,6 +264,8 @@ impl FabricNode {
             state,
             peers: Arc::new(Mutex::new(HashMap::new())),
             known_peers: Arc::new(Mutex::new(HashMap::new())),
+            // 对端别名表（identify agent_version 交换登记；节点级保留，抗断连周期）
+            peers_alias: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_seq: AtomicU64::new(0),
             cmd_tx,
@@ -434,7 +441,7 @@ impl FabricNode {
 
     // ---------- 口令签发面（批次③绑定层数据源；CLI serve 实例走 IPC 通道） ----------
 
-    /// 签发临时口令（明文仅返回一次；fixed 恒 false——用户自设固定口令属演示断层二，不在此暴露）
+    /// 签发临时口令（明文仅返回一次；fixed 恒 false——用户自设固定口令走 token_fixed_set）
     pub fn token_create(
         &self,
         name: &str,
@@ -445,6 +452,21 @@ impl FabricNode {
             .lock()
             .expect("tokens 锁中毒")
             .create(name, false, ttl_secs, None)
+    }
+
+    /// 设置/轮换设备固定口令（2026-12-03 GUI「固定口令」基座能力）：
+    /// 用户自设明文 → 覆盖既有设备固定口令（组口令/临时口令不受影响），永久有效。
+    /// 返回新记录（仅含哈希，明文不回显）。
+    pub fn token_fixed_set(
+        &self,
+        name: &str,
+        plaintext: &str,
+    ) -> Result<crate::auth::TokenRecord, String> {
+        self.auth
+            .tokens
+            .lock()
+            .expect("tokens 锁中毒")
+            .upsert_fixed(name, plaintext)
     }
 
     /// 口令条目清单（不含哈希与明文）
@@ -642,6 +664,8 @@ impl FabricNode {
                 },
                 // 对端协议能力集（AUTH 握手登记；消费端授权树动作行数据源）
                 capabilities: self.auth.peer_caps_of(peer),
+                // 对端设备别名（identify 广播登记；未广播/旧版本对端 = None）
+                alias: self.peer_alias_of(peer),
             })
             .collect()
     }
@@ -660,6 +684,22 @@ impl FabricNode {
 
     pub(crate) fn remove_known_peer(&self, peer: &str) {
         self.known_peers.lock().expect("poisoned").remove(peer);
+    }
+
+    /// 登记对端设备别名（2026-12-03 别名广播：identify agent_version 交换）。
+    /// 上限 32 字符截断 + 去首尾空白；空串不登记（= 对端未设置别名）。
+    pub(crate) fn note_peer_alias(&self, peer: &str, alias: &str) {
+        let a = alias.trim();
+        if a.is_empty() {
+            return;
+        }
+        let a = a.chars().take(32).collect::<String>();
+        self.peers_alias.lock().expect("poisoned").insert(peer.to_string(), a);
+    }
+
+    /// 读取对端别名（peers_snapshot 数据源；未登记 = None）
+    pub fn peer_alias_of(&self, peer: &str) -> Option<String> {
+        self.peers_alias.lock().expect("poisoned").get(peer).cloned()
     }
 
     pub(crate) fn next_session_id(&self) -> u64 {

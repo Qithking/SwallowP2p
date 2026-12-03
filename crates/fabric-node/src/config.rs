@@ -37,6 +37,10 @@ pub struct NodeConfig {
     pub relay_role: bool,
     /// 本地 IPC 查询套接字（PF 4.6.6 M2 IPC；None = `~/.fabric/ipc.sock` 缺省布局）
     pub ipc_sock: Option<PathBuf>,
+    /// 设备别名（2026-12-03 别名广播）：经 identify agent_version 字段广播给对端，
+    /// 对端在 peers 快照 alias 字段展示（显示规则：别名优先，无则设备代码）。
+    /// 构造期固定——运行中修改需节点重启生效；None/空 = 不广播（对端显示设备代码）
+    pub alias: Option<String>,
     /// id+口令连接认证（PF v1.3 4.6：服务端凭据路径等）
     pub auth: AuthConfig,
     /// 持久目标表（[[peer]]：短 id + 地址 + 口令；PF v1.3 4.6.4，FileConfig.peer 透传）
@@ -98,6 +102,8 @@ impl Default for NodeConfig {
             allow_file: None,
             relay_role: false,
             ipc_sock: None,
+            // 别名缺省不广播（显示回退设备代码）
+            alias: None,
             auth: AuthConfig::default(),
             peers: Vec::new(),
             group: GroupConfig::default(),

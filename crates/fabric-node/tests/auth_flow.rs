@@ -50,6 +50,17 @@ impl Env {
 /// - `with_credential=false`：B 不登记凭据（未验证拒业务场景）
 /// - `wrong_token=true`：B 登记错误口令（口令错断连 / 限速场景）
 async fn setup(with_credential: bool, wrong_token: bool, ttl_secs: u64) -> Env {
+    setup_with(with_credential, wrong_token, ttl_secs, None, None).await
+}
+
+/// setup 的别名广播变体（2026-12-03 别名广播测试用）：两端可分别设置 NodeConfig.alias
+async fn setup_with(
+    with_credential: bool,
+    wrong_token: bool,
+    ttl_secs: u64,
+    alias_a: Option<String>,
+    alias_b: Option<String>,
+) -> Env {
     let dir = std::env::temp_dir().join(format!(
         "fabric-auth-it-{}-{}",
         std::process::id(),
@@ -72,6 +83,7 @@ async fn setup(with_credential: bool, wrong_token: bool, ttl_secs: u64) -> Env {
         key_file: Some(dir.join("a.key")),
         allow_file: Some(dir.join("allow-a.toml")),
         auth: AuthConfig { tokens_file: Some(tokens_file.clone()) },
+        alias: alias_a,
         ..NodeConfig::default()
     };
     let (a, _a_events) =
@@ -96,6 +108,7 @@ async fn setup(with_credential: bool, wrong_token: bool, ttl_secs: u64) -> Env {
         key_file: Some(dir.join("b.key")),
         allow_file: Some(dir.join("allow-b.toml")),
         auth: AuthConfig { tokens_file: Some(dir.join("tokens-b.toml")) },
+        alias: alias_b,
         ..NodeConfig::default()
     };
     let (b, _b_events) =
@@ -379,7 +392,6 @@ async fn capabilities_exchanged_on_handshake() {
 
     let a_addr = wait_dial_addr(&a).await;
     let a_short = fabric_node::short_id_of(&a.peer_id()).expect("A 短 id");
-    let b_short = fabric_node::short_id_of(&b.peer_id()).expect("B 短 id");
     b.add_credential(&a_short, &a_addr, &correct, "auth-it-caps");
 
     b.dial(&a_addr).await.expect("B 拨 A");
@@ -411,4 +423,45 @@ async fn capabilities_exchanged_on_handshake() {
     let _ = b.shutdown().await;
     let _ = a.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 别名广播（2026-12-03）：identify agent_version 交换 → 对端 PeerView.alias 登记。
+/// A 广播别名、B 不设置 → B 视角 A.alias=Some；A 视角 B.agent_version 为空串 = 未广播不登记。
+/// 别名在 AUTH 之前即可得（identify 握手先于口令验证）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alias_broadcast_via_identify() {
+    let env = setup_with(true, false, 3600, Some("书房共享端".to_string()), None).await;
+    env.b.dial(&env.dial_addr).await.expect("拨号成功");
+    env.b
+        .wait_connected(&env.a.peer_id(), Duration::from_secs(10))
+        .await
+        .expect("建连");
+
+    // identify Received 异步到达：轮询 B 侧快照中 A 的 alias 登记事实
+    let mut got: Option<String> = None;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        got = env
+            .b
+            .peers_snapshot()
+            .iter()
+            .find(|p| p.peer_id == env.a.peer_id())
+            .and_then(|p| p.alias.clone());
+        if got.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        got.as_deref(),
+        Some("书房共享端"),
+        "B 侧应经 identify 登记A 的广播别名"
+    );
+    // B 未设置别名（agent_version 空串）→ A 侧不登记
+    let snap_a = env.a.peers_snapshot();
+    let b_view = snap_a
+        .iter()
+        .find(|p| p.peer_id == env.b.peer_id())
+        .expect("A 侧应有 B 视图");
+    assert_eq!(b_view.alias, None, "B 未广播别名时 A 侧 alias 须为 None");
+    env.shutdown().await;
 }

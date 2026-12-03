@@ -662,6 +662,9 @@ fn handle_behaviour_event(
                 for addr in &info.listen_addrs {
                     node.add_known_peer(peer_id.to_string(), addr.to_string());
                 }
+                // 对端设备别名登记（2026-12-03 别名广播：agent_version 自由字段携带，
+                // 空串 = 对端未设置别名不登记；identify 在 AUTH 前完成，别名先于授权可得）
+                node.note_peer_alias(&peer_id.to_string(), &info.agent_version);
                 if info.protocols.iter().any(|p| *p == "/rendezvous/1.0.0") {
                     maybe_register_rendezvous(node, swarm, peer_id);
                 }

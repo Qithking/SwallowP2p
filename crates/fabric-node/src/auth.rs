@@ -162,6 +162,33 @@ impl TokenStore {
         Ok((rec, plaintext))
     }
 
+    /// 设置/轮换设备固定口令（2026-12-03 GUI「固定口令」：用户自设明文，区别于 create 的随机明文）。
+    /// 撤销既有设备固定口令（组口令 fixed=true 但 role=Some，不在撤销范围），新记录 fixed=true、
+    /// expires_at=0 永久有效；明文不落盘不回显，仅存哈希。
+    pub fn upsert_fixed(&mut self, name: &str, plaintext: &str) -> Result<TokenRecord, String> {
+        let plaintext = plaintext.trim();
+        if plaintext.is_empty() {
+            return Err("固定口令不能为空".into());
+        }
+        if plaintext.chars().count() > 64 {
+            return Err("固定口令过长（≤64 字符）".into());
+        }
+        // 同义设备固定口令不并存；组口令不受影响
+        self.tokens.retain(|t| !(t.fixed && t.role.is_none()));
+        let rec = TokenRecord {
+            id: "tk-fixed".into(),
+            name: name.to_string(),
+            hash: hash_token(plaintext),
+            fixed: true,
+            expires_at: 0,
+            created_at: unix_now(),
+            role: None,
+        };
+        self.tokens.push(rec.clone());
+        self.save()?;
+        Ok(rec)
+    }
+
     /// 签发组口令（PF v1.4 4.7.1：组口令含角色位，首版单个共享组口令；管理员轮换随 rotate）
     pub fn create_group(
         &mut self,

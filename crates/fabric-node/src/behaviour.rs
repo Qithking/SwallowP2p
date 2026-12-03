@@ -101,7 +101,10 @@ impl FabricBehaviour {
             libp2p::identify::Config::new(
                 "/fabric/id/1.0.0".to_string(),
                 keypair.public(),
-            ),
+            )
+            // 设备别名经 agent_version 自由字段广播（2026-12-03 别名广播）：
+            // None/空传空串，对端识别空串 = 未设置别名（显示回退设备代码）
+            .with_agent_version(cfg.alias.clone().unwrap_or_default()),
         );
         let ping = libp2p::ping::Behaviour::new(libp2p::ping::Config::new());
 

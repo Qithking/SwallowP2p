@@ -75,6 +75,7 @@ fn peer_view_serde_roundtrip_via_facade() {
         grant: Some("fixed-token".to_string()),
         usage: None,
         capabilities: vec!["/peercap/cast/1.0.0".to_string()],
+        alias: None,
     };
     let back: PeerView = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
     assert_eq!(back.short_id, "0123456789abcdef");
