@@ -571,8 +571,8 @@ async fn cast_end_to_end() {
     )
     .expect("提供端节点创建失败");
 
-    // 本机 provider 创建 channel 并持有帧注入口（反馈接收端仅保活）
-    let (sink, _fb_rx) = hub.provide("ch1").expect("channel 注册失败");
+    // 本机 provider 创建 channel 并持有帧注入口（反馈/事件接收端仅保活）
+    let (sink, _fb_rx, _ev_rx) = hub.provide("ch1").expect("channel 注册失败");
 
     // 建链
     let a_addr = wait_listen(&a).await;

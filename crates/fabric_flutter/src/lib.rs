@@ -4,4 +4,8 @@
 //! Rust 侧仅依赖 fabric facade（FR-BIND-06：禁止触及 fabric-node / fabric-convert 内部）。
 
 pub mod api;
+pub mod cast;
+mod bus;
+pub mod chat;
+pub mod files;
 mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. This line may not be accurate, and you can change it according to your needs. */

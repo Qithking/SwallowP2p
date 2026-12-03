@@ -25,6 +25,7 @@ fn pv(short: &str, pid: &str, dir: &str, src_used: u64) -> PeerView {
             },
             as_consumer: UsageQuad::default(),
         }),
+        capabilities: vec![],
     }
 }
 

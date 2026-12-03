@@ -55,7 +55,7 @@ extension NodeEventDtoPatterns on NodeEventDto {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( NodeEventDto_PeerConnected value)?  peerConnected,TResult Function( NodeEventDto_PeerDisconnected value)?  peerDisconnected,TResult Function( NodeEventDto_StreamInbound value)?  streamInbound,TResult Function( NodeEventDto_Violation value)?  violation,TResult Function( NodeEventDto_SessionClosed value)?  sessionClosed,TResult Function( NodeEventDto_AddressChanged value)?  addressChanged,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( NodeEventDto_PeerConnected value)?  peerConnected,TResult Function( NodeEventDto_PeerDisconnected value)?  peerDisconnected,TResult Function( NodeEventDto_StreamInbound value)?  streamInbound,TResult Function( NodeEventDto_Violation value)?  violation,TResult Function( NodeEventDto_SessionClosed value)?  sessionClosed,TResult Function( NodeEventDto_AddressChanged value)?  addressChanged,TResult Function( NodeEventDto_PeerVerified value)?  peerVerified,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case NodeEventDto_PeerConnected() when peerConnected != null:
@@ -64,7 +64,8 @@ return peerDisconnected(_that);case NodeEventDto_StreamInbound() when streamInbo
 return streamInbound(_that);case NodeEventDto_Violation() when violation != null:
 return violation(_that);case NodeEventDto_SessionClosed() when sessionClosed != null:
 return sessionClosed(_that);case NodeEventDto_AddressChanged() when addressChanged != null:
-return addressChanged(_that);case _:
+return addressChanged(_that);case NodeEventDto_PeerVerified() when peerVerified != null:
+return peerVerified(_that);case _:
   return orElse();
 
 }
@@ -82,7 +83,7 @@ return addressChanged(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( NodeEventDto_PeerConnected value)  peerConnected,required TResult Function( NodeEventDto_PeerDisconnected value)  peerDisconnected,required TResult Function( NodeEventDto_StreamInbound value)  streamInbound,required TResult Function( NodeEventDto_Violation value)  violation,required TResult Function( NodeEventDto_SessionClosed value)  sessionClosed,required TResult Function( NodeEventDto_AddressChanged value)  addressChanged,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( NodeEventDto_PeerConnected value)  peerConnected,required TResult Function( NodeEventDto_PeerDisconnected value)  peerDisconnected,required TResult Function( NodeEventDto_StreamInbound value)  streamInbound,required TResult Function( NodeEventDto_Violation value)  violation,required TResult Function( NodeEventDto_SessionClosed value)  sessionClosed,required TResult Function( NodeEventDto_AddressChanged value)  addressChanged,required TResult Function( NodeEventDto_PeerVerified value)  peerVerified,}){
 final _that = this;
 switch (_that) {
 case NodeEventDto_PeerConnected():
@@ -91,7 +92,8 @@ return peerDisconnected(_that);case NodeEventDto_StreamInbound():
 return streamInbound(_that);case NodeEventDto_Violation():
 return violation(_that);case NodeEventDto_SessionClosed():
 return sessionClosed(_that);case NodeEventDto_AddressChanged():
-return addressChanged(_that);}
+return addressChanged(_that);case NodeEventDto_PeerVerified():
+return peerVerified(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -105,7 +107,7 @@ return addressChanged(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( NodeEventDto_PeerConnected value)?  peerConnected,TResult? Function( NodeEventDto_PeerDisconnected value)?  peerDisconnected,TResult? Function( NodeEventDto_StreamInbound value)?  streamInbound,TResult? Function( NodeEventDto_Violation value)?  violation,TResult? Function( NodeEventDto_SessionClosed value)?  sessionClosed,TResult? Function( NodeEventDto_AddressChanged value)?  addressChanged,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( NodeEventDto_PeerConnected value)?  peerConnected,TResult? Function( NodeEventDto_PeerDisconnected value)?  peerDisconnected,TResult? Function( NodeEventDto_StreamInbound value)?  streamInbound,TResult? Function( NodeEventDto_Violation value)?  violation,TResult? Function( NodeEventDto_SessionClosed value)?  sessionClosed,TResult? Function( NodeEventDto_AddressChanged value)?  addressChanged,TResult? Function( NodeEventDto_PeerVerified value)?  peerVerified,}){
 final _that = this;
 switch (_that) {
 case NodeEventDto_PeerConnected() when peerConnected != null:
@@ -114,7 +116,8 @@ return peerDisconnected(_that);case NodeEventDto_StreamInbound() when streamInbo
 return streamInbound(_that);case NodeEventDto_Violation() when violation != null:
 return violation(_that);case NodeEventDto_SessionClosed() when sessionClosed != null:
 return sessionClosed(_that);case NodeEventDto_AddressChanged() when addressChanged != null:
-return addressChanged(_that);case _:
+return addressChanged(_that);case NodeEventDto_PeerVerified() when peerVerified != null:
+return peerVerified(_that);case _:
   return null;
 
 }
@@ -131,7 +134,7 @@ return addressChanged(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String peerId)?  peerConnected,TResult Function( String peerId)?  peerDisconnected,TResult Function( String peerId,  String proto)?  streamInbound,TResult Function( String peerId,  String kind,  int count)?  violation,TResult Function( String peerId,  String proto,  String reason,  BigInt bytesTx,  BigInt bytesRx)?  sessionClosed,TResult Function( List<String> addrs)?  addressChanged,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String peerId)?  peerConnected,TResult Function( String peerId)?  peerDisconnected,TResult Function( String peerId,  String proto)?  streamInbound,TResult Function( String peerId,  String kind,  int count)?  violation,TResult Function( String peerId,  String proto,  String reason,  BigInt bytesTx,  BigInt bytesRx)?  sessionClosed,TResult Function( List<String> addrs)?  addressChanged,TResult Function( String peerId)?  peerVerified,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case NodeEventDto_PeerConnected() when peerConnected != null:
 return peerConnected(_that.peerId);case NodeEventDto_PeerDisconnected() when peerDisconnected != null:
@@ -139,7 +142,8 @@ return peerDisconnected(_that.peerId);case NodeEventDto_StreamInbound() when str
 return streamInbound(_that.peerId,_that.proto);case NodeEventDto_Violation() when violation != null:
 return violation(_that.peerId,_that.kind,_that.count);case NodeEventDto_SessionClosed() when sessionClosed != null:
 return sessionClosed(_that.peerId,_that.proto,_that.reason,_that.bytesTx,_that.bytesRx);case NodeEventDto_AddressChanged() when addressChanged != null:
-return addressChanged(_that.addrs);case _:
+return addressChanged(_that.addrs);case NodeEventDto_PeerVerified() when peerVerified != null:
+return peerVerified(_that.peerId);case _:
   return orElse();
 
 }
@@ -157,7 +161,7 @@ return addressChanged(_that.addrs);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String peerId)  peerConnected,required TResult Function( String peerId)  peerDisconnected,required TResult Function( String peerId,  String proto)  streamInbound,required TResult Function( String peerId,  String kind,  int count)  violation,required TResult Function( String peerId,  String proto,  String reason,  BigInt bytesTx,  BigInt bytesRx)  sessionClosed,required TResult Function( List<String> addrs)  addressChanged,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String peerId)  peerConnected,required TResult Function( String peerId)  peerDisconnected,required TResult Function( String peerId,  String proto)  streamInbound,required TResult Function( String peerId,  String kind,  int count)  violation,required TResult Function( String peerId,  String proto,  String reason,  BigInt bytesTx,  BigInt bytesRx)  sessionClosed,required TResult Function( List<String> addrs)  addressChanged,required TResult Function( String peerId)  peerVerified,}) {final _that = this;
 switch (_that) {
 case NodeEventDto_PeerConnected():
 return peerConnected(_that.peerId);case NodeEventDto_PeerDisconnected():
@@ -165,7 +169,8 @@ return peerDisconnected(_that.peerId);case NodeEventDto_StreamInbound():
 return streamInbound(_that.peerId,_that.proto);case NodeEventDto_Violation():
 return violation(_that.peerId,_that.kind,_that.count);case NodeEventDto_SessionClosed():
 return sessionClosed(_that.peerId,_that.proto,_that.reason,_that.bytesTx,_that.bytesRx);case NodeEventDto_AddressChanged():
-return addressChanged(_that.addrs);}
+return addressChanged(_that.addrs);case NodeEventDto_PeerVerified():
+return peerVerified(_that.peerId);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -179,7 +184,7 @@ return addressChanged(_that.addrs);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String peerId)?  peerConnected,TResult? Function( String peerId)?  peerDisconnected,TResult? Function( String peerId,  String proto)?  streamInbound,TResult? Function( String peerId,  String kind,  int count)?  violation,TResult? Function( String peerId,  String proto,  String reason,  BigInt bytesTx,  BigInt bytesRx)?  sessionClosed,TResult? Function( List<String> addrs)?  addressChanged,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String peerId)?  peerConnected,TResult? Function( String peerId)?  peerDisconnected,TResult? Function( String peerId,  String proto)?  streamInbound,TResult? Function( String peerId,  String kind,  int count)?  violation,TResult? Function( String peerId,  String proto,  String reason,  BigInt bytesTx,  BigInt bytesRx)?  sessionClosed,TResult? Function( List<String> addrs)?  addressChanged,TResult? Function( String peerId)?  peerVerified,}) {final _that = this;
 switch (_that) {
 case NodeEventDto_PeerConnected() when peerConnected != null:
 return peerConnected(_that.peerId);case NodeEventDto_PeerDisconnected() when peerDisconnected != null:
@@ -187,7 +192,8 @@ return peerDisconnected(_that.peerId);case NodeEventDto_StreamInbound() when str
 return streamInbound(_that.peerId,_that.proto);case NodeEventDto_Violation() when violation != null:
 return violation(_that.peerId,_that.kind,_that.count);case NodeEventDto_SessionClosed() when sessionClosed != null:
 return sessionClosed(_that.peerId,_that.proto,_that.reason,_that.bytesTx,_that.bytesRx);case NodeEventDto_AddressChanged() when addressChanged != null:
-return addressChanged(_that.addrs);case _:
+return addressChanged(_that.addrs);case NodeEventDto_PeerVerified() when peerVerified != null:
+return peerVerified(_that.peerId);case _:
   return null;
 
 }
@@ -605,6 +611,72 @@ class _$NodeEventDto_AddressChangedCopyWithImpl<$Res>
   return _then(NodeEventDto_AddressChanged(
 addrs: null == addrs ? _self._addrs : addrs // ignore: cast_nullable_to_non_nullable
 as List<String>,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class NodeEventDto_PeerVerified extends NodeEventDto {
+  const NodeEventDto_PeerVerified({required this.peerId}): super._();
+  
+
+ final  String peerId;
+
+/// Create a copy of NodeEventDto
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$NodeEventDto_PeerVerifiedCopyWith<NodeEventDto_PeerVerified> get copyWith => _$NodeEventDto_PeerVerifiedCopyWithImpl<NodeEventDto_PeerVerified>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is NodeEventDto_PeerVerified&&(identical(other.peerId, peerId) || other.peerId == peerId));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,peerId);
+
+@override
+String toString() {
+  return 'NodeEventDto.peerVerified(peerId: $peerId)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $NodeEventDto_PeerVerifiedCopyWith<$Res> implements $NodeEventDtoCopyWith<$Res> {
+  factory $NodeEventDto_PeerVerifiedCopyWith(NodeEventDto_PeerVerified value, $Res Function(NodeEventDto_PeerVerified) _then) = _$NodeEventDto_PeerVerifiedCopyWithImpl;
+@useResult
+$Res call({
+ String peerId
+});
+
+
+
+
+}
+/// @nodoc
+class _$NodeEventDto_PeerVerifiedCopyWithImpl<$Res>
+    implements $NodeEventDto_PeerVerifiedCopyWith<$Res> {
+  _$NodeEventDto_PeerVerifiedCopyWithImpl(this._self, this._then);
+
+  final NodeEventDto_PeerVerified _self;
+  final $Res Function(NodeEventDto_PeerVerified) _then;
+
+/// Create a copy of NodeEventDto
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? peerId = null,}) {
+  return _then(NodeEventDto_PeerVerified(
+peerId: null == peerId ? _self.peerId : peerId // ignore: cast_nullable_to_non_nullable
+as String,
   ));
 }
 

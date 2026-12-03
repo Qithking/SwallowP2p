@@ -257,7 +257,9 @@ pub(crate) fn spawn_loop(
                         // 幂等拨号（稳定性修复）：对端已连接或连接在建（Dialing/Handshaking/Connected）
                         // 时跳过重复拨号——否则每次出站会话都新建一条连接且旧连接不关，
                         // 长期运行连接泄漏，并发场景下活跃连接被杀（churn 测试实证）。
-                        let in_flight = extract_peer_id(&addr)
+                        let in_flight_pid = extract_peer_id(&addr);
+                        let in_flight = in_flight_pid
+                            .as_ref()
                             .and_then(|p| node.peer_state(&p.to_string()))
                             .is_some_and(|s| {
                                 matches!(
@@ -266,6 +268,29 @@ pub(crate) fn spawn_loop(
                                 )
                             });
                         let r = if in_flight {
+                            // 幂等命中恢复 PF v1.3 4.6.4「持有凭据即发起」语义：首连由对端
+                            // 发起（本端为 Listener 侧）时自动验证不触发，连接复用后本端
+                            // 永远缺 grants/allow 登记（反向拓扑入站子流被 FR-GATE-06 拒）。
+                            // 等连接就绪后、本端未验证过对端才补发；无凭据 run_auth_client
+                            // 自会跳过，重复验证由 server 端幂等（register_allow 短路）兜住。
+                            if let Some(pid) = in_flight_pid {
+                                let n = node.clone();
+                                tokio::spawn(async move {
+                                    let ps = pid.to_string();
+                                    // 幂等命中可能处于 Dialing/Handshaking，等建连再补发
+                                    if n.wait_connected(&ps, Duration::from_secs(5)).await.is_err() {
+                                        return;
+                                    }
+                                    if n.auth.client_verified.is_verified(&ps) {
+                                        return; // 本端已向对端完成过 client 验证，无需补发
+                                    }
+                                    if let Err(e) = crate::auth::run_auth_client(&n, pid).await {
+                                        // 复用连接可能已承载对端已验证的业务，失败仅告警
+                                        // 不断连（第零道防线由对端 Gate 兜底）
+                                        tracing::warn!(peer = %ps, err = %e, "复用连接补发口令验证失败");
+                                    }
+                                });
+                            }
                             Ok(())
                         } else {
                             swarm.dial(addr).map_err(|e| e.to_string())
@@ -1221,7 +1246,14 @@ async fn echo_exchange(stream: libp2p::Stream, msg: &[u8], timeout: Duration) ->
                         return Ok(out);
                     }
                 }
-                FrameKind::Close => return Ok(out),
+                FrameKind::Close => {
+                    // 对端 Close = 拒绝/未完成回显（Gate Deny 发 Close，runtime.rs:853），
+                    // 不得吞成 Ok（拒绝语义须上抛；正常回显以 EOM 结束不受影响）
+                    return Err(FabricError::NetUnreachable(format!(
+                        "对端拒绝: {}",
+                        String::from_utf8_lossy(&frame.payload)
+                    )));
+                }
                 _ => {}
             },
         }

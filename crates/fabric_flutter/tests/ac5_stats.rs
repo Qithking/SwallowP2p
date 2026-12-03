@@ -20,6 +20,7 @@ fn pv(short: &str, pid: &str) -> PeerView {
         sessions: vec![],
         grant: None,
         usage: Some(PeerUsageSummary::default()),
+        capabilities: vec![],
     }
 }
 

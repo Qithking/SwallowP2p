@@ -9,10 +9,10 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ensure_member_conn`, `group_peers_load_from`, `group_peers_load`, `group_peers_save`, `member_snapshot`, `min_opt`, `node`, `quad_dto`, `session_dto`, `short_of`, `src_used_of`, `status_dto`
+// These functions are ignored because they are not marked as `pub`: `ensure_member_conn`, `group_peers_load_from`, `group_peers_load`, `group_peers_save`, `member_snapshot`, `min_opt`, `peer_addr_of`, `quad_dto`, `session_dto`, `short_of`, `src_used_of`, `status_dto`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventBus`, `GroupPeerFile`, `GroupPeerRec`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `grants_tree`, `group_entries_dto`, `group_members_dto`, `init_with_ports`, `out_stats_tree`, `peer_id_of_addr`, `shares_tree`, `use_stats_tree`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `grants_tree`, `group_entries_dto`, `group_members_dto`, `init_with_ports`, `node`, `out_stats_tree`, `peer_id_of_addr`, `shares_tree`, `use_stats_tree`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `new`, `publish`, `subscribe`
 
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
@@ -471,6 +471,10 @@ sealed class NodeEventDto with _$NodeEventDto {
   /// 本机地址变化
   const factory NodeEventDto.addressChanged({required List<String> addrs}) =
       NodeEventDto_AddressChanged;
+
+  /// AUTH 口令验证完成（PF v1.7：能力交换落账时点，触发上层重拉快照/授权树）
+  const factory NodeEventDto.peerVerified({required String peerId}) =
+      NodeEventDto_PeerVerified;
 }
 
 /// 源端统计——单权限（proto 聚合）行（「我的统计」占比表 + 谁在使用明细卡）
@@ -534,6 +538,9 @@ class PeerDto {
   /// fixed-token / temp-token；None = 未登记授权
   final String? grant;
 
+  /// 对端协议能力集（AUTH 握手双向交换登记，PF v1.7；旧版本对端为空集）
+  final List<String> capabilities;
+
   const PeerDto({
     required this.shortId,
     required this.peerId,
@@ -541,6 +548,7 @@ class PeerDto {
     required this.viaRelay,
     required this.sessions,
     this.grant,
+    required this.capabilities,
   });
 
   @override
@@ -550,7 +558,8 @@ class PeerDto {
       direction.hashCode ^
       viaRelay.hashCode ^
       sessions.hashCode ^
-      grant.hashCode;
+      grant.hashCode ^
+      capabilities.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -562,7 +571,8 @@ class PeerDto {
           direction == other.direction &&
           viaRelay == other.viaRelay &&
           sessions == other.sessions &&
-          grant == other.grant;
+          grant == other.grant &&
+          capabilities == other.capabilities;
 }
 
 /// 单对端双向用量汇总（usage_peer_summary）

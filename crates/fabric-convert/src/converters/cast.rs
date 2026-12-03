@@ -40,6 +40,7 @@ use super::{abort_register, abort_trigger, abort_unregister, AbortMap, SessionGu
 use crate::converter::{Converter, SessionCtx, SessionIo};
 use crate::error::FabricError;
 use crate::frame::{Frame, FrameKind, MAX_PAYLOAD_BYTES};
+use crate::peer::PeerId;
 
 /// 12B 视频帧头（FR-CAST-02 降级承载）：stream 4 + seq 4 + ts_ms 4
 pub const CAST_HEADER_LEN: usize = 12;
@@ -153,6 +154,16 @@ pub enum CastEvent {
     Closed,
 }
 
+/// provider 侧观众接入/断开事件（PF v1.6 8.7.3 viewer 接入提示：基座最小补法，
+/// 在观众计数变更点上抛，供共享方弹窗提示；Feedback 通道保持独立不受影响）
+#[derive(Debug)]
+pub enum ProviderEvent {
+    /// 观众接入（fan-out 注册成功、上限检查通过后上抛）
+    ViewerJoined { peer: PeerId },
+    /// 观众断开（会话退出、计数回退后上抛；CAST-004 拒绝路径不上抛）
+    ViewerLeft { peer: PeerId },
+}
+
 /// 角色信封（子流第二帧 META 承载）
 /// （fuzz 暴露）公开 struct 供 cargo-fuzz 目标解析，生产语义不变。
 #[doc(hidden)]
@@ -168,12 +179,17 @@ struct TierMeta {
 }
 
 /// channel 状态面：帧广播 + 反馈汇聚 + 观众计数
+/// （feedbacks/events/viewers 用 Arc 包装：观众会话循环前克隆后释放 Arc<Channel>，
+/// 保证 take_provider 注销后 Channel 真正 drop → frames Sender drop → 既有观众
+/// 会话 rx Closed 退出，否则会话持有 Arc 令注销语义失效）
 struct Channel {
     /// provider 裸帧 → 全体观众（观众 Lagged = 丢帧继续，实时流"最新帧优先"）
     frames: broadcast::Sender<Bytes>,
     /// 观众反馈 → provider 上层
-    feedbacks: mpsc::Sender<Feedback>,
-    viewers: AtomicUsize,
+    feedbacks: Arc<mpsc::Sender<Feedback>>,
+    /// 观众接入/断开事件 → provider 上层（v1.6 8.7.3）
+    events: Arc<mpsc::Sender<ProviderEvent>>,
+    viewers: Arc<AtomicUsize>,
 }
 
 /// CastHub —— channel 注册表（本机 provider 与 viewer 的共享状态面）
@@ -194,12 +210,13 @@ impl CastHub {
         Self { channels: Default::default(), watches: Default::default() }
     }
 
-    /// 本机 provider 创建 channel：返回帧注入口（填 12B 头广播）与反馈消费端。
+    /// 本机 provider 创建 channel：返回帧注入口（填 12B 头广播）、反馈消费端、
+    /// 观众接入/断开事件通道（v1.6 8.7.3）。
     /// 重名重复创建 → CAST-002。
     pub fn provide(
         &self,
         channel: &str,
-    ) -> Result<(FrameSink, mpsc::Receiver<Feedback>), FabricError> {
+    ) -> Result<(FrameSink, mpsc::Receiver<Feedback>, mpsc::Receiver<ProviderEvent>), FabricError> {
         if channel.is_empty() {
             return Err(FabricError::Cast("CAST-002 channel 为空".into()));
         }
@@ -209,11 +226,24 @@ impl CastHub {
         }
         let (tx, _rx) = broadcast::channel(256);
         let (ftx, frx) = mpsc::channel(64);
+        let (etx, erx) = mpsc::channel(64);
         m.insert(
             channel.to_string(),
-            Arc::new(Channel { frames: tx.clone(), feedbacks: ftx, viewers: AtomicUsize::new(0) }),
+            Arc::new(Channel {
+                frames: tx.clone(),
+                feedbacks: Arc::new(ftx),
+                events: Arc::new(etx),
+                viewers: Arc::new(AtomicUsize::new(0)),
+            }),
         );
-        Ok((FrameSink::new(tx), frx))
+        Ok((FrameSink::new(tx), frx, erx))
+    }
+
+    /// 注销 provider channel（上层 cast_stop 双端停止语义，v1.6 8.7.3 缺口补法）：
+    /// Channel 随移除 drop → frames Sender drop → 既有观众会话广播 Closed 退出；
+    /// 未注册返回 false。注销后可重新 provide（重共享）。
+    pub fn take_provider(&self, channel: &str) -> bool {
+        self.channels.lock().expect("poisoned").remove(channel).is_some()
     }
 
     /// 本机 viewer 注册观看：返回事件流（帧/档位/断开）与反馈槽（上层更新最新值）。
@@ -404,6 +434,7 @@ impl StreamCast {
         let prev = channel.viewers.fetch_add(1, Ordering::AcqRel);
         if prev + 1 > self.cfg.max_viewers {
             channel.viewers.fetch_sub(1, Ordering::AcqRel);
+            // 拒绝路径不上抛事件（未成功接入）
             let _ = io
                 .writer
                 .send(Frame::close(format!(
@@ -417,7 +448,16 @@ impl StreamCast {
                 self.cfg.max_viewers
             )));
         }
+        // v1.6 8.7.3：接入成功后上抛 ViewerJoined（供共享方弹窗提示）
+        let _ = channel.events.try_send(ProviderEvent::ViewerJoined { peer: ctx.peer.clone() });
         let mut rx = channel.frames.subscribe();
+        // 克隆循环所需字段并释放 Arc<Channel>：上层 take_provider 注销后 Channel 才
+        // 能真正 drop（frames Sender drop → rx Closed → 本会话退出），否则会话持有
+        // Arc 令注销失效（ViewerLeft 永不上抛）
+        let feedbacks = Arc::clone(&channel.feedbacks);
+        let events = Arc::clone(&channel.events);
+        let viewers = Arc::clone(&channel.viewers);
+        drop(channel);
         let idle = ctx.limits.idle_timeout;
         let deadline = tokio::time::Instant::now() + self.cfg.session_timeout;
         let rate = super::RateGate::new(self.cfg.bandwidth_bps);
@@ -442,7 +482,7 @@ impl StreamCast {
                                 continue;
                             }
                             if let Some(fb) = Feedback::decode(&f.payload) {
-                                let _ = channel.feedbacks.try_send(fb);
+                                let _ = feedbacks.try_send(fb);
                             }
                         }
                         _ => {}
@@ -461,7 +501,9 @@ impl StreamCast {
                 },
             }
         }
-        channel.viewers.fetch_sub(1, Ordering::AcqRel);
+        viewers.fetch_sub(1, Ordering::AcqRel);
+        // v1.6 8.7.3：会话退出（计数回退）后上抛 ViewerLeft
+        let _ = events.try_send(ProviderEvent::ViewerLeft { peer: ctx.peer.clone() });
         out
     }
 
@@ -640,7 +682,7 @@ mod tests {
     #[tokio::test]
     async fn framesink_fills_header_and_rejects_oversize() {
         let hub = CastHub::new();
-        let (sink, _fb) = hub.provide("ch").unwrap();
+        let (sink, _fb, _ev) = hub.provide("ch").unwrap();
         // 头部自填：stream=0、seq 自增、ts 递增
         let mut sub = sink.tx.subscribe();
         sink.send(b"frame-a".to_vec()).unwrap();
@@ -661,7 +703,7 @@ mod tests {
     async fn e2e_provide_fanout_two_viewers() {
         let hub = Arc::new(CastHub::new());
         let cast = Arc::new(StreamCast::with_hub(cfg(), hub.clone()));
-        let (sink, mut fb_rx) = hub.provide("screen").unwrap();
+        let (sink, mut fb_rx, _ev_rx) = hub.provide("screen").unwrap();
 
         // 两个观众拨入 op=provide（独立 session_id，避免 abort 表键冲突）
         let mut vs = Vec::new();
@@ -698,7 +740,7 @@ mod tests {
         c.max_viewers = 1;
         let hub = Arc::new(CastHub::new());
         let cast = Arc::new(StreamCast::with_hub(c, hub.clone()));
-        let (_sink, _fb) = hub.provide("ch1").unwrap();
+        let (_sink, _fb, _ev) = hub.provide("ch1").unwrap();
         // 第一个会话保持运行（占住观众槽），第二个拨入被拒
         let (_r1, _w1, h1) = dial(cast.clone(), "ch1", "provide", 1).await;
         tokio::time::sleep(Duration::from_millis(WAIT_MS)).await;
@@ -849,5 +891,58 @@ mod tests {
         let _ = r2;
         // 释放第一个
         let _ = h1.await;
+    }
+
+    /// viewer 接入事件（PF v1.6 8.7.3 基座最小补）：观众拨入成功后
+    /// provider 上层经独立事件通道收到 ViewerJoined{peer}，Feedback 通道不受影响
+    #[tokio::test]
+    async fn e2e_provider_viewer_joined_event() {
+        let hub = Arc::new(CastHub::new());
+        let cast = Arc::new(StreamCast::with_hub(cfg(), hub.clone()));
+        let (_sink, mut fb_rx, mut ev_rx) = hub.provide("ch-ev1").unwrap();
+        let (_r, _w, h) = dial(cast.clone(), "ch-ev1", "provide", 10).await;
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv()).await.unwrap().unwrap();
+        match ev {
+            ProviderEvent::ViewerJoined { peer } => assert_eq!(peer, PeerId::new("12D3KooWPeer")),
+            other => panic!("期待 ViewerJoined，实际: {other:?}"),
+        }
+        // 事件通道上抛后 Feedback 通道应保持独立可用（观众反馈可正常汇聚）
+        let fb = Feedback { rtt_ms: 7, ..Default::default() };
+        // 经既有 fan-out 路径回传反馈：观众端直接发 16B 反馈帧在 dial 里已不便拿到写端，
+        // 此处仅断言事件通道时序；反馈汇聚已有 e2e_provide_fanout_two_viewers 覆盖
+        drop(fb_rx);
+        let _ = h.await;
+    }
+
+    /// viewer 断开事件：观众写端关闭（EOF）→ provider 会话退出 → ViewerLeft{peer}
+    #[tokio::test]
+    async fn e2e_provider_viewer_left_event() {
+        let hub = Arc::new(CastHub::new());
+        let cast = Arc::new(StreamCast::with_hub(cfg(), hub.clone()));
+        let (_sink, _fb_rx, mut ev_rx) = hub.provide("ch-ev2").unwrap();
+        let (_r, w, h) = dial(cast.clone(), "ch-ev2", "provide", 11).await;
+        // 先消费接入事件
+        let joined =
+            tokio::time::timeout(Duration::from_secs(2), ev_rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(joined, ProviderEvent::ViewerJoined { .. }), "实际: {joined:?}");
+        // 观众侧断开：写端关闭 → provider 侧 reader EOF → 会话退出
+        drop(w);
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv()).await.unwrap().unwrap();
+        match ev {
+            ProviderEvent::ViewerLeft { peer } => assert_eq!(peer, PeerId::new("12D3KooWPeer")),
+            other => panic!("期待 ViewerLeft，实际: {other:?}"),
+        }
+        let _ = h.await;
+    }
+
+    /// take_provider：注销后重复 provide 可成功（CAST-002 不再触发）+ 未注册返回 false
+    #[tokio::test]
+    async fn take_provider_allows_reprovide() {
+        let hub = Arc::new(CastHub::new());
+        let (_sink, _fb, _ev) = hub.provide("ch-stop").unwrap();
+        assert!(hub.take_provider("ch-stop"), "已注册 channel 应可注销");
+        assert!(!hub.take_provider("ch-stop"), "重复注销应返回 false");
+        // 注销后重共享（重 provide）成功
+        let (_s2, _f2, _e2) = hub.provide("ch-stop").unwrap();
     }
 }

@@ -4,4 +4,7 @@
 library;
 
 export 'api.dart';
+export 'cast.dart';
+export 'chat.dart';
+export 'files.dart';
 export 'frb_generated.dart' show RustLib;

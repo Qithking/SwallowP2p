@@ -24,6 +24,14 @@
 - 统计面（四元组口径）：`usageOutStats` / `usageUseStats` / `usagePeerSummary`
 - 组域：`groupCreated` / `groupCreate` / `groupRotate` / `groupMyView` / `groupJoin` /
   `groupJoinedViews` / `groupGrant` / `groupRevoke` / `groupLeave` / `groupRemoveMember`
+- 会话域（业务会话批次②，PF v1.6 §8.7）：`chatSend`（发送方不回显）/ `subscribeChatEvents` /
+  `fsSend`（阻塞至完成，进度经事件流）/ `subscribeTransferEvents` / `recvDir` /
+  `setRecvDir`（内存态，应用侧 shared_preferences 持久化）
+- 实时流域（业务会话批次③，PF v1.6 §6.12 / FR-CAST-01~06，lib/cast.dart）：`castProvide`
+  （档位三档 0=480p@10 / 1=720p@15 / 2=1080p@15 JPEG）/ `castStop`（stop 双端停止）/
+  `castWatch`（设备代码直看，Gate allow 直接可看）/ `castStopWatch` /
+  `subscribeCastEvents`（共享方 Viewer* 弹窗 / 观看方 WatchEnded / ProviderError）/
+  `subscribeCastFrames`（JPEG 帧流 → Image.memory 渲染）
 
 ### 交付口径
 

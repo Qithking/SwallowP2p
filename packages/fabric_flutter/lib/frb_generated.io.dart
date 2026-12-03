@@ -4,11 +4,14 @@
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
 import 'api.dart';
+import 'cast.dart';
+import 'chat.dart';
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 
+import 'files.dart';
 import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart';
@@ -25,7 +28,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AnyhowException dco_decode_AnyhowException(dynamic raw);
 
   @protected
+  RustStreamSink<CastEventDto> dco_decode_StreamSink_cast_event_dto_Sse(
+    dynamic raw,
+  );
+
+  @protected
+  RustStreamSink<CastFrameDto> dco_decode_StreamSink_cast_frame_dto_Sse(
+    dynamic raw,
+  );
+
+  @protected
+  RustStreamSink<ChatMsgEvent> dco_decode_StreamSink_chat_msg_event_Sse(
+    dynamic raw,
+  );
+
+  @protected
   RustStreamSink<NodeEventDto> dco_decode_StreamSink_node_event_dto_Sse(
+    dynamic raw,
+  );
+
+  @protected
+  RustStreamSink<TransferEvent> dco_decode_StreamSink_transfer_event_Sse(
     dynamic raw,
   );
 
@@ -42,6 +65,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
 
   @protected
+  CastEventDto dco_decode_cast_event_dto(dynamic raw);
+
+  @protected
+  CastFrameDto dco_decode_cast_frame_dto(dynamic raw);
+
+  @protected
+  ChatMsgEvent dco_decode_chat_msg_event(dynamic raw);
+
+  @protected
   GrantChildDto dco_decode_grant_child_dto(dynamic raw);
 
   @protected
@@ -55,6 +87,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GroupViewDto dco_decode_group_view_dto(dynamic raw);
+
+  @protected
+  PlatformInt64 dco_decode_i_64(dynamic raw);
 
   @protected
   InitInfo dco_decode_init_info(dynamic raw);
@@ -152,6 +187,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   TokenDto dco_decode_token_dto(dynamic raw);
 
   @protected
+  TransferEvent dco_decode_transfer_event(dynamic raw);
+
+  @protected
   int dco_decode_u_16(dynamic raw);
 
   @protected
@@ -182,7 +220,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
 
   @protected
+  RustStreamSink<CastEventDto> sse_decode_StreamSink_cast_event_dto_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RustStreamSink<CastFrameDto> sse_decode_StreamSink_cast_frame_dto_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RustStreamSink<ChatMsgEvent> sse_decode_StreamSink_chat_msg_event_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   RustStreamSink<NodeEventDto> sse_decode_StreamSink_node_event_dto_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RustStreamSink<TransferEvent> sse_decode_StreamSink_transfer_event_Sse(
     SseDeserializer deserializer,
   );
 
@@ -201,6 +259,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
+  CastEventDto sse_decode_cast_event_dto(SseDeserializer deserializer);
+
+  @protected
+  CastFrameDto sse_decode_cast_frame_dto(SseDeserializer deserializer);
+
+  @protected
+  ChatMsgEvent sse_decode_chat_msg_event(SseDeserializer deserializer);
+
+  @protected
   GrantChildDto sse_decode_grant_child_dto(SseDeserializer deserializer);
 
   @protected
@@ -214,6 +281,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GroupViewDto sse_decode_group_view_dto(SseDeserializer deserializer);
+
+  @protected
+  PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
 
   @protected
   InitInfo sse_decode_init_info(SseDeserializer deserializer);
@@ -327,6 +397,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   TokenDto sse_decode_token_dto(SseDeserializer deserializer);
 
   @protected
+  TransferEvent sse_decode_transfer_event(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_u_16(SseDeserializer deserializer);
 
   @protected
@@ -363,8 +436,32 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_StreamSink_cast_event_dto_Sse(
+    RustStreamSink<CastEventDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_StreamSink_cast_frame_dto_Sse(
+    RustStreamSink<CastFrameDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_StreamSink_chat_msg_event_Sse(
+    RustStreamSink<ChatMsgEvent> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_StreamSink_node_event_dto_Sse(
     RustStreamSink<NodeEventDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_StreamSink_transfer_event_Sse(
+    RustStreamSink<TransferEvent> self,
     SseSerializer serializer,
   );
 
@@ -384,6 +481,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
 
   @protected
+  void sse_encode_cast_event_dto(CastEventDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_cast_frame_dto(CastFrameDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_chat_msg_event(ChatMsgEvent self, SseSerializer serializer);
+
+  @protected
   void sse_encode_grant_child_dto(GrantChildDto self, SseSerializer serializer);
 
   @protected
@@ -400,6 +506,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_group_view_dto(GroupViewDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
 
   @protected
   void sse_encode_init_info(InitInfo self, SseSerializer serializer);
@@ -532,6 +641,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_token_dto(TokenDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_transfer_event(TransferEvent self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_16(int self, SseSerializer serializer);

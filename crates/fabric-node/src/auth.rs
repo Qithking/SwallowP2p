@@ -52,18 +52,24 @@ pub fn short_id_of(peer_id: &str) -> Option<String> {
 // ---------- 4.6.2 握手信封（统一帧 META + JSON） ----------
 
 /// 请求：{id: 发起端短 id, token: 口令明文}（明文仅经 Noise 加密子流传输）
+/// capabilities（PF v1.7）：发起端 Registry 注册的协议名集，握手时上报对端
+/// （旧对端无此字段 → serde default 空集，向后兼容）
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AuthRequest {
     pub id: String,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
-/// 响应：{ok, error?}
+/// 响应：{ok, error?}（capabilities：应答端协议能力集，双向交换对称完整）
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AuthResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 // ---------- 4.6.3 服务端口令存储 ----------
@@ -497,10 +503,17 @@ pub struct AuthState {
     pub grants: Mutex<GrantStore>,
     pub rate: RateLimiter,
     pub verified: VerifiedSet,
+    /// 本端作为 client 成功验证过对端的记录（verified 不区分方向：其值可能仅来自
+    /// 本端做过 server——那只说明对端登记过本端，不代表本端向对端完成过 client
+    /// 验证；幂等拨号补发验证以此为判据，避免漏发也避免重复）
+    pub client_verified: VerifiedSet,
     /// 出站凭据目标表
     pub targets: TargetStore,
     /// allow.toml 运行视图（验证通过自动登记后立即对 Gate 生效）
     pub(crate) allow_view: std::sync::RwLock<AllowFileGate>,
+    /// 对端协议能力表（AUTH 握手双向交换结果：peer → 对端 Registry 注册的协议名集；
+    /// 节点级保留不清除——离线对端不进 peers 快照，能力信息随重连握手幂等覆盖）
+    pub peer_caps: Mutex<HashMap<String, Vec<String>>>,
     allow_path: Option<PathBuf>,
     /// 口令库磁盘路径（运行态重读通道：CLI token create/revoke 对 serve 实例生效）
     tokens_path: PathBuf,
@@ -543,11 +556,31 @@ impl AuthState {
             grants: Mutex::new(grants),
             rate: RateLimiter::default(),
             verified: VerifiedSet::default(),
+            client_verified: VerifiedSet::default(),
             targets: TargetStore::default(),
             allow_view: std::sync::RwLock::new(view),
+            peer_caps: Mutex::new(HashMap::new()),
             allow_path,
             tokens_path,
         }))
+    }
+
+    /// 登记对端协议能力（AUTH 握手交换结果；重复握手幂等覆盖）
+    pub fn note_peer_caps(&self, peer: &str, caps: Vec<String>) {
+        if caps.is_empty() {
+            return; // 旧版本对端无能力上报——保留既有登记（重连降级不丢能力）
+        }
+        self.peer_caps.lock().expect("poisoned").insert(peer.to_string(), caps);
+    }
+
+    /// 查询对端协议能力（未握手或旧版本对端返回空集）
+    pub fn peer_caps_of(&self, peer: &str) -> Vec<String> {
+        self.peer_caps
+            .lock()
+            .expect("poisoned")
+            .get(peer)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// 运行态重读口令库（PF 4.6.3：CLI token create/revoke 是独立进程，serve 实例经此通道感知）。
@@ -687,6 +720,7 @@ impl AuthState {
             for peer in removed {
                 self.revoke_allow(&peer);
                 self.verified.clear(&peer);
+                self.client_verified.clear(&peer);
                 peers.push(peer);
             }
         }
@@ -742,8 +776,14 @@ impl Gate for AuthAllowGate {
 /// auth 子流等待窗口
 const AUTH_WAIT: Duration = Duration::from_secs(10);
 
+/// 本端 Registry 注册协议名集（AUTH 握手 capabilities 上报载荷）
+fn local_protos(node: &crate::node::FabricNode) -> Vec<String> {
+    node.convert.registry.protos().into_iter().map(String::from).collect()
+}
+
 /// 出站验证客户端（Dialer 方向 ConnectionEstablished 触发）：
-/// 有凭据 → 开 auth 子流发请求 → ok 则 mark verified；无凭据跳过（可用性交对端强制首协议裁决）
+/// 有凭据 → 开 auth 子流发请求（携带本端能力集）→ ok 则 mark verified + 登记对端能力；
+/// 无凭据跳过（可用性交对端强制首协议裁决）
 pub(crate) async fn run_auth_client(
     node: &crate::node::FabricNode,
     lp_peer: libp2p::PeerId,
@@ -761,7 +801,11 @@ pub(crate) async fn run_auth_client(
         .await
         .map_err(|e| format!("auth 子流打开失败: {e}"))?;
     let mut io = SessionIo::new(Box::new(stream.compat()));
-    let req = AuthRequest { id: node.auth.own_short_id.clone(), token: entry.token };
+    let req = AuthRequest {
+        id: node.auth.own_short_id.clone(),
+        token: entry.token,
+        capabilities: local_protos(node),
+    };
     let payload =
         serde_json::to_vec(&req).map_err(|e| format!("auth 请求编码失败: {e}"))?;
     io.writer
@@ -779,6 +823,13 @@ pub(crate) async fn run_auth_client(
                 .map_err(|e| format!("auth 响应解析失败: {e}"))?;
             if resp.ok {
                 node.auth.verified.mark(&peer);
+                node.auth.client_verified.mark(&peer);
+                // 对端能力登记（AuthResponse.capabilities；旧对端空集时保留既有登记）
+                node.auth.note_peer_caps(&peer, resp.capabilities);
+                // AUTH 完成事件（PF v1.7：能力交换落账时点上抛，上层据此重拉 peers/授权树）
+                let _ = node.event_tx.try_send(crate::events::NodeEvent::PeerVerified(
+                    fabric_convert::peer::PeerId::new(peer.clone()),
+                ));
                 tracing::info!(peer = %peer, "出站口令验证通过（已授权）");
                 Ok(())
             } else {
@@ -802,7 +853,7 @@ pub(crate) async fn handle_auth_inbound(
         Ok(()) => tracing::info!(peer = %peer, "入站口令验证通过（已自动登记授权）"),
         Err((code, msg, record)) => {
             // 失败响应（ok=false + error 码）后断连整条连接（PF 4.6.5）
-            if let Ok(payload) = serde_json::to_vec(&AuthResponse { ok: false, error: Some(code.clone()) }) {
+            if let Ok(payload) = serde_json::to_vec(&AuthResponse { ok: false, error: Some(code.clone()), capabilities: Vec::new() }) {
                 if let Ok(f) = Frame::new(FrameKind::Meta, 0, payload) {
                     let _ = io.writer.send(f).await;
                 }
@@ -869,6 +920,12 @@ async fn auth_server_flow(
     node.auth.register_allow(peer);
     node.auth.verified.mark(peer);
     node.auth.rate.clear(peer);
+    // 对端能力登记（AuthRequest.capabilities；旧对端空集时保留既有登记）
+    node.auth.note_peer_caps(peer, req.capabilities);
+    // AUTH 完成事件（PF v1.7：能力交换落账时点上抛，上层据此重拉 peers/授权树）
+    let _ = node.event_tx.try_send(crate::events::NodeEvent::PeerVerified(
+        fabric_convert::peer::PeerId::new(peer.to_string()),
+    ));
     // 组角色入组（PF v1.4 4.7.2：组口令（含角色位）验证通过进入成员表；普通凭据无角色位不入组；
     // 重复入组（重连）幂等无变更。变更时推送 notify，其余成员靠 revision 补拉同步）
     if let Some(role) = token_rec.role {
@@ -876,8 +933,12 @@ async fn auth_server_flow(
             crate::group::group_push_notify(node);
         }
     }
-    let payload = serde_json::to_vec(&AuthResponse { ok: true, error: None })
-        .map_err(|e| (AUTH_ERR_BAD_ENVELOPE.into(), format!("响应编码失败: {e}"), false))?;
+    let payload = serde_json::to_vec(&AuthResponse {
+        ok: true,
+        error: None,
+        capabilities: local_protos(node),
+    })
+    .map_err(|e| (AUTH_ERR_BAD_ENVELOPE.into(), format!("响应编码失败: {e}"), false))?;
     io.writer
         .send(Frame::new(FrameKind::Meta, 0, payload).map_err(|e| (AUTH_ERR_BAD_ENVELOPE.into(), e.to_string(), false))?)
         .await
@@ -1095,14 +1156,43 @@ mod tests {
 
     #[test]
     fn envelope_serde_roundtrip() {
-        let req = AuthRequest { id: "a1b2c3d4e5f60708".into(), token: "secret".into() };
+        let req = AuthRequest {
+            id: "a1b2c3d4e5f60708".into(),
+            token: "secret".into(),
+            capabilities: vec!["/peercap/cast/1.0.0".into()],
+        };
         let s = serde_json::to_string(&req).unwrap();
         let back: AuthRequest = serde_json::from_str(&s).unwrap();
         assert_eq!(back.token, "secret");
-        let ok = AuthResponse { ok: true, error: None };
+        assert_eq!(back.capabilities, vec!["/peercap/cast/1.0.0"]);
+        // 旧对端兼容：无 capabilities 字段的 JSON 反序列化为空集（PF v1.7 握手扩展）
+        let legacy: AuthRequest = serde_json::from_str(r#"{"id":"a1b2c3d4e5f60708","token":"secret"}"#).unwrap();
+        assert!(legacy.capabilities.is_empty());
+        let ok = AuthResponse { ok: true, error: None, capabilities: vec!["/peercap/chat/1.0.0".into()] };
         let s = serde_json::to_string(&ok).unwrap();
         assert!(!s.contains("error"));
+        assert!(s.contains("/peercap/chat/1.0.0"));
         let err: AuthResponse = serde_json::from_str(r#"{"ok":false,"error":"AUTH-001"}"#).unwrap();
         assert_eq!(err.error.unwrap(), AUTH_ERR_BAD_TOKEN);
+        assert!(err.capabilities.is_empty(), "旧响应无 capabilities 须兼容为空集");
+    }
+
+    #[test]
+    fn peer_caps_note_and_query() {
+        let dir = std::env::temp_dir().join(format!("fabric-auth-caps-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = crate::config::NodeConfig::default();
+        cfg.auth.tokens_file = Some(dir.join("tokens.toml"));
+        cfg.allow_file = Some(dir.join("allow.toml"));
+        let st = AuthState::new(&cfg, &libp2p::PeerId::random()).unwrap();
+        // 旧对端（空集）登记不覆盖既有值
+        st.note_peer_caps("peerCapA", vec!["/peercap/cast/1.0.0".into()]);
+        st.note_peer_caps("peerCapA", vec![]);
+        assert_eq!(st.peer_caps_of("peerCapA"), vec!["/peercap/cast/1.0.0"]);
+        // 重复握手幂等覆盖
+        st.note_peer_caps("peerCapA", vec!["/peercap/chat/1.0.0".into(), "/peercap/cast/1.0.0".into()]);
+        assert_eq!(st.peer_caps_of("peerCapA").len(), 2);
+        // 未握手对端返回空集
+        assert!(st.peer_caps_of("peerCapB").is_empty());
     }
 }

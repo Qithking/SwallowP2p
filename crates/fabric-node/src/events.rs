@@ -20,6 +20,9 @@ pub enum NodeEvent {
     },
     /// 本机地址变化（触发 rendezvous 重注册，NFR-REL-02 租约续期依赖）
     AddressChanged(Vec<String>),
+    /// AUTH 口令验证完成（PF v1.7 4.6.2：双向能力交换落账时点——上层据此重拉
+    /// peers 快照/授权树，修复"PeerConnected 先于 AUTH 完成"的时序竞态）
+    PeerVerified(PeerId),
 }
 
 // ---------- 单测（2026-11-30 缺口补齐：事件变体字段访问面） ----------

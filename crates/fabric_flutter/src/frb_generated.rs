@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -642376787;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1068362999;
 
 // Section: executor
 
@@ -207,6 +207,220 @@ fn wire__crate__api__allow_revoke_impl(
         },
     )
 }
+fn wire__crate__cast__cast_provide_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "cast_provide",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_tier = <u32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let output_ok = crate::cast::cast_provide(api_tier).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__cast__cast_stop_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "cast_stop",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::cast::cast_stop()?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__cast__cast_stop_watch_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "cast_stop_watch",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_short_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let output_ok = crate::cast::cast_stop_watch(api_short_id).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__cast__cast_watch_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "cast_watch",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_short_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let output_ok = crate::cast::cast_watch(api_short_id).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__chat__chat_has_session_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "chat_has_session",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_short_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::chat::chat_has_session(api_short_id)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__chat__chat_send_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "chat_send",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_short_id = <String>::sse_decode(&mut deserializer);
+            let api_text = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let output_ok = crate::chat::chat_send(api_short_id, api_text).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__connect_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -241,6 +455,77 @@ fn wire__crate__api__connect_impl(
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__files__fs_send_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fs_send",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_short_id = <String>::sse_decode(&mut deserializer);
+            let api_local_path = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let output_ok = crate::files::fs_send(api_short_id, api_local_path).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__files__get_recv_dir_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "get_recv_dir",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::files::get_recv_dir()?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
                 )
             }
         },
@@ -758,6 +1043,41 @@ fn wire__crate__api__peers_impl(
         },
     )
 }
+fn wire__crate__files__set_recv_dir_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "set_recv_dir",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_dir = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::files::set_recv_dir(api_dir)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__short_id_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -824,6 +1144,120 @@ fn wire__crate__api__status_impl(
         },
     )
 }
+fn wire__crate__cast__subscribe_cast_events_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "subscribe_cast_events",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_sink = <StreamSink<
+                crate::cast::CastEventDto,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::cast::subscribe_cast_events(api_sink)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__cast__subscribe_cast_frames_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "subscribe_cast_frames",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_sink = <StreamSink<
+                crate::cast::CastFrameDto,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::cast::subscribe_cast_frames(api_sink)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__chat__subscribe_chat_events_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "subscribe_chat_events",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_sink = <StreamSink<
+                crate::chat::ChatMsgEvent,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::chat::subscribe_chat_events(api_sink)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__subscribe_events_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -855,6 +1289,44 @@ fn wire__crate__api__subscribe_events_impl(
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || {
                         let output_ok = crate::api::subscribe_events(api_sink)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__files__subscribe_transfer_events_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "subscribe_transfer_events",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_sink = <StreamSink<
+                crate::files::TransferEvent,
+                flutter_rust_bridge::for_generated::SseCodec,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::files::subscribe_transfer_events(api_sink)?;
                         std::result::Result::Ok(output_ok)
                     })(),
                 )
@@ -1085,7 +1557,47 @@ impl SseDecode for flutter_rust_bridge::for_generated::anyhow::Error {
 }
 
 impl SseDecode
+    for StreamSink<crate::cast::CastEventDto, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
+    }
+}
+
+impl SseDecode
+    for StreamSink<crate::cast::CastFrameDto, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
+    }
+}
+
+impl SseDecode
+    for StreamSink<crate::chat::ChatMsgEvent, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
+    }
+}
+
+impl SseDecode
     for StreamSink<crate::api::NodeEventDto, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
+    }
+}
+
+impl SseDecode
+    for StreamSink<crate::files::TransferEvent, flutter_rust_bridge::for_generated::SseCodec>
 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1106,6 +1618,68 @@ impl SseDecode for bool {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         deserializer.cursor.read_u8().unwrap() != 0
+    }
+}
+
+impl SseDecode for crate::cast::CastEventDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut tag_ = <i32>::sse_decode(deserializer);
+        match tag_ {
+            0 => {
+                let mut var_peer = <String>::sse_decode(deserializer);
+                return crate::cast::CastEventDto::ViewerJoined { peer: var_peer };
+            }
+            1 => {
+                let mut var_peer = <String>::sse_decode(deserializer);
+                return crate::cast::CastEventDto::ViewerLeft { peer: var_peer };
+            }
+            2 => {
+                let mut var_peer = <String>::sse_decode(deserializer);
+                let mut var_reason = <String>::sse_decode(deserializer);
+                return crate::cast::CastEventDto::WatchEnded {
+                    peer: var_peer,
+                    reason: var_reason,
+                };
+            }
+            3 => {
+                let mut var_message = <String>::sse_decode(deserializer);
+                return crate::cast::CastEventDto::ProviderError {
+                    message: var_message,
+                };
+            }
+            _ => {
+                unimplemented!("");
+            }
+        }
+    }
+}
+
+impl SseDecode for crate::cast::CastFrameDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_from = <String>::sse_decode(deserializer);
+        let mut var_seq = <u32>::sse_decode(deserializer);
+        let mut var_data = <Vec<u8>>::sse_decode(deserializer);
+        return crate::cast::CastFrameDto {
+            from: var_from,
+            seq: var_seq,
+            data: var_data,
+        };
+    }
+}
+
+impl SseDecode for crate::chat::ChatMsgEvent {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_from = <String>::sse_decode(deserializer);
+        let mut var_text = <String>::sse_decode(deserializer);
+        let mut var_ts = <i64>::sse_decode(deserializer);
+        return crate::chat::ChatMsgEvent {
+            from: var_from,
+            text: var_text,
+            ts: var_ts,
+        };
     }
 }
 
@@ -1194,6 +1768,13 @@ impl SseDecode for crate::api::GroupViewDto {
             members: var_members,
             entries: var_entries,
         };
+    }
+}
+
+impl SseDecode for i64 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_i64::<NativeEndian>().unwrap()
     }
 }
 
@@ -1460,6 +2041,12 @@ impl SseDecode for crate::api::NodeEventDto {
                 let mut var_addrs = <Vec<String>>::sse_decode(deserializer);
                 return crate::api::NodeEventDto::AddressChanged { addrs: var_addrs };
             }
+            6 => {
+                let mut var_peerId = <String>::sse_decode(deserializer);
+                return crate::api::NodeEventDto::PeerVerified {
+                    peer_id: var_peerId,
+                };
+            }
             _ => {
                 unimplemented!("");
             }
@@ -1531,6 +2118,7 @@ impl SseDecode for crate::api::PeerDto {
         let mut var_viaRelay = <bool>::sse_decode(deserializer);
         let mut var_sessions = <Vec<crate::api::SessionDto>>::sse_decode(deserializer);
         let mut var_grant = <Option<String>>::sse_decode(deserializer);
+        let mut var_capabilities = <Vec<String>>::sse_decode(deserializer);
         return crate::api::PeerDto {
             short_id: var_shortId,
             peer_id: var_peerId,
@@ -1538,6 +2126,7 @@ impl SseDecode for crate::api::PeerDto {
             via_relay: var_viaRelay,
             sessions: var_sessions,
             grant: var_grant,
+            capabilities: var_capabilities,
         };
     }
 }
@@ -1666,6 +2255,68 @@ impl SseDecode for crate::api::TokenDto {
             expires_at: var_expiresAt,
             created_at: var_createdAt,
         };
+    }
+}
+
+impl SseDecode for crate::files::TransferEvent {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut tag_ = <i32>::sse_decode(deserializer);
+        match tag_ {
+            0 => {
+                let mut var_jobId = <String>::sse_decode(deserializer);
+                let mut var_peer = <String>::sse_decode(deserializer);
+                let mut var_name = <String>::sse_decode(deserializer);
+                let mut var_bytes = <u64>::sse_decode(deserializer);
+                let mut var_total = <u64>::sse_decode(deserializer);
+                return crate::files::TransferEvent::Progress {
+                    job_id: var_jobId,
+                    peer: var_peer,
+                    name: var_name,
+                    bytes: var_bytes,
+                    total: var_total,
+                };
+            }
+            1 => {
+                let mut var_jobId = <String>::sse_decode(deserializer);
+                let mut var_peer = <String>::sse_decode(deserializer);
+                let mut var_name = <String>::sse_decode(deserializer);
+                let mut var_bytes = <u64>::sse_decode(deserializer);
+                return crate::files::TransferEvent::Done {
+                    job_id: var_jobId,
+                    peer: var_peer,
+                    name: var_name,
+                    bytes: var_bytes,
+                };
+            }
+            2 => {
+                let mut var_jobId = <String>::sse_decode(deserializer);
+                let mut var_peer = <String>::sse_decode(deserializer);
+                let mut var_name = <String>::sse_decode(deserializer);
+                let mut var_reason = <String>::sse_decode(deserializer);
+                return crate::files::TransferEvent::Failed {
+                    job_id: var_jobId,
+                    peer: var_peer,
+                    name: var_name,
+                    reason: var_reason,
+                };
+            }
+            3 => {
+                let mut var_jobId = <String>::sse_decode(deserializer);
+                let mut var_peer = <String>::sse_decode(deserializer);
+                let mut var_name = <String>::sse_decode(deserializer);
+                let mut var_reason = <String>::sse_decode(deserializer);
+                return crate::files::TransferEvent::Rejected {
+                    job_id: var_jobId,
+                    peer: var_peer,
+                    name: var_name,
+                    reason: var_reason,
+                };
+            }
+            _ => {
+                unimplemented!("");
+            }
+        }
     }
 }
 
@@ -1798,30 +2449,43 @@ fn pde_ffi_dispatcher_primary_impl(
         2 => wire__crate__api__allow_entries_impl(port, ptr, rust_vec_len, data_len),
         3 => wire__crate__api__allow_renew_impl(port, ptr, rust_vec_len, data_len),
         4 => wire__crate__api__allow_revoke_impl(port, ptr, rust_vec_len, data_len),
-        5 => wire__crate__api__connect_impl(port, ptr, rust_vec_len, data_len),
-        6 => wire__crate__api__grants_impl(port, ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__group_create_impl(port, ptr, rust_vec_len, data_len),
-        8 => wire__crate__api__group_created_impl(port, ptr, rust_vec_len, data_len),
-        9 => wire__crate__api__group_grant_impl(port, ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__group_join_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__group_joined_views_impl(port, ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__group_leave_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__group_my_view_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__group_remove_member_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__group_revoke_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__group_rotate_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__init_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__peer_id_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__peers_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__short_id_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__subscribe_events_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__temp_token_rotate_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__token_list_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__token_revoke_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__usage_out_stats_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__usage_peer_summary_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__usage_use_stats_impl(port, ptr, rust_vec_len, data_len),
+        5 => wire__crate__cast__cast_provide_impl(port, ptr, rust_vec_len, data_len),
+        6 => wire__crate__cast__cast_stop_impl(port, ptr, rust_vec_len, data_len),
+        7 => wire__crate__cast__cast_stop_watch_impl(port, ptr, rust_vec_len, data_len),
+        8 => wire__crate__cast__cast_watch_impl(port, ptr, rust_vec_len, data_len),
+        9 => wire__crate__chat__chat_has_session_impl(port, ptr, rust_vec_len, data_len),
+        10 => wire__crate__chat__chat_send_impl(port, ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__connect_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__files__fs_send_impl(port, ptr, rust_vec_len, data_len),
+        13 => wire__crate__files__get_recv_dir_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__grants_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__group_create_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__group_created_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__group_grant_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__group_join_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__group_joined_views_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__group_leave_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__group_my_view_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__group_remove_member_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__group_revoke_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__group_rotate_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__init_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__peer_id_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__peers_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__files__set_recv_dir_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__short_id_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__cast__subscribe_cast_events_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__cast__subscribe_cast_frames_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__chat__subscribe_chat_events_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__subscribe_events_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__files__subscribe_transfer_events_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__temp_token_rotate_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__token_list_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__token_revoke_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__usage_out_stats_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__usage_peer_summary_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__usage_use_stats_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1840,6 +2504,71 @@ fn pde_ffi_dispatcher_sync_impl(
 
 // Section: rust2dart
 
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::cast::CastEventDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            crate::cast::CastEventDto::ViewerJoined { peer } => {
+                [0.into_dart(), peer.into_into_dart().into_dart()].into_dart()
+            }
+            crate::cast::CastEventDto::ViewerLeft { peer } => {
+                [1.into_dart(), peer.into_into_dart().into_dart()].into_dart()
+            }
+            crate::cast::CastEventDto::WatchEnded { peer, reason } => [
+                2.into_dart(),
+                peer.into_into_dart().into_dart(),
+                reason.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::cast::CastEventDto::ProviderError { message } => {
+                [3.into_dart(), message.into_into_dart().into_dart()].into_dart()
+            }
+            _ => {
+                unimplemented!("");
+            }
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::cast::CastEventDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::cast::CastEventDto> for crate::cast::CastEventDto {
+    fn into_into_dart(self) -> crate::cast::CastEventDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::cast::CastFrameDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.from.into_into_dart().into_dart(),
+            self.seq.into_into_dart().into_dart(),
+            self.data.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::cast::CastFrameDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::cast::CastFrameDto> for crate::cast::CastFrameDto {
+    fn into_into_dart(self) -> crate::cast::CastFrameDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::chat::ChatMsgEvent {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.from.into_into_dart().into_dart(),
+            self.text.into_into_dart().into_dart(),
+            self.ts.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::chat::ChatMsgEvent {}
+impl flutter_rust_bridge::IntoIntoDart<crate::chat::ChatMsgEvent> for crate::chat::ChatMsgEvent {
+    fn into_into_dart(self) -> crate::chat::ChatMsgEvent {
+        self
+    }
+}
 // Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::GrantChildDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
@@ -1997,6 +2726,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::NodeEventDto {
             crate::api::NodeEventDto::AddressChanged { addrs } => {
                 [5.into_dart(), addrs.into_into_dart().into_dart()].into_dart()
             }
+            crate::api::NodeEventDto::PeerVerified { peer_id } => {
+                [6.into_dart(), peer_id.into_into_dart().into_dart()].into_dart()
+            }
             _ => {
                 unimplemented!("");
             }
@@ -2040,6 +2772,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::PeerDto {
             self.via_relay.into_into_dart().into_dart(),
             self.sessions.into_into_dart().into_dart(),
             self.grant.into_into_dart().into_dart(),
+            self.capabilities.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2180,6 +2913,78 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::TokenDto> for crate::api::Tok
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::files::TransferEvent {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            crate::files::TransferEvent::Progress {
+                job_id,
+                peer,
+                name,
+                bytes,
+                total,
+            } => [
+                0.into_dart(),
+                job_id.into_into_dart().into_dart(),
+                peer.into_into_dart().into_dart(),
+                name.into_into_dart().into_dart(),
+                bytes.into_into_dart().into_dart(),
+                total.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::files::TransferEvent::Done {
+                job_id,
+                peer,
+                name,
+                bytes,
+            } => [
+                1.into_dart(),
+                job_id.into_into_dart().into_dart(),
+                peer.into_into_dart().into_dart(),
+                name.into_into_dart().into_dart(),
+                bytes.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::files::TransferEvent::Failed {
+                job_id,
+                peer,
+                name,
+                reason,
+            } => [
+                2.into_dart(),
+                job_id.into_into_dart().into_dart(),
+                peer.into_into_dart().into_dart(),
+                name.into_into_dart().into_dart(),
+                reason.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            crate::files::TransferEvent::Rejected {
+                job_id,
+                peer,
+                name,
+                reason,
+            } => [
+                3.into_dart(),
+                job_id.into_into_dart().into_dart(),
+                peer.into_into_dart().into_dart(),
+                name.into_into_dart().into_dart(),
+                reason.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            _ => {
+                unimplemented!("");
+            }
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::files::TransferEvent {}
+impl flutter_rust_bridge::IntoIntoDart<crate::files::TransferEvent>
+    for crate::files::TransferEvent
+{
+    fn into_into_dart(self) -> crate::files::TransferEvent {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::UsageQuadDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -2266,7 +3071,43 @@ impl SseEncode for flutter_rust_bridge::for_generated::anyhow::Error {
 }
 
 impl SseEncode
+    for StreamSink<crate::cast::CastEventDto, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
+impl SseEncode
+    for StreamSink<crate::cast::CastFrameDto, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
+impl SseEncode
+    for StreamSink<crate::chat::ChatMsgEvent, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
+impl SseEncode
     for StreamSink<crate::api::NodeEventDto, flutter_rust_bridge::for_generated::SseCodec>
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
+impl SseEncode
+    for StreamSink<crate::files::TransferEvent, flutter_rust_bridge::for_generated::SseCodec>
 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2285,6 +3126,52 @@ impl SseEncode for bool {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         serializer.cursor.write_u8(self as _).unwrap();
+    }
+}
+
+impl SseEncode for crate::cast::CastEventDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        match self {
+            crate::cast::CastEventDto::ViewerJoined { peer } => {
+                <i32>::sse_encode(0, serializer);
+                <String>::sse_encode(peer, serializer);
+            }
+            crate::cast::CastEventDto::ViewerLeft { peer } => {
+                <i32>::sse_encode(1, serializer);
+                <String>::sse_encode(peer, serializer);
+            }
+            crate::cast::CastEventDto::WatchEnded { peer, reason } => {
+                <i32>::sse_encode(2, serializer);
+                <String>::sse_encode(peer, serializer);
+                <String>::sse_encode(reason, serializer);
+            }
+            crate::cast::CastEventDto::ProviderError { message } => {
+                <i32>::sse_encode(3, serializer);
+                <String>::sse_encode(message, serializer);
+            }
+            _ => {
+                unimplemented!("");
+            }
+        }
+    }
+}
+
+impl SseEncode for crate::cast::CastFrameDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.from, serializer);
+        <u32>::sse_encode(self.seq, serializer);
+        <Vec<u8>>::sse_encode(self.data, serializer);
+    }
+}
+
+impl SseEncode for crate::chat::ChatMsgEvent {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.from, serializer);
+        <String>::sse_encode(self.text, serializer);
+        <i64>::sse_encode(self.ts, serializer);
     }
 }
 
@@ -2339,6 +3226,13 @@ impl SseEncode for crate::api::GroupViewDto {
         <u64>::sse_encode(self.revision, serializer);
         <Vec<crate::api::GroupMemberDto>>::sse_encode(self.members, serializer);
         <Vec<crate::api::GroupEntryDto>>::sse_encode(self.entries, serializer);
+    }
+}
+
+impl SseEncode for i64 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_i64::<NativeEndian>(self).unwrap();
     }
 }
 
@@ -2557,6 +3451,10 @@ impl SseEncode for crate::api::NodeEventDto {
                 <i32>::sse_encode(5, serializer);
                 <Vec<String>>::sse_encode(addrs, serializer);
             }
+            crate::api::NodeEventDto::PeerVerified { peer_id } => {
+                <i32>::sse_encode(6, serializer);
+                <String>::sse_encode(peer_id, serializer);
+            }
             _ => {
                 unimplemented!("");
             }
@@ -2616,6 +3514,7 @@ impl SseEncode for crate::api::PeerDto {
         <bool>::sse_encode(self.via_relay, serializer);
         <Vec<crate::api::SessionDto>>::sse_encode(self.sessions, serializer);
         <Option<String>>::sse_encode(self.grant, serializer);
+        <Vec<String>>::sse_encode(self.capabilities, serializer);
     }
 }
 
@@ -2697,6 +3596,67 @@ impl SseEncode for crate::api::TokenDto {
         <bool>::sse_encode(self.fixed, serializer);
         <u64>::sse_encode(self.expires_at, serializer);
         <u64>::sse_encode(self.created_at, serializer);
+    }
+}
+
+impl SseEncode for crate::files::TransferEvent {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        match self {
+            crate::files::TransferEvent::Progress {
+                job_id,
+                peer,
+                name,
+                bytes,
+                total,
+            } => {
+                <i32>::sse_encode(0, serializer);
+                <String>::sse_encode(job_id, serializer);
+                <String>::sse_encode(peer, serializer);
+                <String>::sse_encode(name, serializer);
+                <u64>::sse_encode(bytes, serializer);
+                <u64>::sse_encode(total, serializer);
+            }
+            crate::files::TransferEvent::Done {
+                job_id,
+                peer,
+                name,
+                bytes,
+            } => {
+                <i32>::sse_encode(1, serializer);
+                <String>::sse_encode(job_id, serializer);
+                <String>::sse_encode(peer, serializer);
+                <String>::sse_encode(name, serializer);
+                <u64>::sse_encode(bytes, serializer);
+            }
+            crate::files::TransferEvent::Failed {
+                job_id,
+                peer,
+                name,
+                reason,
+            } => {
+                <i32>::sse_encode(2, serializer);
+                <String>::sse_encode(job_id, serializer);
+                <String>::sse_encode(peer, serializer);
+                <String>::sse_encode(name, serializer);
+                <String>::sse_encode(reason, serializer);
+            }
+            crate::files::TransferEvent::Rejected {
+                job_id,
+                peer,
+                name,
+                reason,
+            } => {
+                <i32>::sse_encode(3, serializer);
+                <String>::sse_encode(job_id, serializer);
+                <String>::sse_encode(peer, serializer);
+                <String>::sse_encode(name, serializer);
+                <String>::sse_encode(reason, serializer);
+            }
+            _ => {
+                unimplemented!("");
+            }
+        }
     }
 }
 

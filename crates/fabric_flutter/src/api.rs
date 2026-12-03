@@ -71,6 +71,8 @@ pub struct PeerDto {
     pub sessions: Vec<SessionDto>,
     /// fixed-token / temp-token；None = 未登记授权
     pub grant: Option<String>,
+    /// 对端协议能力集（AUTH 握手双向交换登记，PF v1.7；旧版本对端为空集）
+    pub capabilities: Vec<String>,
 }
 
 /// 口令条目视图（token_list/temp_token_rotate 数据源；hash/role 不出绑定层——明文只在签发瞬间存在）
@@ -113,6 +115,7 @@ impl From<&PeerView> for PeerDto {
             via_relay: v.via_relay,
             sessions: v.sessions.iter().map(session_dto).collect(),
             grant: v.grant.clone(),
+            capabilities: v.capabilities.clone(),
         }
     }
 }
@@ -160,6 +163,10 @@ pub enum NodeEventDto {
     AddressChanged {
         addrs: Vec<String>,
     },
+    /// AUTH 口令验证完成（PF v1.7：能力交换落账时点，触发上层重拉快照/授权树）
+    PeerVerified {
+        peer_id: String,
+    },
 }
 
 impl From<NodeEvent> for NodeEventDto {
@@ -194,6 +201,9 @@ impl From<NodeEvent> for NodeEventDto {
                 bytes_rx,
             },
             NodeEvent::AddressChanged(addrs) => Self::AddressChanged { addrs },
+            NodeEvent::PeerVerified(p) => Self::PeerVerified {
+                peer_id: p.as_str().to_string(),
+            },
         }
     }
 }
@@ -237,11 +247,39 @@ fn status_dto(s: &SharedState) -> StatusDto {
     }
 }
 
-/// 取全局节点（未 init 时报错）
-fn node() -> anyhow::Result<Arc<FabricNode>> {
+/// 取全局节点（未 init 时报错；chat/fs 拨号路径与测试共用）
+/// （frb ignore：Arc<FabricNode> 不可跨 FFI，Dart 走顶层 api 函数；pub 供集成测试直接操作节点）
+#[flutter_rust_bridge::frb(ignore)]
+pub fn node() -> anyhow::Result<Arc<FabricNode>> {
     NODE.get()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))
+}
+
+/// 按 short_id 反查对端拨号地址（connect phase1 同款轮询；对端拨入登记后可达）
+pub(crate) async fn peer_addr_of(
+    node: &Arc<FabricNode>,
+    short_id: &str,
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        for (pid, addrs) in node.known_peers() {
+            if short_id_of(&pid).as_deref() == Some(short_id) {
+                if let Some(a) = addrs.first() {
+                    return Ok(if a.contains("/p2p/") {
+                        a.clone()
+                    } else {
+                        format!("{a}/p2p/{pid}")
+                    });
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("未发现设备 {short_id}（known_peers 无匹配）");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
@@ -297,8 +335,16 @@ pub async fn init_with_ports(
 
     let _ = FABRIC_DIR.set(dir);
 
-    // gate=None → 基座缺省 AuthAllowGate（口令 + allow 准入语义）
-    let (node, mut event_rx) = FabricNode::new(cfg, None, Registry::new())
+    // 接收目录管线（决议 2）：外部已设置（测试/设置页）则保留，否则默认 ~/Downloads/Swallowdesk
+    crate::files::init_recv_dir(crate::files::default_recv_dir());
+
+    // gate=None → 基座缺省 AuthAllowGate（口令 + allow 准入语义）；
+    // 上层应用转换器注册（plan 批次②步骤3）：chat/fs 绑定包装配进应用注册表
+    let mut registry = Registry::new();
+    crate::chat::init_state(Arc::new(crate::chat::ChatConverter::new()), &mut registry)?;
+    crate::files::init_state(Arc::new(crate::files::FsConverter::new()), &mut registry)?;
+    crate::cast::init_state(&mut registry)?;
+    let (node, mut event_rx) = FabricNode::new(cfg, None, registry)
         .map_err(|e| anyhow::anyhow!("基座节点装配失败: {e}"))?;
 
     // 批次②事件源接线：mpsc 单消费 → broadcast 多订阅者分发（替换批次①临时丢弃循环）
@@ -569,16 +615,25 @@ pub fn shares_tree(entries: &[AllowEntry], peers: &[PeerView]) -> Vec<ShareDto> 
     groups
 }
 
-/// 消费端树映射纯函数：只列我连接的设备（direction=out）；
-/// 子行 = 本端对该端记账事实按 proto 聚合（used 求和 / last_at 取最近）。
-/// 对端授权清单本体 v1 不可读（无远端 allow 读取协议），只展示本地记账事实（R4 不造数据）。
+/// 消费端树映射纯函数：列全部连接的对端（in/out 均列——反向拨入的共享端同样需要动作入口）；
+/// 子行 = 对端协议能力驱动（AUTH 握手双向交换，PF v1.7）+ 本端记账事实 merge：
+/// 能力行缺省 used=0/last_at=0（真实事实非造数据——修复"首次使用前无记账即无入口"死锁）；
+/// 记账有但能力无（旧版本对端无 capabilities 上报）→ 回退记账行（向后兼容）。
+/// 对端授权清单本体 v1 不可读（无远端 allow 读取协议），能力集即对端注册事实。
 #[flutter_rust_bridge::frb(ignore)]
 pub fn grants_tree(peers: &[PeerView], consumer_usage: &[GroupUsageAgg]) -> Vec<GrantDto> {
     peers
         .iter()
-        .filter(|p| p.direction == "out")
         .map(|p| {
             let mut children: Vec<GrantChildDto> = Vec::new();
+            // 能力行：对端 AUTH 上报的注册协议集（used=0 = 尚未使用的事实）
+            for proto in &p.capabilities {
+                if children.iter().any(|c| &c.proto == proto) {
+                    continue;
+                }
+                children.push(GrantChildDto { proto: proto.clone(), used: 0, last_at: 0 });
+            }
+            // 记账 merge：used 求和 / last_at 取最近；无能力行的记账为旧对端回退路径
             for a in consumer_usage.iter().filter(|a| a.owner == p.peer_id) {
                 match children.iter_mut().find(|c| c.proto == a.proto) {
                     Some(c) => {
@@ -592,6 +647,7 @@ pub fn grants_tree(peers: &[PeerView], consumer_usage: &[GroupUsageAgg]) -> Vec<
                     }),
                 }
             }
+            children.sort_by(|x, y| x.proto.cmp(&y.proto));
             GrantDto {
                 peer_id: p.peer_id.clone(),
                 short_id: p.short_id.clone(),

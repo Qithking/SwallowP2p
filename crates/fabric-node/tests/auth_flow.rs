@@ -184,6 +184,113 @@ async fn expired_token_revokes_grant() {
     env.shutdown().await;
 }
 
+/// 等待节点监听地址就绪并拼接拨号地址（含 /p2p/<PeerId>）
+async fn wait_dial_addr(n: &FabricNode) -> String {
+    for _ in 0..100 {
+        if let Some(l) = n.state().listen_addrs.first() {
+            return format!("{l}/p2p/{}", n.peer_id());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("节点监听地址未就绪");
+}
+
+/// 反向拨入复用连接补发验证（PF v1.3 4.6.4 恢复）：首连由 A 发起且 A 持 B 凭据
+/// → A 侧 client 验证成功（AUTH 对偶完成：A.verified(B)=true 且 B.verified(A)=true，
+/// B 侧服务端自动登记 A）。随后 B 拨 A 命中幂等复用——修复前补发判据用 verified
+/// 已为 true 而跳过（verified 不区分方向：B 的 verified 只来自做过 server，B 尚未
+/// 作为 client 向 A 验证过）→ A 侧（服务端）永不登记 B，B 拨入的业务子流被
+/// FR-GATE-06 拒（cast_e2e 实证）；修复后以 client_verified 为判据补发 →
+/// A 侧 grants/allow/verified 全部登记（AUTH 自动登记语义恢复对称）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reversed_dial_triggers_auth() {
+    let dir = std::env::temp_dir().join(format!(
+        "fabric-auth-it-{}-{}",
+        std::process::id(),
+        next_base()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = next_base();
+
+    // A 预签发口令（B 持它向 A 验证）；B 装配后签发口令给 A（A 持它首连验证用）
+    let tokens_file = dir.join("tokens.toml");
+    let mut tokens = TokenStore::load(&tokens_file).expect("token 库加载");
+    let (rec, correct) = tokens.create("auth-it-rev", false, 3600, None).expect("签发口令");
+    let _ = rec;
+    drop(tokens);
+
+    // gate=None：走 AuthAllowGate（allow_view 判定生效），可验证自动登记行为
+    let a_cfg = NodeConfig {
+        quic_port: base,
+        tcp_port: base + 1,
+        mdns: false,
+        key_file: Some(dir.join("a.key")),
+        allow_file: Some(dir.join("allow-a.toml")),
+        auth: AuthConfig { tokens_file: Some(tokens_file.clone()) },
+        ..NodeConfig::default()
+    };
+    let (a, _a_events) = FabricNode::new(a_cfg, None, Registry::new()).expect("节点 A 创建");
+
+    let b_cfg = NodeConfig {
+        quic_port: base + 2,
+        tcp_port: base + 3,
+        mdns: false,
+        key_file: Some(dir.join("b.key")),
+        allow_file: Some(dir.join("allow-b.toml")),
+        auth: AuthConfig { tokens_file: Some(dir.join("tokens-b.toml")) },
+        ..NodeConfig::default()
+    };
+    let (b, _b_events) = FabricNode::new(b_cfg, None, Registry::new()).expect("节点 B 创建");
+
+    let a_addr = wait_dial_addr(&a).await;
+    let b_addr = wait_dial_addr(&b).await;
+    // B 运行态签发口令给 A（A 首连 client 验证用）
+    let (rec_b, b_token) = b.token_create("auth-it-rev-a", 3600).expect("B 签发口令");
+    let _ = rec_b;
+    let a_short = fabric_node::short_id_of(&a.peer_id()).expect("A 短 id");
+    let b_short = fabric_node::short_id_of(&b.peer_id()).expect("B 短 id");
+    a.add_credential(&b_short, &b_addr, &b_token, "auth-it-rev");
+    b.add_credential(&a_short, &a_addr, &correct, "auth-it-rev");
+
+    // 1) 首连由 A 发起（A 持 B 凭据）：client 验证完成 → 对偶事实两端 verified、B 登记 A
+    a.dial(&b_addr).await.expect("A 拨 B");
+    let mut b_ok = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if b.is_verified(&a.peer_id()) {
+            b_ok = true;
+            break;
+        }
+    }
+    assert!(b_ok, "首连后 B 应完成对 A 的服务端验证");
+    assert!(
+        b.allow_entries().iter().any(|e| e.peer == a.peer_id()),
+        "B 侧 allow 表应自动登记 A"
+    );
+
+    // 2) B 反向拨 A：命中幂等复用（连接已由 A 建立）→ 修复点补发自动验证
+    //    （修复前 verified(A)=true 误判"无需补发" → A 侧永不登记 B）
+    b.dial(&a_addr).await.expect("B 拨 A");
+    let mut verified = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if a.is_verified(&b.peer_id()) && a.allow_entries().iter().any(|e| e.peer == b.peer_id()) {
+            verified = true;
+            break;
+        }
+    }
+    assert!(verified, "幂等复用应补发口令验证（A 侧登记 B 的 verified+allow）");
+
+    // 3) 自动登记持久化：A 侧 allow.toml 含 B 条目
+    let allow_txt =
+        std::fs::read_to_string(dir.join("allow-a.toml")).expect("allow-a.toml 落盘");
+    assert!(allow_txt.contains(&b.peer_id()), "自动登记应持久化到 allow.toml");
+
+    let _ = b.shutdown().await;
+    let _ = a.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// TC-F-AUTH-05（AUTH-003）：60s 窗口内 5 次口令失败 → 封禁 10 分钟，正确口令也被拒
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rate_limit_bans_after_five_failures() {
@@ -227,4 +334,81 @@ async fn rate_limit_bans_after_five_failures() {
         assert!(!env.b.is_verified(&env.a.peer_id()), "封禁期内正确口令也不得通过");
     }
     env.shutdown().await;
+}
+
+/// AUTH 握手双向能力交换（PF v1.7）：首连 client 请求携带 AuthRequest.capabilities
+/// → 服务端登记；服务端响应携带 AuthResponse.capabilities → 客户端登记。
+/// 双节点缺省 registry 均自动注册 EchoConverter（node.rs builtin），双方
+/// peer_caps_of(对端) 均应为 [ECHO_PROTO]——验证请求与响应两条上报路径。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capabilities_exchanged_on_handshake() {
+    let dir = std::env::temp_dir().join(format!(
+        "fabric-auth-caps-{}-{}",
+        std::process::id(),
+        next_base()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = next_base();
+
+    let tokens_file = dir.join("tokens.toml");
+    let mut tokens = TokenStore::load(&tokens_file).expect("token 库加载");
+    let (rec, correct) = tokens.create("auth-it-caps", false, 3600, None).expect("签发口令");
+    let _ = rec;
+    drop(tokens);
+
+    let a_cfg = NodeConfig {
+        quic_port: base,
+        tcp_port: base + 1,
+        mdns: false,
+        key_file: Some(dir.join("a.key")),
+        allow_file: Some(dir.join("allow-a.toml")),
+        auth: AuthConfig { tokens_file: Some(tokens_file.clone()) },
+        ..NodeConfig::default()
+    };
+    let (a, _a_events) = FabricNode::new(a_cfg, None, Registry::new()).expect("节点 A 创建");
+    let b_cfg = NodeConfig {
+        quic_port: base + 2,
+        tcp_port: base + 3,
+        mdns: false,
+        key_file: Some(dir.join("b.key")),
+        allow_file: Some(dir.join("allow-b.toml")),
+        auth: AuthConfig { tokens_file: Some(dir.join("tokens-b.toml")) },
+        ..NodeConfig::default()
+    };
+    let (b, _b_events) = FabricNode::new(b_cfg, None, Registry::new()).expect("节点 B 创建");
+
+    let a_addr = wait_dial_addr(&a).await;
+    let a_short = fabric_node::short_id_of(&a.peer_id()).expect("A 短 id");
+    let b_short = fabric_node::short_id_of(&b.peer_id()).expect("B 短 id");
+    b.add_credential(&a_short, &a_addr, &correct, "auth-it-caps");
+
+    b.dial(&a_addr).await.expect("B 拨 A");
+    // 首连握手完成：B（server）verified(A) 且 A（client）client_verified(B)
+    let mut both = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if b.is_verified(&a.peer_id()) && a.is_verified(&b.peer_id()) {
+            both = true;
+            break;
+        }
+    }
+    assert!(both, "首连后双向验证应完成");
+
+    let echo = fabric_node::behaviour::ECHO_PROTO;
+    // AuthRequest 路径：B（server）登记 A 的能力（A client 请求上报）
+    assert_eq!(
+        b.peer_caps_of(&a.peer_id()),
+        vec![echo],
+        "B 应经 AuthRequest.capabilities 登记对端能力"
+    );
+    // AuthResponse 路径：A（client）登记 B 的能力（B server 响应上报）
+    assert_eq!(
+        a.peer_caps_of(&b.peer_id()),
+        vec![echo],
+        "A 应经 AuthResponse.capabilities 登记对端能力"
+    );
+
+    let _ = b.shutdown().await;
+    let _ = a.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

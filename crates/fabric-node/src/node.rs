@@ -131,6 +131,9 @@ pub struct PeerView {
     /// 权限维度用量汇总（源端/消费端双视角四元组；None = 无记账事实，FR-STAT-04）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::usage::PeerUsageSummary>,
+    /// 对端协议能力集（AUTH 握手双向交换登记，PF v1.7；旧版本对端为空集）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 /// 会话域组件包（fabric-node 装配时注入；调度器在 runtime 层）
@@ -196,6 +199,8 @@ pub struct FabricNode {
     pub(crate) group: Arc<GroupState>,
     /// 使用统计账本（PF v1.4 7.4.2 / FR-STAT-01：明细滚动日志 + 聚合持久化）
     pub(crate) usage: Arc<crate::usage::UsageLog>,
+    /// 事件通道发送端（auth 模块 AUTH 完成时发 PeerVerified，PF v1.7 4.6.2）
+    pub(crate) event_tx: mpsc::Sender<NodeEvent>,
 }
 
 impl FabricNode {
@@ -267,6 +272,7 @@ impl FabricNode {
             auth,
             group,
             usage,
+            event_tx: event_tx.clone(),
         });
 
         // 5. 事件循环 + 入站子流接受循环 + 本地 IPC 查询通道（PF 4.6.6：M2 IPC 上线，
@@ -414,6 +420,11 @@ impl FabricNode {
     /// 对端是否已通过口令验证（PF v1.3 4.6.2 verified 连接级状态）
     pub fn is_verified(&self, peer: &str) -> bool {
         self.auth.verified.is_verified(peer)
+    }
+
+    /// 查询对端协议能力集（AUTH 握手双向交换登记；未握手或旧版本对端返回空集）
+    pub fn peer_caps_of(&self, peer: &str) -> Vec<String> {
+        self.auth.peer_caps_of(peer)
     }
 
     /// 对端是否处于 auth 失败封禁窗口（PF v1.3 4.6.5，AUTH-003）
@@ -629,6 +640,8 @@ impl FabricNode {
                     let s = self.usage.peer_summary(peer);
                     (s.as_source.count > 0 || s.as_consumer.count > 0).then_some(s)
                 },
+                // 对端协议能力集（AUTH 握手登记；消费端授权树动作行数据源）
+                capabilities: self.auth.peer_caps_of(peer),
             })
             .collect()
     }

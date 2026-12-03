@@ -37,8 +37,8 @@ pub use print::{
 #[cfg(not(windows))]
 pub use print::CupsBackend;
 pub use cast::{
-    CastConfig, CastEvent, CastHub, Feedback, FeedbackSlot, FrameSink, StreamCast, CAST_HEADER_LEN,
-    frame_header, parse_frame_header,
+    CastConfig, CastEvent, CastHub, Feedback, FeedbackSlot, FrameSink, ProviderEvent, StreamCast,
+    CAST_HEADER_LEN, frame_header, parse_frame_header,
 };
 pub use tcp::{TcpForward, TcpForwardConfig};
 pub use socks::{SocksProxy, SocksProxyConfig};
