@@ -61,8 +61,9 @@ get_latest_release() {
 
 # 获取当前 git 版本
 get_current_version() {
-    # 获取本地最新 tag
-    git tag --sort=-version:refname 2>/dev/null | head -1 || echo "v0.0.0"
+    # 获取本地最新正式 tag（过滤 -beta 测试版 tag——version:refname 排序会把
+    # v0.1.3-beta.3 排在 v0.1.3 之前，导致正式发布推荐版本号被测试版干扰）
+    git tag --sort=-version:refname 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || echo "v0.0.0"
 }
 
 # 提交并推送代码
@@ -177,6 +178,32 @@ create_release() {
     fi
     echo_info "检测到远程仓库: $remote_name"
 
+    # 正式版只能来自 main 分支（beta 等分支发布测试版请用菜单 8）
+    current_branch=$(git branch --show-current)
+    if [ "$current_branch" != "main" ]; then
+        echo_warning "当前不在 main 分支 (当前: $current_branch)，main 分支发布的产物才是正式版"
+        read -p "是否切换到 main 分支? (y/n): " confirm
+        if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
+            if ! git show-ref --verify --quiet refs/heads/main; then
+                echo_error "本地不存在 main 分支，无法切换"
+                return 1
+            fi
+            if ! git checkout main; then
+                echo_error "切换到 main 分支失败"
+                return 1
+            fi
+            # 远程 main 由服务端合并更新，本地 main 通常落后 → 先同步再打 tag
+            echo_info "同步本地 main 到远程 main..."
+            if ! git pull --ff-only "$remote_name" main; then
+                echo_error "本地 main 与远程 main 已分叉，无法 fast-forward 同步，请手动处理"
+                return 1
+            fi
+        else
+            echo_error "已取消发布（非 main 分支不允许发布正式版）"
+            return 1
+        fi
+    fi
+
     # 获取当前版本
     current_version=$(get_current_version)
     echo_info "当前版本: $current_version"
@@ -245,6 +272,115 @@ create_release() {
     echo_success "已创建版本 $new_version 并推送!"
     echo ""
     echo_info "tag 推送完成后，若仓库已配置 GitHub Actions 将自动开始构建各平台产物"
+    echo_info "查看构建进度: https://github.com/$REPO_NAME/actions"
+}
+
+# 发布测试版：基于指定分支（默认 beta）打 v{版本}-beta.N tag 触发构建
+# 产物在 GitHub Release 上标记为 Pre-release + 标题"测试版"；main 分支正式 tag 才是正式版
+create_beta_release() {
+    echo ""
+    echo "=== 发布测试版（指定分支） ==="
+    echo ""
+
+    # 获取远程仓库名称
+    remote_name=$(git remote 2>/dev/null | head -1)
+    if [ -z "$remote_name" ]; then
+        echo_error "未找到远程仓库"
+        return 1
+    fi
+    echo_info "检测到远程仓库: $remote_name"
+
+    # 分支选择（默认 beta）
+    read -p "输入发布分支 (留空使用 beta): " branch
+    if [ -z "$branch" ]; then
+        branch="beta"
+    fi
+    if ! git show-ref --verify --quiet "refs/heads/$branch"; then
+        echo_error "本地未找到分支: $branch"
+        return 1
+    fi
+
+    # 拉取远程最新引用；本地与远程分支不一致则拒绝发布（tag 必须基于已推送内容）
+    echo_info "拉取远程最新代码..."
+    if ! git fetch "$remote_name" --prune; then
+        echo_error "git fetch 失败，请检查网络连接"
+        return 1
+    fi
+    if git rev-parse --verify -q "refs/remotes/$remote_name/$branch" >/dev/null; then
+        local_head=$(git rev-parse "$branch")
+        remote_head=$(git rev-parse "refs/remotes/$remote_name/$branch")
+        if [ "$local_head" != "$remote_head" ]; then
+            echo_error "本地 $branch ($local_head) 与远程 ($remote_head) 不一致，请先同步 (git pull / git push) 后再发布"
+            return 1
+        fi
+    else
+        echo_warning "远程不存在分支 $branch，将基于本地 $branch 发布"
+    fi
+
+    # 版本号来源：该分支可到达的最新正式 tag（v*.*.*，过滤 -beta 预发布 tag）；
+    # 无正式 tag 时回退 workspace Cargo.toml 版本（与正式发布口径一致）
+    base_tag=$(git tag --merged "$branch" --sort=-version:refname 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+    if [ -n "$base_tag" ]; then
+        base_version="${base_tag#v}"
+    else
+        base_version=$(get_workspace_version)
+        echo_warning "分支 $branch 无正式版本 tag，回退 workspace 版本: $base_version"
+    fi
+
+    # 推荐 tag：同版本前缀下已存在的最大 beta 序号 + 1
+    max_n=$(git tag --list "v${base_version}-beta.*" 2>/dev/null | sed -E 's/.*-beta\.([0-9]+)$/\1/' | sort -n | tail -1)
+    if [ -z "$max_n" ]; then
+        max_n=0
+    fi
+    recommended_tag="v${base_version}-beta.$((max_n + 1))"
+
+    echo ""
+    echo_info "推荐测试版 tag: $recommended_tag"
+    echo ""
+    read -p "输入测试版 tag (留空使用推荐): " new_tag
+    if [ -z "$new_tag" ]; then
+        new_tag="$recommended_tag"
+    fi
+
+    # 格式校验（语义化预发布版本）
+    if ! [[ "$new_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]; then
+        echo_error "tag 格式错误，请使用 v*.*.*-beta.N 格式 (如 v0.1.3-beta.1)"
+        return 1
+    fi
+
+    # 本地/远程已存在检查（测试版不做删除重发，换新序号即可）
+    if git tag | grep -q "^${new_tag}$"; then
+        echo_error "本地已存在 tag: $new_tag，请换一个序号"
+        return 1
+    fi
+    if git ls-remote --tags "$remote_name" "refs/tags/${new_tag}" | grep -q "refs/tags/${new_tag}$"; then
+        echo_error "远程已存在 tag: $new_tag，请换一个序号"
+        return 1
+    fi
+
+    tag_commit=$(git rev-parse --short "$branch")
+    echo ""
+    echo_info "将基于 $branch 的提交 $tag_commit 创建测试版 tag: $new_tag"
+    read -p "确认发布? (y/n): " confirm
+    if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
+        echo_info "已取消发布"
+        return
+    fi
+
+    echo ""
+    echo_info "创建 tag: $new_tag"
+    git tag "$new_tag" "$branch"
+
+    echo ""
+    echo_info "推送测试版 tag 到 GitHub..."
+    if ! git push "$remote_name" "$new_tag"; then
+        echo_error "推送失败，本地 tag 已创建，可手动执行: git push $remote_name $new_tag"
+        return 1
+    fi
+
+    echo_success "已创建测试版 $new_tag 并推送!"
+    echo ""
+    echo_info "GitHub Actions 将自动构建，产物将标记为测试版 (Pre-release)"
     echo_info "查看构建进度: https://github.com/$REPO_NAME/actions"
 }
 
@@ -767,6 +903,7 @@ show_menu() {
     echo "║  5. 删除 Tag                                   ║"
     echo "║  6. 重新触发最新版本 GitHub Actions            ║"
     echo "║  7. 推送 beta 内容到远程 main 分支               ║"
+    echo "║  8. 发布测试版 (指定分支, 默认 beta)             ║"
     echo "║  0. 退出                                         ║"
     echo "╚══════════════════════════════════════════════════╝"
     echo ""
@@ -778,7 +915,7 @@ main() {
 
     while true; do
         show_menu
-        read -p "请选择操作 (0-7): " choice
+        read -p "请选择操作 (0-8): " choice
 
         case $choice in
             1)
@@ -802,12 +939,15 @@ main() {
             7)
                 merge_beta_to_main
                 ;;
+            8)
+                create_beta_release
+                ;;
             0)
                 echo_info "再见!"
                 exit 0
                 ;;
             *)
-                echo_error "无效选择，请输入 0-7"
+                echo_error "无效选择，请输入 0-8"
                 ;;
         esac
 

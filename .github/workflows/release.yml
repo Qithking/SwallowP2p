@@ -6,6 +6,8 @@
 # 口径说明：Windows 用 mingw-w64 构建 x86_64-pc-windows-gnu（与本地交叉矩阵一致；
 # msvc 的 ml64.exe 为微软专有工具，Linux runner 无法提供）
 # 运行标题固定为 release（不随 tag/commit 变化）
+# 测试版口径：tag 形如 v*.*.*-beta.N（release.sh 菜单 8 从 beta 等分支打出）→
+# Release 标记 Pre-release 徽章 + 标题"测试版"；main 分支发布的正式 tag（v*.*.*）才是正式版
 name: release
 run-name: release
 
@@ -152,9 +154,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          TAG="${{ github.ref_name }}"
           cd dist
-          gh release create "${{ github.ref_name }}" \
+          # 测试版判定：tag 含 -beta（v*.*.*-beta.N）→ Pre-release 徽章 + 标题"测试版"
+          if [[ "$TAG" == *-beta* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+            TITLE_SUFFIX="（测试版）"
+          else
+            PRERELEASE_FLAG=""
+            TITLE_SUFFIX=""
+          fi
+          gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "PeerFabric ${{ github.ref_name }}" \
+            --title "PeerFabric $TAG$TITLE_SUFFIX" \
             --notes-file ../release-notes.md \
+            $PRERELEASE_FLAG \
             fabric-*.zip fabric-*.exe
