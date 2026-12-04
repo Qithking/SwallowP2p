@@ -238,11 +238,12 @@ jobs:
         run: cargo run --release -p fabric-ffi --example extract_header > fabric.h
 
       # cargo-ndk 自动配置各 ABI linker；不传 -o，产物留在 target/<triple>/release/
+      # 注意：-t 只接受 Android ABI 名（x86 而非 Rust triple 的 i686）
       - name: cargo-ndk 构建 4 ABI
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
-          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t i686 \
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 \
             build --release -p fabric-ffi
 
       - name: 打包
@@ -287,6 +288,11 @@ jobs:
         run: cargo run --release -p fabric-ffi --example extract_header > fabric.h
 
       - name: 构建（真机 + 模拟器）
+        # aws-lc-sys 汇编（bcm.o）引用 Apple compiler-rt 的 ___chkstk_darwin，
+        # iOS 目标静态链接必须显式补 libclang_rt，否则 Undefined symbols 失败
+        env:
+          CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS: -C link-arg=-lclang_rt.ios
+          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS: -C link-arg=-lclang_rt.iossim
         run: |
           cargo build --release -p fabric-ffi --target aarch64-apple-ios
           cargo build --release -p fabric-ffi --target aarch64-apple-ios-sim
@@ -312,7 +318,9 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    # 必须等待全部 FFI 资产 job 完成再收集（否则 ffi-desktop windows 等慢 job
+    # 的 artifact 尚未上传，release 会竞态缺失资产——v0.1.3-beta.2 首跑实证）
+    needs: [build, ffi-desktop, ffi-android, ffi-ios]
     runs-on: ubuntu-latest
     steps:
       # 全历史 checkout（提交清单需要上一 tag → 本次 tag 的完整 log）
