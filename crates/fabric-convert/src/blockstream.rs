@@ -301,6 +301,7 @@ where
     };
     let mut next: u32 = acked;
     let mut inflight: VecDeque<(u32, Vec<u8>)> = VecDeque::new(); // (seq, DATA payload)
+    let mut filled: usize = 0; // 当前块已读前缀（跨 select! 迭代累积，凑满整块即清零）
     let mut ticker = tokio::time::interval(cfg.retransmit);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await; // interval 首次 tick 立即完成，跳过
@@ -348,15 +349,34 @@ where
                     }
                 }
             }
-            _ = src.read_exact(&mut buf[..block_len(next, begin.total_len)]),
+            // 块读取（取消安全）：read 单次 poll，Ready(Ok(n)) 数据在返回值中、
+            // Pending 被取消无损失；跨迭代以 filled 前缀累积，凑满整块才编码发送。
+            // 此处禁用 read_exact——select! 中被取消会丢弃已读 partial（pipe 游标
+            // 已前移）且其 Err（EOF）被 `_` 吞掉，分支体将用 buf 残留数据发块。
+            n = src.read(&mut buf[filled..block_len(next, begin.total_len)]),
                 if next < total && next - acked < ACK_WINDOW => {
                 let want = block_len(next, begin.total_len);
-                let sha: [u8; 32] = Sha256::digest(&buf[..want]).into();
-                let payload = encode_block_payload(next, &sha, &buf[..want]);
-                writer.send(Frame::data(payload.clone())?).await?;
-                stats.add_tx(want as u64);
-                inflight.push_back((next, payload));
-                next += 1;
+                match n {
+                    // src 提前 EOF：块数据不足（上层须从 0 喂满 total_len）
+                    Ok(0) => {
+                        return Err(FabricError::Fs(format!(
+                            "文件源提前结束（块 {next} 需 {want} 字节，仅读到 {filled}）"
+                        )));
+                    }
+                    Ok(n) => {
+                        filled += n;
+                        if filled == want {
+                            let sha: [u8; 32] = Sha256::digest(&buf[..want]).into();
+                            let payload = encode_block_payload(next, &sha, &buf[..want]);
+                            writer.send(Frame::data(payload.clone())?).await?;
+                            stats.add_tx(want as u64);
+                            inflight.push_back((next, payload));
+                            next += 1;
+                            filled = 0;
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         // 全部确认即结束（接收端随后 CLOSE；本端收到 ACK(total) 即退出）

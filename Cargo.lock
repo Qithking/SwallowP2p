@@ -1074,10 +1074,14 @@ dependencies = [
 name = "fabric-ffi"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "bytes",
  "fabric",
+ "futures",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

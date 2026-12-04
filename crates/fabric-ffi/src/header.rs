@@ -38,6 +38,7 @@ extern "C" {
 #define FFI_ERR_BAD_METHOD      (-6) /* ffi_call_json 未知方法名 */
 #define FFI_ERR_BAD_JSON        (-7) /* JSON 入参解析失败 */
 #define FFI_ERR_PANIC           (-8) /* panic 已拦截 */
+#define FFI_ERR_NO_FRAME        (-9) /* 解码器缓冲不足一帧（非致命，继续 feed） */
 #define FFI_ERR_FABRIC          (1)  /* 基座 FabricError（文本经 ffi_last_error） */
 
 /* ---- 节点回调集 ---- */
@@ -107,6 +108,120 @@ int32_t ffi_group_revoke_remote(uint64_t node, const char *addr, const char *pro
                                 const char *target, uint64_t timeout_ms, uint64_t *out);
 int32_t ffi_group_leave(uint64_t node, const char *addr, uint64_t timeout_ms, uint64_t *out);
 
+/* ---- 数据面：会话（FR-BIND-08 批次 1） ---- */
+typedef struct ffi_session_callbacks {
+    /* 数据帧：kind ∈ {0x01 Data, 0x02 Close, 0x03 Ack, 0x04 Ping, 0x05 Meta}；
+     * data 仅回调期内有效，须拷贝 */
+    void (*data_fn)(void *ud, uint64_t session, uint8_t kind, uint8_t flags,
+                    const uint8_t *data, uint32_t len);
+    /* 会话关闭：err 空串 = 正常（EOF/主动关闭），非空 = 协议违规文本 */
+    void (*close_fn)(void *ud, uint64_t session, const char *err);
+} ffi_session_callbacks;
+
+/* 打开出站隧道：reader 交读泵（data_fn 逐帧回调），writer 留写桥。
+ * timeout_ms：0 = 缺省 30s（连接建立超时） */
+int32_t ffi_open_tunnel(uint64_t node, const char *addr, const char *proto,
+                        const char *target, uint64_t timeout_ms,
+                        ffi_session_callbacks cbs, void *ud, uint64_t *out_session);
+int32_t ffi_session_write(uint64_t session, uint8_t kind, uint8_t flags,
+                          const uint8_t *data, uint32_t len);
+int32_t ffi_session_close(uint64_t session, const char *reason);
+/* 返回 1 = 已达上限应断连；0 = 未达上限或无治理面 */
+int32_t ffi_session_report_violation(uint64_t session, const char *kind);
+
+/* ---- 数据面：帧编解码（PF 附录B 权威格式：len u32 LE + kind + flags + payload） ---- */
+int32_t ffi_decoder_new(uint64_t *out_decoder);
+int32_t ffi_decoder_feed(uint64_t decoder, const uint8_t *data, uint32_t len);
+/* 弹出一帧：缓冲不足一帧 = FFI_ERR_NO_FRAME；out=NULL → 所需字节数；cap 不足 = FFI_ERR_BUF_TOO_SMALL（out_len 写所需，协商不消费帧，扩容重试取回同一帧） */
+int32_t ffi_decoder_next(uint64_t decoder, uint8_t *out_kind, uint8_t *out_flags,
+                         uint8_t *out, size_t cap, uint32_t *out_len);
+/* 编码一帧（写侧纯函数）；out=NULL / cap 不足 → 返回所需字节数 */
+int32_t ffi_frame_encode(uint8_t kind, uint8_t flags, const uint8_t *payload,
+                         uint32_t len, uint8_t *out, size_t cap, uint32_t *out_len);
+
+/* ---- 数据面：转换器注册（提供端协议会话入口） ---- */
+typedef struct ffi_converter_callbacks {
+    /* 会话打开：ctx_json = {session_id, peer, proto, params, limits}（Duration=秒） */
+    void (*open_fn)(void *ud, uint64_t session, const char *ctx_json);
+    /* data_fn 已注册 = 泵模式（逐帧回调）；未注册 = 流模式（io 由 blockstream 消费） */
+    void (*data_fn)(void *ud, uint64_t session, uint8_t kind, uint8_t flags,
+                    const uint8_t *data, uint32_t len);
+    /* 会话关闭：err 空串 = 正常（EOF/主动关闭/abort），非空 = 协议违规文本 */
+    void (*close_fn)(void *ud, uint64_t session, const char *err);
+} ffi_converter_callbacks;
+
+int32_t ffi_registry_register_converter(uint64_t registry, const char *proto,
+                                        ffi_converter_callbacks cbs, void *ud);
+
+/* ---- 数据面：块流传输（PF 6.7；progress bytes = 累计字节：send=已发 / recv=已收） ---- */
+typedef void (*ffi_progress_fn)(void *ud, uint64_t bytes);
+
+int32_t ffi_resume_store_new(uint64_t *out_store);
+/* 发起发送：begin_json = {"job_id","path","total_len"}（op 由基座填 fs-begin）；
+ * 随后 send_chunk 从头喂满 total_len 字节 → send_end → job_wait 收尾 */
+int32_t ffi_blockstream_send(uint64_t node, const char *addr, const char *proto,
+                             const char *target, uint64_t timeout_ms,
+                             const char *begin_json, ffi_progress_fn progress_fn,
+                             void *ud, uint64_t *out_job);
+int32_t ffi_blockstream_send_chunk(uint64_t job, const uint8_t *data, uint32_t len);
+int32_t ffi_blockstream_send_end(uint64_t job);
+/* 消费端主动拉取：resume_store = 断点续传存储句柄（0 = 临时 InMemory）；
+ * 块数据经 recv_read 弹出，BEGIN 经 job_info（完成后）查询 */
+int32_t ffi_blockstream_recv(uint64_t node, const char *addr, const char *proto,
+                             const char *target, uint64_t timeout_ms, uint64_t resume_store,
+                             ffi_progress_fn progress_fn, void *ud, uint64_t *out_job);
+/* 提供端承接推送（converter 流模式会话上跑 recv_file；会话句柄随即失效） */
+int32_t ffi_blockstream_recv_file(uint64_t session, uint64_t resume_store,
+                                  ffi_progress_fn progress_fn, void *ud, uint64_t *out_job);
+/* 弹出块数据（阻塞；返回 0 长度 = EOF，即传输完成） */
+int32_t ffi_blockstream_recv_read(uint64_t job, uint8_t *out, uint32_t cap, uint32_t *out_len);
+int32_t ffi_blockstream_job_info(uint64_t job, char *out, size_t cap);
+int32_t ffi_blockstream_job_wait(uint64_t job, uint64_t timeout_ms);
+int32_t ffi_blockstream_job_abort(uint64_t job);
+
+/* ---- 数据面：cast 本地共享面（PF 6.12） ---- */
+int32_t ffi_cast_hub_new(uint64_t *out_hub);
+/* 注册 StreamCast converter（绑 hub）到注册表；内建注册表已含 cast 协议 → 重名 = 正数段 */
+int32_t ffi_registry_register_cast(uint64_t registry, uint64_t hub);
+
+typedef struct ffi_cast_provider_callbacks {
+    /* 观众反馈（FR-CAST-03：rtt / 丢包 ppm / 抖动 / 缓冲水位） */
+    void (*feedback_fn)(void *ud, uint32_t rtt_ms, uint32_t loss_ppm,
+                        uint32_t jitter_ms, uint32_t buf_ms);
+    /* 观众接入 / 离开（joined = 1/0；peer 仅回调期内有效，须拷贝） */
+    void (*viewer_fn)(void *ud, int32_t joined, const char *peer);
+} ffi_cast_provider_callbacks;
+
+int32_t ffi_cast_provide(uint64_t hub, const char *channel,
+                         ffi_cast_provider_callbacks cbs, void *ud, uint64_t *out_sink);
+/* 推送一帧进扇出通道（payload = 12B 帧头 + 裸帧数据） */
+int32_t ffi_cast_sink_push(uint64_t sink, const uint8_t *data, uint32_t len);
+/* 取消 provider 注册；返回 1 = 本机持有并已拆，0 = 不持有 */
+int32_t ffi_cast_take_provider(uint64_t hub, const char *channel);
+
+typedef struct ffi_cast_watch_callbacks {
+    /* 视频帧（12B 帧头已解析投影；data 仅回调期内有效，须拷贝） */
+    void (*frame_fn)(void *ud, uint32_t stream, uint32_t seq, uint32_t ts_ms,
+                     const uint8_t *data, uint32_t len);
+    /* 档位边界通知（FR-CAST-04） */
+    void (*tier_fn)(void *ud, uint32_t tier);
+    /* 子流断开（撤销 / 空闲 / 超时 / 对端 CLOSE） */
+    void (*closed_fn)(void *ud);
+} ffi_cast_watch_callbacks;
+
+int32_t ffi_cast_watch(uint64_t hub, const char *channel,
+                       ffi_cast_watch_callbacks cbs, void *ud, uint64_t *out_slot);
+/* 更新观众反馈槽（基座按周期取值发反馈帧） */
+int32_t ffi_cast_feedback_update(uint64_t slot, uint32_t rtt_ms, uint32_t loss_ppm,
+                                 uint32_t jitter_ms, uint32_t buf_ms);
+/* 解析 12B 视频帧头（stream/seq/ts_ms 各 u32 LE）；缓冲不足 12B = FFI_ERR_BAD_ARGS */
+int32_t ffi_cast_parse_header(const uint8_t *data, uint32_t len,
+                              uint32_t *out_stream, uint32_t *out_seq, uint32_t *out_ts);
+
+/* ---- 轻句柄统一释放（decoder / resume_store / block job / cast hub / sink / slot；
+ *      node / registry / session 有专用释放，误用 = FFI_ERR_BAD_HANDLE） ---- */
+int32_t ffi_handle_free(uint64_t handle);
+
 #ifdef __cplusplus
 }
 #endif
@@ -137,10 +252,19 @@ fn exported_syms(src: &str) -> Vec<&str> {
 mod tests {
     use super::*;
 
-    /// 同步断言：lib/error/node 全部导出符号在 fabric.h 中有声明（FR-BIND-08 构建期契约）
+    /// 同步断言：全部源文件导出符号在 fabric.h 中有声明（FR-BIND-08 构建期契约）
     #[test]
     fn header_covers_all_exports() {
-        const SRCS: [&str; 2] = [include_str!("error.rs"), include_str!("node.rs")];
+        const SRCS: [&str; 8] = [
+            include_str!("error.rs"),
+            include_str!("node.rs"),
+            include_str!("session.rs"),
+            include_str!("codec.rs"),
+            include_str!("converter.rs"),
+            include_str!("blockstream.rs"),
+            include_str!("cast.rs"),
+            include_str!("handle.rs"),
+        ];
         let mut total = 0;
         for (i, src) in SRCS.iter().enumerate() {
             for sym in exported_syms(src) {

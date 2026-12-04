@@ -5,106 +5,27 @@
 //! - 查询双轨：高频显式函数（JSON 进出）+ ffi_call_json 低频分发（保持 facade 权威）
 //! - 异步动作：dial / wait_connected / wait_verified / 组协议 client，统一 block_on + timeout
 
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_void, CString};
 use std::sync::Arc;
-use std::time::Duration;
 
 use fabric::{
     group_leave, group_register, group_revoke, group_snapshot, ConnState, FabricNode, NodeConfig,
     NodeEvent, Registry,
 };
-use serde::de::DeserializeOwned;
-use serde::Serialize;
 use serde_json::json;
 
 use crate::error::{
-    boundary, fabric_err, set_last_error, FFI_ERR_BAD_ARGS, FFI_ERR_BAD_HANDLE, FFI_ERR_BAD_JSON,
-    FFI_ERR_BUF_TOO_SMALL, FFI_ERR_TIMEOUT, FFI_OK,
+    boundary, fabric_err, set_last_error, FFI_ERR_BAD_ARGS, FFI_ERR_BAD_HANDLE, FFI_ERR_TIMEOUT,
+    FFI_OK,
 };
 use crate::handle::{Entry, NodeEntry, HANDLES};
 use crate::runtime;
+use crate::util::{
+    json_out, json_out_res, read_json, read_str, timeout_or_default, u64_out, with_node, with_node_r,
+    write_cstr, UdPtr,
+};
 
-// ---------- C 字符串 / JSON 进出辅助 ----------
-
-/// C 指针 → &str（空指针 / 非法 UTF-8 = BAD_ARGS）
-fn read_str<'a>(p: *const c_char) -> Result<&'a str, i32> {
-    if p.is_null() {
-        return Err(FFI_ERR_BAD_ARGS);
-    }
-    unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| FFI_ERR_BAD_ARGS)
-}
-
-/// C 指针 → JSON 反序列化（解析失败 = BAD_JSON，详情入 last_error）
-fn read_json<T: DeserializeOwned>(p: *const c_char) -> Result<T, i32> {
-    let s = read_str(p)?;
-    serde_json::from_str(s)
-        .map_err(|e| { set_last_error(format!("JSON 入参解析失败: {e}")); FFI_ERR_BAD_JSON })
-}
-
-/// NUL 结尾字符串写出：out=NULL 返回所需字节数（正数）；cap 不足 = BUF_TOO_SMALL
-fn write_cstr(s: &str, out: *mut c_char, cap: usize) -> i32 {
-    let need = s.len() + 1;
-    if out.is_null() {
-        return need as i32;
-    }
-    if need > cap {
-        set_last_error(format!("输出缓冲不足：需 {need} 字节，cap={cap}"));
-        return FFI_ERR_BUF_TOO_SMALL;
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(s.as_ptr(), out.cast(), s.len());
-        *out.add(s.len()) = 0;
-    }
-    FFI_OK
-}
-
-/// JSON 结果写出（紧凑序列化 + NUL）
-fn json_out<T: Serialize>(v: T, out: *mut c_char, cap: usize) -> i32 {
-    match serde_json::to_string(&v) {
-        Ok(s) => write_cstr(&s, out, cap),
-        Err(e) => fabric_err(format!("JSON 序列化失败: {e}")),
-    }
-}
-
-/// Result<T, String> → JSON 写出（Err → 正数段返回码 + last_error）
-fn json_out_res<T: Serialize>(r: Result<T, String>, out: *mut c_char, cap: usize) -> i32 {
-    match r {
-        Ok(v) => json_out(v, out, cap),
-        Err(e) => fabric_err(e),
-    }
-}
-
-/// u64 结果写出（revision 类；out 空指针 = BAD_ARGS）
-fn u64_out(r: Result<u64, String>, out: *mut u64) -> i32 {
-    match r {
-        Ok(v) => {
-            if out.is_null() {
-                return FFI_ERR_BAD_ARGS;
-            }
-            unsafe { *out = v };
-            FFI_OK
-        }
-        Err(e) => fabric_err(e),
-    }
-}
-
-/// 取节点克隆执行查询（悬垂句柄 = BAD_HANDLE）
-fn with_node<T>(h: u64, f: impl FnOnce(&FabricNode) -> T) -> Result<T, i32> {
-    HANDLES.node(h).map(|n| f(&n)).ok_or(FFI_ERR_BAD_HANDLE)
-}
-
-/// 取节点执行 Result 形查询（f 返回 Result<T, i32>；悬垂句柄 = BAD_HANDLE）
-fn with_node_r<T>(h: u64, f: impl FnOnce(&FabricNode) -> Result<T, i32>) -> Result<T, i32> {
-    match HANDLES.node(h) {
-        Some(n) => f(&n),
-        None => Err(FFI_ERR_BAD_HANDLE),
-    }
-}
-
-/// 异步超时缺省：0 = 30s
-fn timeout_or_default(ms: u64) -> Duration {
-    if ms == 0 { Duration::from_secs(30) } else { Duration::from_millis(ms) }
-}
+// ---------- 节点句柄辅助 ----------
 
 // ---------- 回调与事件泵 ----------
 
@@ -121,20 +42,7 @@ pub struct NodeCbs {
 unsafe impl Send for NodeCbs {}
 unsafe impl Sync for NodeCbs {}
 
-/// 事件泵 ud 指针 Send 包装（C 回调线程安全由上层自管理，FR-BIND-08）。
-/// 必须经 ptr() 整值访问：edition 2021 async 块按字段离散捕获，
-/// 直接写 ud.0 会捕获裸 `*mut c_void` 字段，绕过 unsafe impl Send。
-#[derive(Clone, Copy)]
-struct UdPtr(*mut c_void);
-
-unsafe impl Send for UdPtr {}
-
-impl UdPtr {
-    /// 取裸指针（整值访问入口，防止 async 块按字段捕获裸指针）
-    fn ptr(self) -> *mut c_void {
-        self.0
-    }
-}
+// UdPtr（回调 ud 指针 Send 包装）已抽至 util（批次 1，session/converter/cast 共用）
 
 /// 事件泵常驻任务：NodeEvent 逐条序列化推回调；停机通知（Notify）与通道关闭双路退出
 fn spawn_event_pump(
@@ -225,8 +133,9 @@ pub extern "C" fn ffi_node_new(
 pub extern "C" fn ffi_node_shutdown(h: u64) -> i32 {
     boundary(|| {
         let Some(entry) = HANDLES.node_entry(h) else { return FFI_ERR_BAD_HANDLE };
-        // 先通知泵（防泵阻塞在 recv 使 join 永挂），再停机，最后等泵退出
-        entry.stop.notify_waiters();
+        // 先通知泵（notify_one permit 存储语义：泵 tick 处理中的通知不丢失，必达停机；
+        // 防泵阻塞在 recv 使 join 永挂），再停机，最后等泵退出
+        entry.stop.notify_one();
         let r = runtime().block_on(entry.node.shutdown());
         let pump = entry.pump.lock().expect("poisoned").take();
         if let Some(p) = pump {
@@ -624,7 +533,8 @@ pub extern "C" fn ffi_dial(h: u64, addr: *const c_char, timeout_ms: u64) -> i32 
         let a = match read_str(addr) { Ok(s) => s.to_string(), Err(c) => return c };
         let Some(node) = HANDLES.node(h) else { return FFI_ERR_BAD_HANDLE };
         let t = timeout_or_default(timeout_ms);
-        match runtime().block_on(tokio::time::timeout(t, node.dial(&a))) {
+        // timeout 构造需在 runtime 上下文内（Sleep::new_timeout 构造即取 Handle::current）
+        match runtime().block_on(async { tokio::time::timeout(t, node.dial(&a)).await }) {
             Ok(Ok(())) => FFI_OK,
             Ok(Err(e)) => fabric_err(e),
             Err(_) => fabric_err(format!("dial 超时（{timeout_ms}ms）")),
@@ -667,7 +577,7 @@ pub extern "C" fn ffi_group_snapshot(h: u64, addr: *const c_char, timeout_ms: u6
         let a = match read_str(addr) { Ok(s) => s.to_string(), Err(c) => return c };
         let Some(node) = HANDLES.node(h) else { return FFI_ERR_BAD_HANDLE };
         let t = timeout_or_default(timeout_ms);
-        match runtime().block_on(tokio::time::timeout(t, group_snapshot(&node, &a))) {
+        match runtime().block_on(async { tokio::time::timeout(t, group_snapshot(&node, &a)).await }) {
             Ok(Ok(snap)) => json_out(snap, out, cap),
             Ok(Err(e)) => fabric_err(e),
             Err(_) => { set_last_error(FFI_ERR_TIMEOUT_MSG); FFI_ERR_TIMEOUT }
@@ -694,7 +604,7 @@ pub extern "C" fn ffi_group_register(
         };
         let Some(node) = HANDLES.node(h) else { return FFI_ERR_BAD_HANDLE };
         let f = group_register(&node, &a, &p, &tg, usage_ttl_secs, share_ttl_secs);
-        match runtime().block_on(tokio::time::timeout(timeout_or_default(timeout_ms), f)) {
+        match runtime().block_on(async { tokio::time::timeout(timeout_or_default(timeout_ms), f).await }) {
             Ok(Ok(rev)) => u64_out(Ok(rev), out),
             Ok(Err(e)) => fabric_err(e),
             Err(_) => { set_last_error(FFI_ERR_TIMEOUT_MSG); FFI_ERR_TIMEOUT }
@@ -719,7 +629,7 @@ pub extern "C" fn ffi_group_revoke_remote(
         };
         let Some(node) = HANDLES.node(h) else { return FFI_ERR_BAD_HANDLE };
         let f = group_revoke(&node, &a, &p, &tg);
-        match runtime().block_on(tokio::time::timeout(timeout_or_default(timeout_ms), f)) {
+        match runtime().block_on(async { tokio::time::timeout(timeout_or_default(timeout_ms), f).await }) {
             Ok(Ok(rev)) => u64_out(Ok(rev), out),
             Ok(Err(e)) => fabric_err(e),
             Err(_) => { set_last_error(FFI_ERR_TIMEOUT_MSG); FFI_ERR_TIMEOUT }
@@ -734,7 +644,7 @@ pub extern "C" fn ffi_group_leave(h: u64, addr: *const c_char, timeout_ms: u64, 
         let a = match read_str(addr) { Ok(s) => s.to_string(), Err(c) => return c };
         let Some(node) = HANDLES.node(h) else { return FFI_ERR_BAD_HANDLE };
         let f = group_leave(&node, &a);
-        match runtime().block_on(tokio::time::timeout(timeout_or_default(timeout_ms), f)) {
+        match runtime().block_on(async { tokio::time::timeout(timeout_or_default(timeout_ms), f).await }) {
             Ok(Ok(rev)) => u64_out(Ok(rev), out),
             Ok(Err(e)) => fabric_err(e),
             Err(_) => { set_last_error(FFI_ERR_TIMEOUT_MSG); FFI_ERR_TIMEOUT }

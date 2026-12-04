@@ -19,6 +19,7 @@ pub const FFI_ERR_RUNTIME_GONE: i32 = -5; // 基座运行时通道关闭（节�
 pub const FFI_ERR_BAD_METHOD: i32 = -6; // ffi_call_json 未知方法名
 pub const FFI_ERR_BAD_JSON: i32 = -7; // JSON 入参解析失败
 pub const FFI_ERR_PANIC: i32 = -8; // panic 已拦截（不跨 dylib 边界）
+pub const FFI_ERR_NO_FRAME: i32 = -9; // 解码器缓冲不足一帧（非致命，继续 feed 即可）
 
 /// 正数段：基座 FabricError 映射（段位细分见变体文本，统一 1 起步）
 pub const FFI_ERR_FABRIC: i32 = 1;
@@ -65,4 +66,12 @@ pub(crate) fn boundary(f: impl FnOnce() -> i32) -> i32 {
             FFI_ERR_PANIC
         }
     }
+}
+
+/// `?` 友好变体：闭包返回 Result<i32, i32>（错误码即返回码），unwrap 后走统一边界
+pub(crate) fn boundary_r(f: impl FnOnce() -> Result<i32, i32>) -> i32 {
+    boundary(|| match f() {
+        Ok(c) => c,
+        Err(c) => c,
+    })
 }

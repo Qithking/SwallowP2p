@@ -10,10 +10,16 @@
 //! - 异步桥：全局 multi_thread Runtime，同步 FFI 一律 block_on
 //!   （禁止上层在自身 async 上下文调用——上层写泵走专用阻塞线程）
 
+pub mod blockstream;
+pub mod cast;
+pub mod codec;
+pub mod converter;
 pub mod error;
 pub mod header;
 pub(crate) mod handle;
 pub mod node;
+pub mod session;
+pub(crate) mod util;
 
 /// ABI 版本号（fabric.h 注释与 ffi_version 双报；不兼容变更递增）
 pub const ABI_VERSION: u32 = 1;

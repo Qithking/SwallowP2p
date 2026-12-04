@@ -1,6 +1,7 @@
 //! 连接域 Swarm 行为组合（PF 4.1~4.3）：mDNS / rendezvous / DHT / autonat / dcutr / relay client / identify
 //!
 //! fabric-node 是全基座唯一 libp2p 消费面（2.1 依赖规则）：libp2p 大版本升级在基座内消化。
+#![allow(unreachable_code)] // swarm-derive 0.36 生成代码在 rustc ≥1.10x 下误报 unreachable（探针证实单字段也触发，上游 master 未修；上游适配后删除）
 
 use std::time::Duration;
 

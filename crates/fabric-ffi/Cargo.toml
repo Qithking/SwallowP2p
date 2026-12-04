@@ -14,8 +14,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [lib]
-# 同时产出动态库与静态库；测试目标由 cargo 自动以 rlib 形态编译，无需显式声明
-crate-type = ["cdylib", "staticlib"]
+# lib 供 cargo test 集成测试链接（RLIB 形态，不随 release 交付）；cdylib/staticlib 为交付产物
+crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 # 唯一消费面 = fabric facade（FR-BIND-06 精神延续：禁触及 fabric-node/convert 内部）
@@ -23,3 +23,9 @@ fabric = { path = "../fabric" }
 serde_json.workspace = true
 serde.workspace = true
 tokio.workspace = true
+# 会话帧编解码（FramedRead/FramedWrite 装配；codec feature 供 FrameCodec 复用）
+tokio-util = { version = "0.7", features = ["codec"] }
+# Converter trait 异步方法桥（fabric::Converter 为 #[async_trait] trait）
+async-trait = "0.1"
+futures.workspace = true
+bytes.workspace = true
