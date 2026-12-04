@@ -13,3 +13,4 @@ packages/fabric_flutter/pubspec.lock
 target/
 .trae/
 .work/
+dist/
