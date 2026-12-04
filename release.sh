@@ -922,6 +922,42 @@ merge_beta_to_main() {
     return 1
 }
 
+# 构建 fabric-ffi 静态库并部署到 Swallowdesk 本地开发（vendor/ 静态链接）
+# 仅本地开发测试用：调用 scripts/build-ffi.sh 产出当前平台 release 产物，
+# 拷贝 libfabric_ffi.a + fabric.h 到上层 vendor/（build.rs 查找顺序 FABRIC_FFI_DIR → vendor/；
+# dylib 无引用不拷——Swallowdesk 仅静态链接 .a）
+build_ffi_for_swallowdesk() {
+    echo ""
+    echo "=== 构建 FFI 库并部署到 Swallowdesk 本地开发 ==="
+    echo ""
+
+    local root
+    root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+    # Swallowdesk 路径：缺省同级兄弟目录，可用环境变量 SWALLOWDESK_DIR 覆盖
+    local desk_dir="${SWALLOWDESK_DIR:-$root/../Swallowdesk}"
+    if [ ! -d "$desk_dir/native/fabric_flutter" ]; then
+        echo_error "未找到 Swallowdesk 绑定包目录: $desk_dir/native/fabric_flutter"
+        echo_info "如路径不同，请设置环境变量 SWALLOWDESK_DIR 后重试"
+        return 1
+    fi
+
+    echo_info "构建基座 fabric-ffi（当前平台 release，macOS 双架构 universal）..."
+    if ! "$root/scripts/build-ffi.sh"; then
+        echo_error "FFI 构建失败，请检查上方构建日志"
+        return 1
+    fi
+
+    local vendor_dir="$desk_dir/native/fabric_flutter/vendor"
+    echo_info "部署产物到 $vendor_dir ..."
+    mkdir -p "$vendor_dir"
+    cp "$root/dist/libfabric_ffi.a" "$vendor_dir/libfabric_ffi.a"
+    cp "$root/dist/fabric.h" "$vendor_dir/fabric.h"
+
+    echo_success "FFI 静态库已部署到 Swallowdesk vendor/!"
+    echo_info "后续验证: cd $desk_dir && cargo check -p fabric_flutter"
+}
+
 # 主菜单
 show_menu() {
     echo ""
@@ -936,6 +972,7 @@ show_menu() {
     echo "║  6. 重新触发最新版本 GitHub Actions            ║"
     echo "║  7. 推送 beta 内容到远程 main 分支               ║"
     echo "║  8. 发布测试版 (指定分支, 默认 beta)             ║"
+    echo "║  9. 构建 FFI 库并部署到 Swallowdesk 本地开发     ║"
     echo "║  0. 退出                                         ║"
     echo "╚══════════════════════════════════════════════════╝"
     echo ""
@@ -947,7 +984,7 @@ main() {
 
     while true; do
         show_menu
-        read -p "请选择操作 (0-8): " choice
+        read -p "请选择操作 (0-9): " choice
 
         case $choice in
             1)
@@ -974,12 +1011,15 @@ main() {
             8)
                 create_beta_release
                 ;;
+            9)
+                build_ffi_for_swallowdesk
+                ;;
             0)
                 echo_info "再见!"
                 exit 0
                 ;;
             *)
-                echo_error "无效选择，请输入 0-8"
+                echo_error "无效选择，请输入 0-9"
                 ;;
         esac
 
