@@ -1,8 +1,11 @@
 # 发布构建（tag 触发；产物命名与 release.sh download_latest 资产口径一致）
 # 资产：CLI = fabric-{tag}-{triple}.zip（三平台）+ fabric-{tag}-{triple}.exe（Windows 裸二进制）
+#       FFI = fabric-ffi-{tag}-universal-apple-darwin.zip（macOS lipo 合并 dylib+staticlib）
+#             fabric-ffi-{tag}-x86_64-unknown-linux-gnu.zip / -x86_64-pc-windows-gnu.zip
+#             fabric-ffi-{tag}-android.zip（NDK 4 ABI .so+.a）+ fabric-ffi-{tag}-ios.xcframework.zip
+#       全部 FFI 资产内含 fabric.h（header.rs FABRIC_H 经 extract_header example 导出）
 # 绑定包动态库资产（fabric-bind-*）已移除：fabric_flutter 包迁出基座 workspace
-# （2026-12-03 126 条，现随 Swallowdesk 仓自建 CI 构建）；基座通用二进制资产
-# 随 137（C ABI facade）实施后另行引入
+# （2026-12-03 126 条，现随 Swallowdesk 仓自建 CI 构建，改按 FABRIC_FFI_TAG 消费本资产）
 # Release 描述：自动列出上一 tag → 本次 tag 的提交清单（hash + 说明，release-notes.md 注入）
 # 口径说明：Windows 用 mingw-w64 构建 x86_64-pc-windows-gnu（与本地交叉矩阵一致；
 # msvc 的 ml64.exe 为微软专有工具，Linux runner 无法提供）
@@ -101,6 +104,213 @@ jobs:
             fabric-*.exe
           if-no-files-found: error
 
+  # ===== fabric-ffi 通用二进制资产（C ABI facade，五端消费面）=====
+  # 桌面三平台：macOS 双架构 lipo 合并 universal（合并前不做 strip，保符号完整性）
+  ffi-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            targets: 'aarch64-apple-darwin x86_64-apple-darwin'
+            shell: sh
+          - os: ubuntu-latest
+            targets: 'x86_64-unknown-linux-gnu'
+            shell: sh
+          - os: windows-latest
+            targets: 'x86_64-pc-windows-gnu'
+            shell: pwsh
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链（含全部目标 std）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: 安装 mingw-w64 工具链（Windows gnu 目标）
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-toolchain
+          update: false
+
+      - name: 将 mingw64 加入 PATH（cc-rs 定位 x86_64-w64-mingw32-gcc）
+        if: runner.os == 'Windows'
+        run: Add-Content $env:GITHUB_PATH 'C:\msys64\mingw64\bin'
+
+      - name: 缓存 cargo 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-ffi
+
+      - name: 导出 fabric.h（header.rs FABRIC_H 契约文本）
+        run: cargo run --release -p fabric-ffi --example extract_header > fabric.h
+
+      - name: 逐 target 构建 fabric-ffi（dylib + staticlib）
+        if: runner.os != 'Windows'
+        run: |
+          for target in ${{ matrix.targets }}; do
+            cargo build --release -p fabric-ffi --target "$target"
+          done
+
+      - name: 逐 target 构建 fabric-ffi（Windows）
+        if: runner.os == 'Windows'
+        run: cargo build --release -p fabric-ffi --target x86_64-pc-windows-gnu
+
+      - name: 打包（macOS → lipo 合并 universal）
+        if: runner.os == 'macOS'
+        run: |
+          TAG="${{ github.ref_name }}"
+          mkdir -p pkg
+          lipo -create \
+            target/aarch64-apple-darwin/release/libfabric_ffi.dylib \
+            target/x86_64-apple-darwin/release/libfabric_ffi.dylib \
+            -output pkg/libfabric_ffi.dylib
+          lipo -create \
+            target/aarch64-apple-darwin/release/libfabric_ffi.a \
+            target/x86_64-apple-darwin/release/libfabric_ffi.a \
+            -output pkg/libfabric_ffi.a
+          cp fabric.h pkg/
+          zip -j "fabric-ffi-${TAG}-universal-apple-darwin.zip" pkg/*
+
+      - name: 打包（Linux）
+        if: runner.os == 'Linux'
+        run: |
+          TAG="${{ github.ref_name }}"
+          mkdir -p pkg
+          cp target/x86_64-unknown-linux-gnu/release/libfabric_ffi.so \
+             target/x86_64-unknown-linux-gnu/release/libfabric_ffi.a \
+             fabric.h pkg/
+          zip -j "fabric-ffi-${TAG}-x86_64-unknown-linux-gnu.zip" pkg/*
+
+      - name: 打包（Windows）
+        if: runner.os == 'Windows'
+        run: |
+          $tag = '${{ github.ref_name }}'
+          New-Item -ItemType Directory pkg
+          Copy-Item 'target\x86_64-pc-windows-gnu\release\fabric_ffi.dll' pkg\
+          Copy-Item 'target\x86_64-pc-windows-gnu\release\libfabric_ffi.dll.a' pkg\
+          Copy-Item 'target\x86_64-pc-windows-gnu\release\libfabric_ffi.a' pkg\
+          Copy-Item 'fabric.h' pkg\
+          Compress-Archive -Path 'pkg\*' "fabric-ffi-${tag}-x86_64-pc-windows-gnu.zip"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: fabric-ffi-${{ github.ref_name }}-${{ matrix.os }}
+          path: fabric-ffi-*.zip
+          if-no-files-found: error
+
+  # Android：NDK 交叉编译 4 ABI，cdylib .so + staticlib .a 同包 + fabric.h
+  ffi-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链（4 Android ABI）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: 'aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android'
+
+      - name: 安装 Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+
+      - name: 安装 cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: 缓存 cargo 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-ffi
+
+      - name: 导出 fabric.h
+        run: cargo run --release -p fabric-ffi --example extract_header > fabric.h
+
+      # cargo-ndk 自动配置各 ABI linker；不传 -o，产物留在 target/<triple>/release/
+      - name: cargo-ndk 构建 4 ABI
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t i686 \
+            build --release -p fabric-ffi
+
+      - name: 打包
+        run: |
+          TAG="${{ github.ref_name }}"
+          mkdir -p pkg
+          cp -L target/aarch64-linux-android/release/libfabric_ffi.so    pkg/arm64-v8a.so
+          cp -L target/aarch64-linux-android/release/libfabric_ffi.a     pkg/arm64-v8a.a
+          cp -L target/armv7-linux-androideabi/release/libfabric_ffi.so  pkg/armeabi-v7a.so
+          cp -L target/armv7-linux-androideabi/release/libfabric_ffi.a   pkg/armeabi-v7a.a
+          cp -L target/x86_64-linux-android/release/libfabric_ffi.so     pkg/x86_64.so
+          cp -L target/x86_64-linux-android/release/libfabric_ffi.a      pkg/x86_64.a
+          cp -L target/i686-linux-android/release/libfabric_ffi.so       pkg/i686.so
+          cp -L target/i686-linux-android/release/libfabric_ffi.a        pkg/i686.a
+          cp fabric.h pkg/
+          zip -j "fabric-ffi-${TAG}-android.zip" pkg/*
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: fabric-ffi-${{ github.ref_name }}-android
+          path: fabric-ffi-*.zip
+          if-no-files-found: error
+
+  # iOS：仅 staticlib（Apple 禁 app 携带第三方动态库），device+sim 双 slice → xcframework
+  ffi-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链（iOS 双目标）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: 'aarch64-apple-ios aarch64-apple-ios-sim'
+
+      - name: 缓存 cargo 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-ffi
+
+      - name: 导出 fabric.h
+        run: cargo run --release -p fabric-ffi --example extract_header > fabric.h
+
+      - name: 构建（真机 + 模拟器）
+        run: |
+          cargo build --release -p fabric-ffi --target aarch64-apple-ios
+          cargo build --release -p fabric-ffi --target aarch64-apple-ios-sim
+
+      - name: 组装 xcframework（headers = fabric.h）
+        run: |
+          TAG="${{ github.ref_name }}"
+          mkdir -p hdr/device hdr/sim
+          cp fabric.h hdr/device/ && cp fabric.h hdr/sim/
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libfabric_ffi.a \
+            -headers hdr/device \
+            -library target/aarch64-apple-ios-sim/release/libfabric_ffi.a \
+            -headers hdr/sim \
+            -output fabric-ffi.xcframework
+          zip -qry "fabric-ffi-${TAG}-ios.xcframework.zip" fabric-ffi.xcframework
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: fabric-ffi-${{ github.ref_name }}-ios
+          path: fabric-ffi-*.zip
+          if-no-files-found: error
+
   release:
     needs: build
     runs-on: ubuntu-latest
@@ -114,7 +324,8 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-          pattern: fabric-${{ github.ref_name }}-*
+          # fabric-{tag}-*（CLI）与 fabric-ffi-{tag}-*（FFI 资产）统一捞取
+          pattern: fabric-*${{ github.ref_name }}*
           path: dist
 
       # Release 描述：上一 tag → 本次 tag 的提交清单（hash 短链自动渲染 + 修改说明；

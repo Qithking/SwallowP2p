@@ -427,35 +427,66 @@ download_latest() {
     echo ""
     echo_info "下载链接: https://github.com/$REPO_NAME/releases/tag/$latest_version"
 
-    # 选择下载类型（PeerFabric 产物：各平台 fabric 单二进制）
+    # 选择下载类型（CLI = fabric 单二进制；FFI = C ABI 通用二进制资产，五端消费面）
     echo ""
     echo "选择下载类型:"
-    echo "  1. macOS Apple Silicon (aarch64)"
-    echo "  2. macOS Intel (x86_64)"
-    echo "  3. Linux x86_64"
-    echo "  4. Windows x86_64 (EXE)"
-    read -p "请选择 (1-4): " download_type
+    echo "  1. CLI macOS Apple Silicon (aarch64)"
+    echo "  2. CLI macOS Intel (x86_64)"
+    echo "  3. CLI Linux x86_64"
+    echo "  4. CLI Windows x86_64 (EXE)"
+    echo "  5. FFI macOS universal (dylib+staticlib+fabric.h)"
+    echo "  6. FFI Linux x86_64 (so+a+fabric.h)"
+    echo "  7. FFI Windows x86_64 (dll+lib+fabric.h)"
+    echo "  8. FFI Android (4 ABI so+a+fabric.h)"
+    echo "  9. FFI iOS xcframework"
+    read -p "请选择 (1-9): " download_type
 
     case $download_type in
         1)
-            asset_pattern="*-aarch64-apple-darwin.zip"
+            # CLI 资产 pattern 以 fabric-v 锚定，避免 gh test() 过滤误捞 fabric-ffi-* 资产
+            asset_pattern="fabric-v*-aarch64-apple-darwin.zip"
             asset_file="fabric-${latest_version}-aarch64-apple-darwin.zip"
             asset_ext="zip"
             ;;
         2)
-            asset_pattern="*-x86_64-apple-darwin.zip"
+            asset_pattern="fabric-v*-x86_64-apple-darwin.zip"
             asset_file="fabric-${latest_version}-x86_64-apple-darwin.zip"
             asset_ext="zip"
             ;;
         3)
-            asset_pattern="*-x86_64-unknown-linux-gnu.zip"
+            asset_pattern="fabric-v*-x86_64-unknown-linux-gnu.zip"
             asset_file="fabric-${latest_version}-x86_64-unknown-linux-gnu.zip"
             asset_ext="zip"
             ;;
         4)
-            asset_pattern="*-x86_64-pc-windows-gnu.exe"
+            asset_pattern="fabric-v*-x86_64-pc-windows-gnu.exe"
             asset_file="fabric-${latest_version}-x86_64-pc-windows-gnu.exe"
             asset_ext="exe"
+            ;;
+        5)
+            asset_pattern="fabric-ffi-*-universal-apple-darwin.zip"
+            asset_file="fabric-ffi-${latest_version}-universal-apple-darwin.zip"
+            asset_ext="zip"
+            ;;
+        6)
+            asset_pattern="fabric-ffi-*-x86_64-unknown-linux-gnu.zip"
+            asset_file="fabric-ffi-${latest_version}-x86_64-unknown-linux-gnu.zip"
+            asset_ext="zip"
+            ;;
+        7)
+            asset_pattern="fabric-ffi-*-x86_64-pc-windows-gnu.zip"
+            asset_file="fabric-ffi-${latest_version}-x86_64-pc-windows-gnu.zip"
+            asset_ext="zip"
+            ;;
+        8)
+            asset_pattern="fabric-ffi-*-android.zip"
+            asset_file="fabric-ffi-${latest_version}-android.zip"
+            asset_ext="zip"
+            ;;
+        9)
+            asset_pattern="fabric-ffi-*-ios.xcframework.zip"
+            asset_file="fabric-ffi-${latest_version}-ios.xcframework.zip"
+            asset_ext="zip"
             ;;
         *)
             echo_error "无效选择"
@@ -483,10 +514,11 @@ download_latest() {
         download_url="https://github.com/$REPO_NAME/releases/download/${latest_version}/${asset_file}"
     fi
 
+    # 下载文件名与资产名一致（CLI 与 FFI 同下载目录互不覆盖）
     if command -v curl &> /dev/null; then
-        curl -L -o "fabric-${latest_version}.download" "$download_url" 2>&1
+        curl -L -o "${asset_file}" "$download_url" 2>&1
     elif command -v wget &> /dev/null; then
-        wget -O "fabric-${latest_version}.download" "$download_url"
+        wget -O "${asset_file}" "$download_url"
     fi
 
     echo_success "下载完成!"

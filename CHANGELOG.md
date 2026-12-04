@@ -9,6 +9,11 @@
 
 ## Unreleased（0.1.0 初始版本，首次提交基线）
 
+### BREAKING —— 交付形态变更（137 条，C ABI 通用二进制）
+
+- 新增 `fabric-ffi` crate（C ABI facade，crate-type = cdylib + staticlib）：node/session/converter/codec/blockstream/cast 六模块约 50 个 `extern "C"` 符号 + 5 组回调结构 + fabric.h 头文件契约（header.rs 同步断言测试守护）。上层消费形态从跨仓源码依赖改为**二进制资产消费**（GitHub release：fabric-ffi-{tag}-*.zip 五端资产，FR-BIND-08 ABI 版本锚定）。fabric facade 保持 FR-BIND-06 审计口径（Rust 上层仅 FFI 声明，无源码依赖）。
+- `NodeEvent` / `Limits` 补 `Serialize/Deserialize`（FFI JSON 载荷需要）。
+
 ### M1 —— 连接域与会话域骨架
 
 - fabric-node：QUIC+TCP 双栈 4001、三级发现（mDNS / rendezvous / DHT）、连接状态机、EventStream、`open_stream` 公开 API。
