@@ -32,9 +32,14 @@ build_target() {
   # （target/<triple>/release/deps/）写进 LC_ID_DYLIB，跨仓消费方（下载资产链接
   # 的 app/测试二进制）运行时 dyld 按该绝对路径找库必然 not found（执行文档 163）。
   # @rpath 口径由消费方注册 rpath（build.rs link-arg 或 app bundle Frameworks）解析。
-  local rustflags=""
+  # -C embed-bitcode=no：staticlib .a 的 .o 内嵌 __LLVM,__bitcode（fat LTO 产物，
+  # 实测占 CGU .o 74%）是死重——上层 ld 链接 .a 从不读该段（执行文档 170）。
+  # CLT strip 后处理全系不可用（重写 .o 破坏 __LD,__compact_unwind/符号结构 →
+  # 静态链接 ring 汇编 .o 报 "address not in any section"），改构建期不嵌：
+  # .a 实测 136M→60.9M/架构（-55%），dylib 仅 +0.3M（跨 crate LTO 降级）。
+  local rustflags="-C embed-bitcode=no"
   case "$1" in
-    *apple-darwin*) rustflags="-C link-arg=-Wl,-install_name,@rpath/libfabric_ffi.dylib" ;;
+    *apple-darwin*) rustflags="$rustflags -C link-arg=-Wl,-install_name,@rpath/libfabric_ffi.dylib" ;;
   esac
   echo "[build-ffi] cargo build --release -p fabric-ffi --target $1"
   RUSTFLAGS="$rustflags" cargo build --release -p fabric-ffi --target "$1"

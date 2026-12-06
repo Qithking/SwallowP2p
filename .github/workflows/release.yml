@@ -105,7 +105,8 @@ jobs:
           if-no-files-found: error
 
   # ===== fabric-ffi 通用二进制资产（C ABI facade，五端消费面）=====
-  # 桌面三平台：macOS 双架构 lipo 合并 universal（合并前不做 strip，保符号完整性）
+  # 桌面三平台：macOS 双架构 lipo 合并 universal（.a 瘦身走构建期 embed-bitcode=no，
+  # 全 job 不做 strip 后处理——CLT strip 重写 .o 破坏结构，执行文档 170）
   ffi-desktop:
     strategy:
       fail-fast: false
@@ -157,18 +158,19 @@ jobs:
         run: |
           # macOS dylib 显式 install_name（@rpath）：rustc 默认把构建暂存路径写进
           # LC_ID_DYLIB，跨仓消费方运行时 dyld 按该路径找库必然 not found（163 条）。
-          # Linux 无此机制，EXTRA 为空不影响。
+          # -C embed-bitcode=no：.a 内嵌 __LLVM,__bitcode 是死重（上层 ld 链接 .a
+          # 从不读该段），CLT strip 后处理会破坏 .o 结构（执行文档 170），改构建期不嵌。
           for target in ${{ matrix.targets }}; do
-            EXTRA=""
+            EXTRA="-C embed-bitcode=no"
             case "$target" in
-              *apple-darwin*) EXTRA="-C link-arg=-Wl,-install_name,@rpath/libfabric_ffi.dylib" ;;
+              *apple-darwin*) EXTRA="$EXTRA -C link-arg=-Wl,-install_name,@rpath/libfabric_ffi.dylib" ;;
             esac
             RUSTFLAGS="$EXTRA" cargo build --release -p fabric-ffi --target "$target"
           done
 
       - name: 逐 target 构建 fabric-ffi（Windows）
         if: runner.os == 'Windows'
-        run: cargo build --release -p fabric-ffi --target x86_64-pc-windows-gnu
+        run: $env:RUSTFLAGS='-C embed-bitcode=no'; cargo build --release -p fabric-ffi --target x86_64-pc-windows-gnu
 
       - name: 打包（macOS → lipo 合并 universal）
         if: runner.os == 'macOS'
@@ -249,6 +251,7 @@ jobs:
       - name: cargo-ndk 构建 4 ABI
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          RUSTFLAGS: -C embed-bitcode=no
         run: |
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 \
             build --release -p fabric-ffi
@@ -314,8 +317,8 @@ jobs:
             exit 1
           fi
           echo "compiler-rt: DEV=$DEV_RT SIM=$SIM_RT"
-          export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-lclang_rt.ios -C link-arg=-L$DEV_RT"
-          export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS="-C link-arg=-lclang_rt.iossim -C link-arg=-L$SIM_RT"
+          export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C embed-bitcode=no -C link-arg=-lclang_rt.ios -C link-arg=-L$DEV_RT"
+          export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS="-C embed-bitcode=no -C link-arg=-lclang_rt.iossim -C link-arg=-L$SIM_RT"
           cargo build --release -p fabric-ffi --target aarch64-apple-ios
           cargo build --release -p fabric-ffi --target aarch64-apple-ios-sim
 
