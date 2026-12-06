@@ -1049,13 +1049,17 @@ mod tests {
         let hub = Arc::new(CastHub::new());
         let cast = Arc::new(StreamCast::with_hub(cfg(), hub.clone()));
         let (mut ev_rx, _slot) = hub.watch("pc-stats");
-        let (mut _r, mut w, h) = dial(cast.clone(), "pc-stats", "watch", 14).await;
+        let (_r, mut w, h) = dial(cast.clone(), "pc-stats", "watch", 14).await;
         tokio::time::sleep(Duration::from_millis(WAIT_MS)).await;
         let ack = serde_json::to_vec(&StatsOp { op: "stats_ack".into(), ts: 42_000 }).unwrap();
         w.send(Frame::new(FrameKind::Meta, 0, ack).unwrap()).await.unwrap();
         let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv()).await.unwrap().unwrap();
         assert!(matches!(ev, CastEvent::StatsAck { ts_ms: 42_000 }), "实际 {ev:?}");
-        drop(w);
+        // 主动 abort 收尾（对齐 e2e_watch_provider_push 口径）：split 后仅 drop 写半
+        // 不产生 duplex EOF（读半 _r 仍持有底层），任务退出依赖 abort 信号
+        cast.abort("14");
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev2, CastEvent::Closed));
         let _ = h.await;
     }
 }
