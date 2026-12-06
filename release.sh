@@ -178,30 +178,19 @@ create_release() {
     fi
     echo_info "检测到远程仓库: $remote_name"
 
-    # 正式版只能来自 main 分支（beta 等分支发布测试版请用菜单 8）
+    # 正式版只针对 main 分支（写死：非 main 直接拒绝，不提供交互切换；
+    # beta 等分支发布测试版请用菜单 8）
     current_branch=$(git branch --show-current)
     if [ "$current_branch" != "main" ]; then
-        echo_warning "当前不在 main 分支 (当前: $current_branch)，main 分支发布的产物才是正式版"
-        read -p "是否切换到 main 分支? (y/n): " confirm
-        if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
-            if ! git show-ref --verify --quiet refs/heads/main; then
-                echo_error "本地不存在 main 分支，无法切换"
-                return 1
-            fi
-            if ! git checkout main; then
-                echo_error "切换到 main 分支失败"
-                return 1
-            fi
-            # 远程 main 由服务端合并更新，本地 main 通常落后 → 先同步再打 tag
-            echo_info "同步本地 main 到远程 main..."
-            if ! git pull --ff-only "$remote_name" main; then
-                echo_error "本地 main 与远程 main 已分叉，无法 fast-forward 同步，请手动处理"
-                return 1
-            fi
-        else
-            echo_error "已取消发布（非 main 分支不允许发布正式版）"
-            return 1
-        fi
+        echo_error "操作 2 仅支持 main 分支发布正式版（当前: $current_branch）——测试版请用菜单 8"
+        return 1
+    fi
+
+    # 远程 main 由服务端合并更新，本地 main 通常落后 → 打 tag 前先同步
+    echo_info "同步本地 main 到远程 main..."
+    if ! git pull --ff-only "$remote_name" main; then
+        echo_error "本地 main 与远程 main 已分叉，无法 fast-forward 同步，请手动处理"
+        return 1
     fi
 
     # 获取当前版本
@@ -958,6 +947,45 @@ build_ffi_for_swallowdesk() {
     echo_info "后续验证: cd $desk_dir && cargo check -p fabric_flutter"
 }
 
+# 本地编译 FFI 产物到 dist/（仅本地分发，不部署 Swallowdesk）：
+# fabric.h + 平台二进制，口径与 GitHub release 的 fabric-ffi-* 资产一致，供其他项目下载/取用
+build_ffi_local() {
+    echo ""
+    echo "=== 本地编译 FFI 产物 (dist/) ==="
+    echo "  1. macOS universal（本机，dylib + .a）"
+    echo "  2. Linux x86_64（交叉，.so + .a）"
+    echo "  3. Windows x86_64（交叉，.dll + .a）"
+    echo "  4. Android 4 ABI（交叉，.so + .a）"
+    echo "  5. iOS xcframework（device + sim 双 slice）"
+    echo "  0. 返回"
+    read -p "请选择目标平台 (0-5): " pf
+
+    local platform
+    case $pf in
+        1) platform=macos ;;
+        2) platform=linux ;;
+        3) platform=windows ;;
+        4) platform=android ;;
+        5) platform=ios ;;
+        0) return 0 ;;
+        *) echo_warning "无效选择，返回主菜单"; return 1 ;;
+    esac
+
+    local root
+    root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+    echo_info "构建 fabric-ffi（$platform，依赖缺失的平台 build-ffi.sh 会自动跳过并提示）..."
+    if ! "$root/scripts/build-ffi.sh" "$platform"; then
+        echo_error "FFI 构建失败，请检查上方构建日志"
+        return 1
+    fi
+
+    echo_success "FFI 产物已就绪（口径与 GitHub release 资产一致）："
+    # macos/ios 产物落 dist/；linux/android/windows 落 target/<triple>/release/（build-ffi.sh 口径）
+    ls -lh "$root/dist/fabric.h" "$root/dist"/libfabric_ffi* "$root/dist"/fabric_ffi* "$root/dist"/fabric-ffi.xcframework 2>/dev/null | awk '{print "  " $5 "\t" $9}'
+    echo_info "linux/android/windows 交叉产物见 target/<triple>/release/（libfabric_ffi.so|a / fabric_ffi.dll）"
+}
+
 # 主菜单
 show_menu() {
     echo ""
@@ -973,6 +1001,7 @@ show_menu() {
     echo "║  7. 推送 beta 内容到远程 main 分支               ║"
     echo "║  8. 发布测试版 (指定分支, 默认 beta)             ║"
     echo "║  9. 构建 FFI 库并部署到 Swallowdesk 本地开发     ║"
+    echo "║ 10. 本地编译 FFI 产物 (fabric.h+二进制→dist/)    ║"
     echo "║  0. 退出                                         ║"
     echo "╚══════════════════════════════════════════════════╝"
     echo ""
@@ -984,7 +1013,7 @@ main() {
 
     while true; do
         show_menu
-        read -p "请选择操作 (0-9): " choice
+        read -p "请选择操作 (0-10): " choice
 
         case $choice in
             1)
@@ -1014,12 +1043,15 @@ main() {
             9)
                 build_ffi_for_swallowdesk
                 ;;
+            10)
+                build_ffi_local
+                ;;
             0)
                 echo_info "再见!"
                 exit 0
                 ;;
             *)
-                echo_error "无效选择，请输入 0-9"
+                echo_error "无效选择，请输入 0-10"
                 ;;
         esac
 
