@@ -289,11 +289,15 @@ jobs:
 
       - name: 构建（真机 + 模拟器）
         # aws-lc-sys 汇编（bcm.o）引用 Apple compiler-rt 的 ___chkstk_darwin，
-        # iOS 目标静态链接必须显式补 libclang_rt，否则 Undefined symbols 失败
-        env:
-          CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS: -C link-arg=-lclang_rt.ios
-          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS: -C link-arg=-lclang_rt.iossim
+        # iOS 目标静态链接必须显式补 libclang_rt，否则 Undefined symbols 失败。
+        # -L 补 SDK 搜索路径：rustc 对 iOS cdylib 链接（-nodefaultlibs）不自动携带
+        # compiler-rt 搜索路径，依赖闭包中 if-watch 3.2.2（crate-type 含 cdylib）等
+        # 包的 cdylib 链接需定位 libclang_rt.ios/iossim——它们只在 iOS SDK 内，
+        # runner 默认 macosx SDK 路径覆盖不到（library 'clang_rt.ios' not found）。
+        # SDK 路径含 Xcode 版本号，必须在 run 内动态求值，不能用 env 静态值。
         run: |
+          export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-lclang_rt.ios -C link-arg=-L$(xcrun --sdk iphoneos --show-sdk-path)/usr/lib"
+          export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS="-C link-arg=-lclang_rt.iossim -C link-arg=-L$(xcrun --sdk iphonesimulator --show-sdk-path)/usr/lib"
           cargo build --release -p fabric-ffi --target aarch64-apple-ios
           cargo build --release -p fabric-ffi --target aarch64-apple-ios-sim
 
@@ -374,9 +378,16 @@ jobs:
             PRERELEASE_FLAG=""
             TITLE_SUFFIX=""
           fi
-          gh release create "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "PeerFabric $TAG$TITLE_SUFFIX" \
-            --notes-file ../release-notes.md \
-            $PRERELEASE_FLAG \
-            fabric-*.zip fabric-*.exe
+          # 幂等：release 已存在（rerun / draft 占位）→ 仅更新资产（--clobber 覆盖），
+          # 否则 gh release create 撞 already_exists 使 job 失败
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --clobber fabric-*.zip fabric-*.exe
+          else
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "PeerFabric $TAG$TITLE_SUFFIX" \
+              --notes-file ../release-notes.md \
+              $PRERELEASE_FLAG \
+              fabric-*.zip fabric-*.exe
+          fi
