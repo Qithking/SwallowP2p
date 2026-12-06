@@ -28,8 +28,16 @@ export_header() {
 build_target() {
   echo "[build-ffi] rustup target add $1（幂等）"
   rustup target add "$1"
+  # macOS cdylib 显式 install_name（@rpath 口径）：rustc 默认把构建暂存路径
+  # （target/<triple>/release/deps/）写进 LC_ID_DYLIB，跨仓消费方（下载资产链接
+  # 的 app/测试二进制）运行时 dyld 按该绝对路径找库必然 not found（执行文档 163）。
+  # @rpath 口径由消费方注册 rpath（build.rs link-arg 或 app bundle Frameworks）解析。
+  local rustflags=""
+  case "$1" in
+    *apple-darwin*) rustflags="-C link-arg=-Wl,-install_name,@rpath/libfabric_ffi.dylib" ;;
+  esac
   echo "[build-ffi] cargo build --release -p fabric-ffi --target $1"
-  cargo build --release -p fabric-ffi --target "$1"
+  RUSTFLAGS="$rustflags" cargo build --release -p fabric-ffi --target "$1"
 }
 
 # need_cmd：交叉工具链前置检测（缺链 fail-fast，exit 2）

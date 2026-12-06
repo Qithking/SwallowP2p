@@ -155,8 +155,15 @@ jobs:
       - name: 逐 target 构建 fabric-ffi（dylib + staticlib）
         if: runner.os != 'Windows'
         run: |
+          # macOS dylib 显式 install_name（@rpath）：rustc 默认把构建暂存路径写进
+          # LC_ID_DYLIB，跨仓消费方运行时 dyld 按该路径找库必然 not found（163 条）。
+          # Linux 无此机制，EXTRA 为空不影响。
           for target in ${{ matrix.targets }}; do
-            cargo build --release -p fabric-ffi --target "$target"
+            EXTRA=""
+            case "$target" in
+              *apple-darwin*) EXTRA="-C link-arg=-Wl,-install_name,@rpath/libfabric_ffi.dylib" ;;
+            esac
+            RUSTFLAGS="$EXTRA" cargo build --release -p fabric-ffi --target "$target"
           done
 
       - name: 逐 target 构建 fabric-ffi（Windows）
