@@ -290,21 +290,20 @@ jobs:
       - name: 构建（真机 + 模拟器）
         # aws-lc-sys 汇编（bcm.o）引用 Apple compiler-rt 的 ___chkstk_darwin，
         # iOS 目标静态链接必须显式补 libclang_rt，否则 Undefined symbols 失败。
-        # rustc 对 iOS cdylib 链接（-nodefaultlibs）不自动携带 compiler-rt 搜索路径，
-        # 依赖闭包中 if-watch 3.2.2（crate-type 含 cdylib）等包的 cdylib 链接需定位
-        # libclang_rt.ios/iossim。Xcode 26 起 compiler-rt 不再平铺在 SDK/usr/lib 顶层
-        # （第三轮实测 -L 指向 SDK/usr/lib 仍 not found），而在 usr/lib/clang/<ver>/
-        # lib/darwin/ 子目录——find 动态定位兼容新旧布局；SDK 路径含 Xcode 版本号，
-        # 必须在 run 内求值。
+        # 第四轮实测：SDK usr/lib 下全部为 .tbd 存根（Xcode 26 SDK 不再内置
+        # compiler-rt 静态库），libclang_rt.ios(a|sim).a 真库在 Xcode toolchain：
+        # XcodeDefault.xctoolchain/usr/lib/clang/<ver>/lib/darwin/——经
+        # xcrun --find clang 定位 toolchain 目录后 find 动态查找（兼容布局漂移），
+        # 未找到时打印目录清单 + fail-fast，避免同形态错误反复盲改。
         run: |
-          DEV_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          SIM_SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
-          DEV_RT=$(find "$DEV_SDK/usr/lib" -name 'libclang_rt.ios.a' -print -quit | xargs dirname 2>/dev/null)
-          SIM_RT=$(find "$SIM_SDK/usr/lib" -name 'libclang_rt.iossim.a' -print -quit | xargs dirname 2>/dev/null)
+          TC_CLANG=$(xcrun --sdk iphoneos --find clang)
+          TC_RT_DIR="$(dirname "$TC_CLANG")/../lib/clang"
+          DEV_RT=$(find "$TC_RT_DIR" -name 'libclang_rt.ios.a' -print -quit | xargs dirname 2>/dev/null)
+          SIM_RT=$(find "$TC_RT_DIR" -name 'libclang_rt.iossim.a' -print -quit | xargs dirname 2>/dev/null)
           if [ -z "$DEV_RT" ] || [ -z "$SIM_RT" ]; then
-            echo "::error::libclang_rt.ios(a|sim).a 未在 SDK usr/lib 下找到（Xcode 布局再变，需人工核对）"
-            echo "DEV_SDK=$DEV_SDK"
-            ls "$DEV_SDK/usr/lib" | head -30
+            echo "::error::libclang_rt.ios(a|sim).a 未在 toolchain $TC_RT_DIR 下找到（布局再变需人工核对）"
+            echo "TC_CLANG=$TC_CLANG"
+            find "$TC_RT_DIR" -name 'libclang_rt*' -print | head -30
             exit 1
           fi
           echo "compiler-rt: DEV=$DEV_RT SIM=$SIM_RT"
