@@ -239,6 +239,11 @@ pub extern "C" fn ffi_cast_watch(
                                 }));
                             }
                         }
+                        CastEvent::StatsAck { .. } => {
+                            // PF v2.0 8.7.3 stats ack：通用观看泵不上抛——观看端 RTT
+                            // 统计归上层绑定包观看会话（watch_in_data 回显换算口径，
+                            // fps/码率上层 Dart 统计零基座）；此泵为通用 dlopen 消费面
+                        }
                         CastEvent::Closed => {
                             if let Some(f) = cbs.closed_fn {
                                 let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {

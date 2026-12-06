@@ -150,6 +150,9 @@ pub enum CastEvent {
     Frame { stream: u32, seq: u32, ts_ms: u32, payload: Bytes },
     /// 档位边界（FR-CAST-04：META 可靠到达；旧帧丢弃属上层渲染缓冲）
     Tier(u32),
+    /// stats ack（PF v2.0 8.7.3：ts_ms 为观众端发起时原样回显的毫秒值，
+    /// 绑定包以本地 now - ts 换算 RTT → StatsRtt 事件）
+    StatsAck { ts_ms: i64 },
     /// 子流断开（撤销/空闲/超时/对端 CLOSE）
     Closed,
 }
@@ -176,6 +179,16 @@ pub struct CastOp {
 #[derive(Debug, Serialize, Deserialize)]
 struct TierMeta {
     tier: u32,
+}
+
+/// stats RTT 探测信封（META 承载，PF v2.0 8.7.3）：观众发 `{"op":"stats","ts":ms}`，
+/// provider 原样回 `{"op":"stats_ack","ts":同值}`；op 白名单外 CAST-002（既有口径）。
+/// DATA 帧承载被 16B 反馈校验占用（CAST-003），控制信封统一走 META。
+#[doc(hidden)]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StatsOp {
+    op: String,
+    ts: i64,
 }
 
 /// channel 状态面：帧广播 + 反馈汇聚 + 观众计数
@@ -485,6 +498,39 @@ impl StreamCast {
                                 let _ = feedbacks.try_send(fb);
                             }
                         }
+                        FrameKind::Meta => {
+                            // PF v2.0 8.7.3 stats RTT 探测：观众→provider 回显 ack；
+                            // 白名单外（含解析失败）CAST-002 断连——会话中段 META
+                            // 原不存在（旧口径静默忽略），白名单收口无兼容面
+                            match serde_json::from_slice::<StatsOp>(&f.payload) {
+                                Ok(s) if s.op == "stats" => {
+                                    let ack = serde_json::to_vec(&StatsOp {
+                                        op: "stats_ack".into(),
+                                        ts: s.ts,
+                                    })
+                                    .expect("stats_ack 序列化");
+                                    if io
+                                        .writer
+                                        .send(Frame::new(FrameKind::Meta, 0, ack).unwrap())
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    Self::send_close(
+                                        &mut io,
+                                        "CAST-002 会话中段 META 不识别（stats 白名单外）",
+                                    )
+                                    .await;
+                                    out = Err(FabricError::Cast(
+                                        "CAST-002 会话中段 META 不识别".into(),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
                         _ => {}
                     },
                 },
@@ -558,6 +604,11 @@ impl StreamCast {
                             // FR-CAST-04 档位边界：可靠流内有序到达，转交上层
                             if let Ok(t) = serde_json::from_slice::<TierMeta>(&f.payload) {
                                 let _ = tx.send(CastEvent::Tier(t.tier)).await;
+                            } else if let Ok(s) = serde_json::from_slice::<StatsOp>(&f.payload) {
+                                // PF v2.0 8.7.3 stats_ack：回显 ts 上抛（观众端换算 RTT）
+                                if s.op == "stats_ack" {
+                                    let _ = tx.send(CastEvent::StatsAck { ts_ms: s.ts }).await;
+                                }
                             }
                         }
                         _ => {}
@@ -944,5 +995,67 @@ mod tests {
         assert!(!hub.take_provider("ch-stop"), "重复注销应返回 false");
         // 注销后重共享（重 provide）成功
         let (_s2, _f2, _e2) = hub.provide("ch-stop").unwrap();
+    }
+
+    /// 等 Meta 帧（带超时；stats 信封/TierMeta 均走 META）
+    async fn expect_meta(r: &mut TestR) -> Frame {
+        for _ in 0..(WAIT_MS * 5) {
+            match tokio::time::timeout(Duration::from_millis(20), r.next()).await {
+                Ok(Some(Ok(f))) if f.kind == FrameKind::Meta => return f,
+                Ok(Some(Ok(_))) => continue,
+                _ => break,
+            }
+        }
+        panic!("未收到 Meta 帧");
+    }
+
+    /// PF v2.0 8.7.3 stats op：观众发 stats{ts} → provider 原样回 stats_ack{同 ts}
+    #[tokio::test]
+    async fn e2e_stats_op_echo() {
+        let hub = Arc::new(CastHub::new());
+        let cast = Arc::new(StreamCast::with_hub(cfg(), hub.clone()));
+        let _ = hub.provide("ch-stats").unwrap();
+        let (mut r, mut w, h) = dial(cast.clone(), "ch-stats", "provide", 12).await;
+        // 等 run_provider 完成信封处理进入主循环
+        tokio::time::sleep(Duration::from_millis(WAIT_MS)).await;
+        let req = serde_json::to_vec(&StatsOp { op: "stats".into(), ts: 123_456 }).unwrap();
+        w.send(Frame::new(FrameKind::Meta, 0, req).unwrap()).await.unwrap();
+        let f = expect_meta(&mut r).await;
+        let ack: StatsOp = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(ack.op, "stats_ack", "应回显 stats_ack");
+        assert_eq!(ack.ts, 123_456, "ts 应原样回显");
+        drop(w);
+        let _ = h.await;
+    }
+
+    /// PF v2.0 op 白名单口径：会话中段未知 META（非 stats）CAST-002 断连
+    #[tokio::test]
+    async fn e2e_cast002_unknown_meta_in_session() {
+        let hub = Arc::new(CastHub::new());
+        let cast = Arc::new(StreamCast::with_hub(cfg(), hub.clone()));
+        let _ = hub.provide("ch-metabad").unwrap();
+        let (mut r, mut w, h) = dial(cast.clone(), "ch-metabad", "provide", 13).await;
+        tokio::time::sleep(Duration::from_millis(WAIT_MS)).await;
+        let bad = serde_json::to_vec(&StatsOp { op: "bogus".into(), ts: 1 }).unwrap();
+        w.send(Frame::new(FrameKind::Meta, 0, bad).unwrap()).await.unwrap();
+        let msg = expect_close(&mut r).await;
+        assert!(msg.contains("CAST-002"), "实际: {msg}");
+        assert!(h.await.unwrap().unwrap_err().to_string().contains("CAST-002"));
+    }
+
+    /// PF v2.0 8.7.3 stats_ack：viewer 侧回显 ts 上抛 StatsAck 事件（绑定包换算 RTT）
+    #[tokio::test]
+    async fn e2e_watch_stats_ack_event() {
+        let hub = Arc::new(CastHub::new());
+        let cast = Arc::new(StreamCast::with_hub(cfg(), hub.clone()));
+        let (mut ev_rx, _slot) = hub.watch("pc-stats");
+        let (mut _r, mut w, h) = dial(cast.clone(), "pc-stats", "watch", 14).await;
+        tokio::time::sleep(Duration::from_millis(WAIT_MS)).await;
+        let ack = serde_json::to_vec(&StatsOp { op: "stats_ack".into(), ts: 42_000 }).unwrap();
+        w.send(Frame::new(FrameKind::Meta, 0, ack).unwrap()).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev, CastEvent::StatsAck { ts_ms: 42_000 }), "实际 {ev:?}");
+        drop(w);
+        let _ = h.await;
     }
 }
