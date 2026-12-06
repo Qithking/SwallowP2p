@@ -57,6 +57,17 @@ hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
 
+# 体积优化 release（瘦身专项 2026-12-06，执行文档 153 条）：
+# 全功能闭包零衰减，仅编译期优化。CLI 全 OZ 实测 4.7MB（M6 在册）为本 profile 的体积证据。
+# 注意：不设 panic="abort"——FFI 边界（fabric-ffi catch_unwind）依赖 unwind 语义，
+# dylib/staticlib 链入消费方 app 后 Rust panic 必须经边界转为错误码而非拖崩进程。
 [profile.release]
 strip = true
-lto = "thin"
+lto = "fat"
+codegen-units = 1
+opt-level = "z"
+
+# CLI 独立进程可 abort（无 FFI 边界语义，体积再省 ~0.3-0.5MB；M6 实测 8.6(fat+cu1+abort)）
+[profile.cli]
+inherits = "release"
+panic = "abort"
