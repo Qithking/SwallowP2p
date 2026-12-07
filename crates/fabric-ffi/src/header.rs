@@ -76,6 +76,7 @@ int32_t ffi_token_revoke(uint64_t node, const char *in_json, char *out, size_t c
 int32_t ffi_sweep_expired(uint64_t node, char *out, size_t cap);
 int32_t ffi_add_credential(uint64_t node, const char *in_json);
 int32_t ffi_allow_entries(uint64_t node, char *out, size_t cap);
+int32_t ffi_allow_usage_starts(uint64_t node, char *out, size_t cap);
 int32_t ffi_allow_add(uint64_t node, const char *in_json);
 int32_t ffi_allow_revoke(uint64_t node, const char *in_json, char *out, size_t cap);
 int32_t ffi_allow_renew(uint64_t node, const char *in_json, char *out, size_t cap);

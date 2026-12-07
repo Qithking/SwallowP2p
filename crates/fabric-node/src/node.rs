@@ -134,6 +134,10 @@ pub struct PeerView {
     /// 对端协议能力集（AUTH 握手双向交换登记，PF v1.7；旧版本对端为空集）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// 对端授权简报（AUTH 握手 grant_brief 双向交换登记，PF v2.0.1；旧版本对端为空集）——
+    /// 上层消费端授权树剩余 TTL 显示面数据源（PFA FD-14）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<crate::auth::GrantBrief>,
     /// 对端设备别名（2026-12-03 别名广播：identify agent_version 交换；None = 未广播/旧版本对端）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
@@ -434,6 +438,11 @@ impl FabricNode {
         self.auth.peer_caps_of(peer)
     }
 
+    /// 查询对端授权简报（AUTH 握手 grant_brief 双向交换登记，PF v2.0.1；未握手或旧版本对端返回空集）
+    pub fn peer_grants_of(&self, peer: &str) -> Vec<crate::auth::GrantBrief> {
+        self.auth.peer_grants_of(peer)
+    }
+
     /// 对端是否处于 auth 失败封禁窗口（PF v1.3 4.6.5，AUTH-003）
     pub fn is_auth_banned(&self, peer: &str) -> bool {
         self.auth.rate.is_banned(peer)
@@ -664,6 +673,8 @@ impl FabricNode {
                 },
                 // 对端协议能力集（AUTH 握手登记；消费端授权树动作行数据源）
                 capabilities: self.auth.peer_caps_of(peer),
+                // 对端授权简报（AUTH 握手 grant_brief 登记，PF v2.0.1；消费端授权树 TTL 显示面数据源）
+                grants: self.auth.peer_grants_of(peer),
                 // 对端设备别名（identify 广播登记；未广播/旧版本对端 = None）
                 alias: self.peer_alias_of(peer),
             })
@@ -762,6 +773,12 @@ impl FabricNode {
     pub fn allow_entries(&self) -> Vec<AllowEntry> {
         self.auth.reload_allow();
         self.auth.allow_view.read().expect("poisoned").entries().to_vec()
+    }
+
+    /// allow 首用记录读面（PF v2.0.1 TTL 显示面查询数据源）：
+    /// (消费端 PeerId, 条目 peer 模式, 条目 proto 模式, 条目 target 模式, 首用 Unix 秒) 行。
+    pub fn allow_usage_starts(&self) -> Vec<(String, String, String, String, u64)> {
+        self.auth.allow_usage_starts()
     }
 
     /// allow 登记（批次④ 设备页添加权限）：peer×proto×target + 双 TTL（秒；0 = 不过期）

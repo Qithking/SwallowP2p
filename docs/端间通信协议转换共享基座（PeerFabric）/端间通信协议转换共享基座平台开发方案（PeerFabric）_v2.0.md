@@ -1,6 +1,7 @@
 # 端间通信协议转换共享基座平台开发方案（PeerFabric）
 
-> 版本 v2.0 ｜ 日期：2026-12-06 ｜ 文档类型：开发方案（独立立项）｜ 交付形式：Markdown（内嵌 Mermaid 图）
+> 版本 v2.0.1 ｜ 日期：2026-12-07 ｜ 文档类型：开发方案（独立立项）｜ 交付形式：Markdown（内嵌 Mermaid 图）
+> v2.0.1 修订记录（依 Swallowdesk 未对接功能 ticket 03"权限 TTL 显示面"先落文档后编码 2026-12-07，执行文档 181 条）：**4.6.2 auth 握手扩展——双向授权简报（grant_brief）**：`AuthRequest`/`AuthResponse` 各增可选 `grant_brief` 字段（行 = 发送方 allow.toml 中面向本次握手对端的条目摘要 `{proto, target, usage_ttl?, usage_start?, share_ttl?, share_expires_at?}`——peer 精确匹配或 `*` 通配命中才入简报，不泄漏他端条目；usage_start = 该对端首用墙钟 Unix 秒、未首用缺省；serde `default` 空集 + 空省略，旧对端向后兼容）；验证通过后登记节点级 `peer_grants`（与 peer_caps 同口径：重复握手幂等覆盖、空集不覆盖既有值、不持久化，随重连握手刷新——握手间隔内的授权/续期变更消费侧不实时感知）；PeerView 增 `grants` 字段（serde 空省略）为绑定包消费端授权树剩余 TTL 显示面数据源（PFA FD-14 消费注记）。授权中立红线不变：简报 = 对端登记事实非授权承诺，实际可用性仍由登记方 Gate 裁决。附录B auth 行注记、11 章 TC-F-AUTH-11 同步。
 > v2.0 修订记录（依"TwinDesk 远程交互能力移植"需求先落文档后编码 2026-12-06，交互能力集移植口径（保持"观看+控制"形态、不引入键鼠桥接），执行文档 171 条）：① **8.7.3 cast 上层采集口径 v2.0 修订——运行时调节**：新增绑定包 `cast_update(tier?, screen_id?)` FFI（tier 档位 / 显示器 id 中途可调，capture_loop 循环头读共享态逐帧生效、切屏重枚举 Monitor；无活动 provide 时报错）+ cast 转换器 op 白名单增 `stats`（观众→provider 时间戳回显 stats_ack，观众端测 RTT 上抛 StatsRtt 事件——延迟显示面；fps/码率由上层帧到达统计，零基座改动）；② **8.7.5 rc 事件集 v2.0 扩展**：六类事件增至十一类——新增触摸三件套 td/tm/tu（触摸=左键映射，ToDesk 口径）、捏合 pz（s 缩放系数，注入 Ctrl+滚轮）、媒体键 mk（code 1~8 白名单：播放暂停/上下曲/音量/静音/亮度）；RateWindow 240 事件/s 不变（触摸 move 由上层 Ticker 节流 ≤60/s 兜底）；③ **新增 8.7.6 剪贴板同步 /peercap/clip/1.0.0**（绑定包 ClipConverter，对齐 chat 泵模式形态）：DATA payload 内 [len u32 LE][JSON {"ts","text"}] 信封、双端对称、Gate target `'*'`、错误段位 CLIP-001~002 定义在 clip.rs 内（非基座段位）；**文本先行**（单帧受统一帧 1 MiB 约束），图片（base64 分片）登记 follow-up；附录B 协议名表登记 clip 行。基座机制与红线零变更：帧格式、既有转换器参数、默认值不动（stats op 为 fabric-convert cast.rs op 白名单最小扩展）。需求权威 PFR v1.7（FR-CAST-07 / FR-RC-08 / FR-CLIP-01~02 / FR-RC-LOCK-01 新增），架构权威 PFA v1.8（FD-16 绑定包 API 增补）。
 > v1.9 修订记录（依"C ABI 通用二进制与 Swallowdesk 二进制消费"实施改造 2026-12-04，五批收口，执行文档 137~148 条）：① **交付形态变更——上层消费从跨仓源码依赖改为 C ABI 通用二进制资产**：新增 **fabric-ffi crate**（C ABI facade，crate-type = cdylib + staticlib，**§8.8 新章**），基座 release 发布五端资产（macOS universal dylib+staticlib lipo 合并 / Linux·Windows per-triple / Android NDK 4 ABI / iOS staticlib xcframework，全部内含 fabric.h 契约头文件）；8.1 交付物口径同步——fabric_flutter 绑定包迁出基座 workspace、随 Swallowdesk 仓独立交付，基座交付面改为 fabric-ffi 二进制资产；② 新增 **§8.8 C ABI FFI 通用二进制（fabric-ffi）**：句柄表（u64 悬垂防护 + 显式 release 成对）/ 统一回调（基座 runtime 线程执行 + catch_unwind 边界）/ int32 错误码 + LAST_ERROR 线程局部 / 全局 tokio Runtime block_on 同步桥四机制；fabric.h 由 header.rs 契约文本经 extract_header example 导出并以同步断言测试逐导出函数守护；查询双轨（高频显式函数 + ffi_call_json 低频统一分发）；ABI 稳定性经 FR-BIND-08 版本锚定（上层 FABRIC_FFI_TAG 显式 pin + ffi_version 契约号断言）；③ NodeEvent / Limits 补 Serialize/Deserialize derive（FFI JSON 载荷最小改动）。协议知识零复制：帧编解码 / Gate / 组协议权威全部留在基座二进制内。基座机制与红线零变更：帧格式、协议名、Gate 语义、既有转换器参数、默认值不动。需求权威 PFR v1.6（FR-BIND-01~08 二进制消费口径修订），架构权威 PFA v1.7（FD-15 新增）。
 > v1.8 修订记录（依"远程控制（rc）"新功能先落文档后编码 2026-12-03，rustdesk / crossdesk 对标调研定稿，执行文档 127 条）：新增 **§8.7.5 远程控制（rc）上层业务会话承载规范**（8.7 第四协议，对齐 8.7.1 chat 行文形态）：协议名 `/peercap/rc/1.0.0`（remote control）归**上层绑定包 fabric_flutter 新增 rc.rs**（RcConverter，`Registry::new()` 自建注册表 + 显式 register，不进 fabric-convert builtin，基座零改动预期），错误段位 RC-00x 定义在 rc.rs 内（对齐 chat 错误段位归转换器文件的口径，非基座段位不进附录B 基座错误段位清单）；形态 = **独立双向子流承载单向输入事件流**——控制端（viewer）`open_tunnel_stream(addr, RC_PROTO, "*", …)` 拨号发送输入事件流（Gate target 恒 `'*'`，对齐 chat）、被控端（provider）拨入读循环逐信封注入本机（enigo 0.6.1），**无角色协商信封**（对齐 chat：open 即事件流）；信封 = DATA 帧 payload `[len u32 LE][UTF-8 JSON]`，事件集 mm/md/mu/mw/kd/ku（坐标归一化 0-1、键码平台无关 USB HID usage、修饰键为独立 kd/ku 事件序列——线上键码 / 坐标标准 = crossdesk 调研口径）；防御：非法信封 report_violation 违规计数累计 3 次断连（FR-SESS-04 口径）+ 被控端 RateWindow 高吞吐限速（mousemove 可达 120Hz，速率上限实现时定）+ enigo 注入失败上抛引导事件（macOS 辅助功能 TCC 缺失 `InputError::NoPermission`，对齐 cast ProviderError TCC 屏幕录制引导口径，连续失败 N 次断会话 N 实现时定）；**授权口径（用户决议 2026-12-03）** = Gate allow 条目准入（target='*'）+ 被控端弹窗提示"正在被控制"（ControlledStart / ControlledStop 上抛对齐 cast ViewerJoined 口径）+ 被控端一键断开（aborts 强拆信号 + CLOSE，对齐 chat FR-SESS-08 强拆路径），**不引入请求-同意信令**（与 cast 口径一致）；capabilities 注册即自动透出（PeerVerified 广播口径不变，v1.7 4.6.2 能力交换直接覆盖）；拨号超时 15s（DIAL_TIMEOUT 对齐 chat / cast），无独立 idle 超时（沿用绑定包 chat 先例，随子流关闭而结束）；附录B 协议名表登记 `/peercap/rc/1.0.0`（上层绑定包注册行）。基座机制与红线零变更：帧格式、既有转换器参数、默认值不动；rc Converter 归上层绑定包（fabric_flutter），不进 fabric-convert builtin（8.1 依赖治理口径）。需求权威 PFR v1.5（FR-RC-01~07 新增），架构权威 PFA v1.6（FD-14 v1.6 补注）。
@@ -334,6 +335,8 @@ stateDiagram-v2
 ```
 
 - **v1.7 握手扩展——双向能力交换（capabilities）**：请求与响应信封各增可选字段 `capabilities`（`Vec<协议名>`，serde `default` 空集 + 空省略，旧对端无该字段向后兼容）——请求 = 发起端 Registry 注册协议集上报，响应 = 应答端注册协议集回传，保证**单侧拨入场景双向能力都完整交换**；验证通过后双端各自登记对端能力（节点级内存 `peer_caps`，重复握手幂等覆盖、空集不覆盖既有值；不持久化——离线对端不进 peers 快照，能力随重连握手刷新）。消费方：`peers`/`status --json` 的 PeerView `capabilities` 字段（serde 空省略）与上层消费端授权树动作行数据源（FD-14）；无远端 allow 读取协议，能力集即对端注册事实，非授权承诺——实际可用性仍由登记方 Gate 裁决（授权中立红线不变）。
+
+- **v2.0.1 握手扩展——双向授权简报（grant_brief）**：请求与响应信封各增可选字段 `grant_brief`（简报行数组，serde `default` 空集 + 空省略，旧对端无该字段向后兼容）——行 = 发送方 allow.toml 中**面向本次握手对端**的条目摘要（peer 精确匹配或 `*` 通配命中才入简报，不泄漏他端条目）：`{proto, target, usage_ttl?, usage_start?, share_ttl?, share_expires_at?}`（usage_ttl/share_ttl = 秒；usage_start = 该对端首用墙钟 Unix 秒，未首用缺省；share_expires_at = 固化到期 Unix 秒）——消费端由此可计算对端授权的剩余 TTL 与剩余进度，无需远端 allow 读取协议；验证通过后双端各自登记（节点级内存 `peer_grants`，与 peer_caps 同口径：重复握手幂等覆盖、空集不覆盖既有值；不持久化，随重连握手刷新——握手间隔内的授权/续期变更消费侧不实时感知，重连即对账）。消费方：PeerView `grants` 字段（serde 空省略）→ 绑定包消费端授权树剩余 TTL 显示面（PFA FD-14）。授权中立红线不变：简报 = 对端登记事实非授权承诺，实际可用性仍由登记方 Gate 裁决。
 
 - **强制首协议**：连接建立后，服务端只允许对端先开 auth 子流；未验证连接尝试开任何业务子流（`/peercap/*`）直接 CLOSE 该子流（不拒 auth 子流）。该拦截在子流层实现，TCP 与 QUIC 统一覆盖；
 - 验证状态 `verified` 为**连接级内存状态**（per-peer）：重连需重新验证；断连即失效；不持久化；
@@ -1042,6 +1045,7 @@ fabric
 | TC-F-AUTH-08 | 配置短 id 与实际连接 PeerId 短 id 不匹配 | 连接拒绝（防冒充前缀比对） |
 | TC-F-AUTH-09 | fabric peers / status --json | 短 id、方向、经 relay 与否、会话与字节、授权来源齐全；stale 运行态有提示 |
 | TC-F-AUTH-10 | 双节点首连握手（v1.7） | 双方 peer_caps 各登记对端 Registry 注册协议集（AuthRequest.capabilities + AuthResponse.capabilities 两条路径）；旧对端（无字段信封）兼容为空集不覆盖既有登记 |
+| TC-F-AUTH-11 | 双节点首连握手（v2.0.1） | 双方 peer_grants 各登记对端面向本端的 allow 条目简报（`*` 通配命中与对端首用墙钟 usage_start 一并携带；他端条目不入简报）；旧对端（无字段信封）兼容为空集不覆盖既有登记；无匹配授权简报为空集 |
 
 **虚拟房间分组域与双有效期验收项（v1.4，4.7 / 7.4）**：
 
@@ -1140,7 +1144,7 @@ Frame { len: u32 LE (≤1 MiB), kind: u8 (0x01 DATA|0x02 CLOSE|0x03 ACK|0x04 PIN
 
 | 协议名 | 模式 | 转换器 | 里程碑 |
 | --- | --- | --- | --- |
-| /peercap/auth/1.0.0 | request-response（META + JSON 信封，v1.3 新增；v1.7 请求/响应信封增可选 `capabilities` 字段双向能力交换，4.6.2） | 连接认证（fabric-node auth 模块，4.6；非转换器） | M1.5 |
+| /peercap/auth/1.0.0 | request-response（META + JSON 信封，v1.3 新增；v1.7 请求/响应信封增可选 `capabilities` 字段双向能力交换、v2.0.1 增可选 `grant_brief` 字段双向授权简报——PeerView.grants 消费面，4.6.2） | 连接认证（fabric-node auth 模块，4.6；非转换器） | M1.5 |
 | /peercap/tcp/1.0.0 | 双向子流 | TcpForward | M2 |
 | /peercap/udp/1.0.0 | 数据报子流 | UdpSession | M2 |
 | /peercap/uds/1.0.0 | 双向子流 | UdsForward | M2 |

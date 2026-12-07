@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use fabric::{
     encode_ack, encode_block, identity_init, iface_name, normalize_path, short_id_of, stable_ip,
-    AllowEntry, AllowFileGate, Begin, FabricError, FabricTunError, FrameKind, InMemoryResumeStore,
-    PeerView, ResumeKey, ResumeStore, SessionView, ACK_WINDOW, BLOCK_SIZE, MAX_TOTAL_LEN,
-    RETRANSMIT_DEFAULT,
+    AllowEntry, AllowFileGate, Begin, FabricError, FabricTunError, FrameKind, GrantBrief,
+    InMemoryResumeStore, PeerView, ResumeKey, ResumeStore, SessionView, ACK_WINDOW, BLOCK_SIZE,
+    MAX_TOTAL_LEN, RETRANSMIT_DEFAULT,
 };
 
 /// BlockStream 公开面经 facade 可达：常量契约、续传键与路径规范化、内存续传存储、
@@ -75,6 +75,14 @@ fn peer_view_serde_roundtrip_via_facade() {
         grant: Some("fixed-token".to_string()),
         usage: None,
         capabilities: vec!["/peercap/cast/1.0.0".to_string()],
+        grants: vec![GrantBrief {
+            proto: "cast".to_string(),
+            target: "*".to_string(),
+            usage_ttl: Some(7200),
+            usage_start: Some(1_732_771_200),
+            share_ttl: Some(86_400),
+            share_expires_at: Some(1_732_857_600),
+        }],
         alias: None,
     };
     let back: PeerView = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
@@ -90,6 +98,18 @@ fn peer_view_serde_roundtrip_via_facade() {
         back.capabilities,
         vec!["/peercap/cast/1.0.0"],
         "对端能力集应原样还原（PF v1.7 AUTH 握手交换）"
+    );
+    assert_eq!(
+        back.grants[0],
+        GrantBrief {
+            proto: "cast".to_string(),
+            target: "*".to_string(),
+            usage_ttl: Some(7200),
+            usage_start: Some(1_732_771_200),
+            share_ttl: Some(86_400),
+            share_expires_at: Some(1_732_857_600),
+        },
+        "对端授权简报应原样还原（PF v2.0.1 AUTH 握手 grant_brief 交换）"
     );
 }
 

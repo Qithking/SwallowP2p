@@ -54,12 +54,16 @@ pub fn short_id_of(peer_id: &str) -> Option<String> {
 /// 请求：{id: 发起端短 id, token: 口令明文}（明文仅经 Noise 加密子流传输）
 /// capabilities（PF v1.7）：发起端 Registry 注册的协议名集，握手时上报对端
 /// （旧对端无此字段 → serde default 空集，向后兼容）
+/// grant_brief（PF v2.0.1）：发起端面向应答端（peer 精确或 "*" 通配命中）的 allow 条目
+/// 授权简报——消费端据此计算对端授权剩余 TTL（旧对端无此字段 → 空集省略，向后兼容）
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AuthRequest {
     pub id: String,
     pub token: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_brief: Vec<GrantBrief>,
 }
 
 /// 响应：{ok, error?}（capabilities：应答端协议能力集，双向交换对称完整）
@@ -70,6 +74,31 @@ pub struct AuthResponse {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_brief: Vec<GrantBrief>,
+}
+
+/// 授权简报行（PF v2.0.1 握手扩展 grant_brief）：发送方 allow.toml 中面向本次握手对端的
+/// 条目摘要——消费端据此计算对端授权的剩余 TTL 与剩余进度（PFA FD-14 显示面数据源）；
+/// 简报 = 对端登记事实非授权承诺（授权中立红线），实际可用性仍由登记方 Gate 裁决
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GrantBrief {
+    /// 条目 proto 模式（"*" = 任意协议）
+    pub proto: String,
+    /// 条目 target 资源模式（glob 单段 '*'）
+    pub target: String,
+    /// 使用有效期秒（自首用起；None = 不过期）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_ttl: Option<u64>,
+    /// 该对端首用墙钟 Unix 秒（未首用缺省——倒计时未起算，绑定层空态兜底）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_start: Option<u64>,
+    /// 共享有效期秒（与 share_expires_at 配对计算共享剩余进度；None = 不过期）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_ttl: Option<u64>,
+    /// 固化到期 Unix 秒（None = 不过期）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_expires_at: Option<u64>,
 }
 
 // ---------- 4.6.3 服务端口令存储 ----------
@@ -541,6 +570,9 @@ pub struct AuthState {
     /// 对端协议能力表（AUTH 握手双向交换结果：peer → 对端 Registry 注册的协议名集；
     /// 节点级保留不清除——离线对端不进 peers 快照，能力信息随重连握手幂等覆盖）
     pub peer_caps: Mutex<HashMap<String, Vec<String>>>,
+    /// 对端授权简报表（AUTH 握手 grant_brief 双向交换结果，PF v2.0.1：peer → 对端面向本端的
+    /// allow 条目摘要；同 peer_caps 口径——节点级保留、随重连握手幂等覆盖、不持久化）
+    pub peer_grants: Mutex<HashMap<String, Vec<GrantBrief>>>,
     allow_path: Option<PathBuf>,
     /// 口令库磁盘路径（运行态重读通道：CLI token create/revoke 对 serve 实例生效）
     tokens_path: PathBuf,
@@ -587,6 +619,7 @@ impl AuthState {
             targets: TargetStore::default(),
             allow_view: std::sync::RwLock::new(view),
             peer_caps: Mutex::new(HashMap::new()),
+            peer_grants: Mutex::new(HashMap::new()),
             allow_path,
             tokens_path,
         }))
@@ -608,6 +641,54 @@ impl AuthState {
             .get(peer)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// 登记对端授权简报（AUTH 握手 grant_brief 交换结果，PF v2.0.1；重复握手幂等覆盖）。
+    /// 空集不覆盖——与 peer_caps 同口径：旧对端无字段信封兼容为空集，不丢既有登记。
+    pub fn note_peer_grants(&self, peer: &str, brief: Vec<GrantBrief>) {
+        if brief.is_empty() {
+            return;
+        }
+        self.peer_grants
+            .lock()
+            .expect("poisoned")
+            .insert(peer.to_string(), brief);
+    }
+
+    /// 查询对端授权简报（未握手或旧版本对端返回空集）
+    pub fn peer_grants_of(&self, peer: &str) -> Vec<GrantBrief> {
+        self.peer_grants
+            .lock()
+            .expect("poisoned")
+            .get(peer)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 面向指定对端的授权简报（PF v2.0.1 握手 grant_brief 载荷填充源）：本端 allow.toml 中
+    /// peer 精确匹配或 "*" 通配命中的条目 + 该对端首用墙钟（未首用缺省）；他端条目不入简报。
+    pub fn grant_brief_for(&self, peer: &str) -> Vec<GrantBrief> {
+        let view = self.allow_view.read().expect("poisoned");
+        view.entries()
+            .iter()
+            .filter(|e| e.peer == "*" || e.peer == peer)
+            .map(|e| GrantBrief {
+                proto: e.proto.clone(),
+                target: e.target.clone(),
+                usage_ttl: e.usage_ttl,
+                usage_start: view.first_used_of(peer, e),
+                share_ttl: e.share_ttl,
+                share_expires_at: e.share_expires_at,
+            })
+            .collect()
+    }
+
+    /// allow 首用表全量读面（PF v2.0.1 TTL 显示面查询数据源；allow_usage_expired 同模式）
+    pub fn allow_usage_starts(&self) -> Vec<(String, String, String, String, u64)> {
+        self.allow_view
+            .read()
+            .expect("poisoned")
+            .usage_starts()
     }
 
     /// 运行态重读口令库（PF 4.6.3：CLI token create/revoke 是独立进程，serve 实例经此通道感知）。
@@ -832,6 +913,8 @@ pub(crate) async fn run_auth_client(
         id: node.auth.own_short_id.clone(),
         token: entry.token,
         capabilities: local_protos(node),
+        // 授权简报（PF v2.0.1）：本端面向应答端的 allow 条目摘要
+        grant_brief: node.auth.grant_brief_for(&peer),
     };
     let payload =
         serde_json::to_vec(&req).map_err(|e| format!("auth 请求编码失败: {e}"))?;
@@ -853,6 +936,8 @@ pub(crate) async fn run_auth_client(
                 node.auth.client_verified.mark(&peer);
                 // 对端能力登记（AuthResponse.capabilities；旧对端空集时保留既有登记）
                 node.auth.note_peer_caps(&peer, resp.capabilities);
+                // 对端授权简报登记（AuthResponse.grant_brief，PF v2.0.1；旧对端空集时保留既有登记）
+                node.auth.note_peer_grants(&peer, resp.grant_brief);
                 // AUTH 完成事件（PF v1.7：能力交换落账时点上抛，上层据此重拉 peers/授权树）
                 let _ = node.event_tx.try_send(crate::events::NodeEvent::PeerVerified(
                     fabric_convert::peer::PeerId::new(peer.clone()),
@@ -880,7 +965,7 @@ pub(crate) async fn handle_auth_inbound(
         Ok(()) => tracing::info!(peer = %peer, "入站口令验证通过（已自动登记授权）"),
         Err((code, msg, record)) => {
             // 失败响应（ok=false + error 码）后断连整条连接（PF 4.6.5）
-            if let Ok(payload) = serde_json::to_vec(&AuthResponse { ok: false, error: Some(code.clone()), capabilities: Vec::new() }) {
+            if let Ok(payload) = serde_json::to_vec(&AuthResponse { ok: false, error: Some(code.clone()), capabilities: Vec::new(), grant_brief: Vec::new() }) {
                 if let Ok(f) = Frame::new(FrameKind::Meta, 0, payload) {
                     let _ = io.writer.send(f).await;
                 }
@@ -949,6 +1034,8 @@ async fn auth_server_flow(
     node.auth.rate.clear(peer);
     // 对端能力登记（AuthRequest.capabilities；旧对端空集时保留既有登记）
     node.auth.note_peer_caps(peer, req.capabilities);
+    // 对端授权简报登记（AuthRequest.grant_brief，PF v2.0.1；旧对端空集时保留既有登记）
+    node.auth.note_peer_grants(peer, req.grant_brief);
     // AUTH 完成事件（PF v1.7：能力交换落账时点上抛，上层据此重拉 peers/授权树）
     let _ = node.event_tx.try_send(crate::events::NodeEvent::PeerVerified(
         fabric_convert::peer::PeerId::new(peer.to_string()),
@@ -964,6 +1051,8 @@ async fn auth_server_flow(
         ok: true,
         error: None,
         capabilities: local_protos(node),
+        // 授权简报（PF v2.0.1）：本端面向请求端的 allow 条目摘要
+        grant_brief: node.auth.grant_brief_for(peer),
     })
     .map_err(|e| (AUTH_ERR_BAD_ENVELOPE.into(), format!("响应编码失败: {e}"), false))?;
     io.writer
@@ -1187,21 +1276,44 @@ mod tests {
             id: "a1b2c3d4e5f60708".into(),
             token: "secret".into(),
             capabilities: vec!["/peercap/cast/1.0.0".into()],
+            grant_brief: Vec::new(),
         };
         let s = serde_json::to_string(&req).unwrap();
         let back: AuthRequest = serde_json::from_str(&s).unwrap();
         assert_eq!(back.token, "secret");
         assert_eq!(back.capabilities, vec!["/peercap/cast/1.0.0"]);
-        // 旧对端兼容：无 capabilities 字段的 JSON 反序列化为空集（PF v1.7 握手扩展）
+        assert!(back.grant_brief.is_empty(), "空简报须省略（serde 空省略）");
+        // 旧对端兼容：无 capabilities/grant_brief 字段的 JSON 反序列化为空集（PF v1.7/v2.0.1 握手扩展）
         let legacy: AuthRequest = serde_json::from_str(r#"{"id":"a1b2c3d4e5f60708","token":"secret"}"#).unwrap();
         assert!(legacy.capabilities.is_empty());
-        let ok = AuthResponse { ok: true, error: None, capabilities: vec!["/peercap/chat/1.0.0".into()] };
+        assert!(legacy.grant_brief.is_empty());
+        // 简报行：非 None 字段序列化、None 字段省略、原样还原
+        let brief = vec![GrantBrief {
+            proto: "cast".into(),
+            target: "*".into(),
+            usage_ttl: Some(7200),
+            usage_start: None,
+            share_ttl: None,
+            share_expires_at: Some(1_732_857_600),
+        }];
+        let req2 = AuthRequest {
+            id: "a1b2c3d4e5f60708".into(),
+            token: "secret".into(),
+            capabilities: Vec::new(),
+            grant_brief: brief.clone(),
+        };
+        let s2 = serde_json::to_string(&req2).unwrap();
+        assert!(s2.contains(r#""usage_ttl":7200"#) && !s2.contains("usage_start"), "None 字段须省略");
+        let back2: AuthRequest = serde_json::from_str(&s2).unwrap();
+        assert_eq!(back2.grant_brief, brief);
+        let ok = AuthResponse { ok: true, error: None, capabilities: vec!["/peercap/chat/1.0.0".into()], grant_brief: Vec::new() };
         let s = serde_json::to_string(&ok).unwrap();
         assert!(!s.contains("error"));
         assert!(s.contains("/peercap/chat/1.0.0"));
         let err: AuthResponse = serde_json::from_str(r#"{"ok":false,"error":"AUTH-001"}"#).unwrap();
         assert_eq!(err.error.unwrap(), AUTH_ERR_BAD_TOKEN);
         assert!(err.capabilities.is_empty(), "旧响应无 capabilities 须兼容为空集");
+        assert!(err.grant_brief.is_empty(), "旧响应无 grant_brief 须兼容为空集");
     }
 
     #[test]
@@ -1221,5 +1333,91 @@ mod tests {
         assert_eq!(st.peer_caps_of("peerCapA").len(), 2);
         // 未握手对端返回空集
         assert!(st.peer_caps_of("peerCapB").is_empty());
+    }
+
+    #[test]
+    fn grant_brief_for_filters_by_peer_and_carries_first_use() {
+        let dir = std::env::temp_dir().join(format!("fabric-auth-brief-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = crate::config::NodeConfig::default();
+        cfg.auth.tokens_file = Some(dir.join("tokens.toml"));
+        cfg.allow_file = Some(dir.join("allow.toml"));
+        let st = AuthState::new(&cfg, &libp2p::PeerId::random()).unwrap();
+        // 登记：peerA 精确条目 + 通配条目 + 他端条目（各带 usage_ttl=100；通配带 share_ttl）
+        {
+            let mut view = st.allow_view.write().expect("poisoned");
+            view.add(
+                AllowEntry::new("peerCapA", "/peercap/tcp/1.0.0")
+                    .with_target("127.0.0.1:1")
+                    .with_usage_ttl(100),
+            );
+            view.add(
+                AllowEntry::new("*", "/peercap/tcp/1.0.0")
+                    .with_target("*")
+                    .with_usage_ttl(200)
+                    .with_share_ttl(600),
+            );
+            view.add(
+                AllowEntry::new("peerCapOther", "/peercap/tcp/1.0.0")
+                    .with_target("127.0.0.1:2")
+                    .with_usage_ttl(300),
+            );
+        }
+        // 未首用：面向 peerCapA 的简报 = 精确条目 + 通配条目（他端条目不泄漏），usage_start 缺省
+        let brief = st.grant_brief_for("peerCapA");
+        assert_eq!(brief.len(), 2, "仅 peer 精确命中 + '*' 通配命中入简报");
+        assert!(brief.iter().all(|b| b.usage_start.is_none()));
+        assert_eq!(brief[0].usage_ttl, Some(100));
+        assert_eq!(brief[1].usage_ttl, Some(200));
+        assert_eq!(brief[1].share_ttl, Some(600));
+        // peerCapOther 的简报只含其精确条目
+        assert_eq!(st.grant_brief_for("peerCapOther").len(), 1);
+        // 首用后：简报携带该对端首用墙钟（admit_at 注入时刻 1000）
+        let req = fabric_convert::gate::StreamRequest::subflow(
+            fabric_convert::peer::PeerId::new("peerCapA"),
+            "/peercap/tcp/1.0.0",
+        );
+        {
+            let view = st.allow_view.read().expect("poisoned");
+            assert_eq!(view.admit_at(&req, 1000), GateDecision::Allow);
+        }
+        let brief = st.grant_brief_for("peerCapA");
+        let starts: Vec<Option<u64>> = brief.iter().map(|b| b.usage_start).collect();
+        assert_eq!(starts, vec![Some(1000), Some(1000)], "两个命中条目均按该对端首用记账");
+    }
+
+    #[test]
+    fn peer_grants_note_and_query() {
+        let dir = std::env::temp_dir().join(format!("fabric-auth-grants-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = crate::config::NodeConfig::default();
+        cfg.auth.tokens_file = Some(dir.join("tokens.toml"));
+        cfg.allow_file = Some(dir.join("allow.toml"));
+        let st = AuthState::new(&cfg, &libp2p::PeerId::random()).unwrap();
+        let brief = vec![GrantBrief {
+            proto: "cast".into(),
+            target: "*".into(),
+            usage_ttl: Some(7200),
+            usage_start: Some(1000),
+            share_ttl: None,
+            share_expires_at: None,
+        }];
+        // 旧对端（空集）登记不覆盖既有值（与 peer_caps 同口径）
+        st.note_peer_grants("peerGrantsA", brief.clone());
+        st.note_peer_grants("peerGrantsA", Vec::new());
+        assert_eq!(st.peer_grants_of("peerGrantsA"), brief);
+        // 重复握手幂等覆盖
+        st.note_peer_grants("peerGrantsA", vec![GrantBrief {
+            proto: "chat".into(),
+            target: "*".into(),
+            usage_ttl: None,
+            usage_start: None,
+            share_ttl: None,
+            share_expires_at: None,
+        }]);
+        assert_eq!(st.peer_grants_of("peerGrantsA").len(), 1);
+        assert_eq!(st.peer_grants_of("peerGrantsA")[0].proto, "chat");
+        // 未握手对端返回空集
+        assert!(st.peer_grants_of("peerGrantsB").is_empty());
     }
 }

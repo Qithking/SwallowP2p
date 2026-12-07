@@ -233,6 +233,32 @@ impl AllowFileGate {
         out
     }
 
+    /// 全量首用记录读面（PF v2.0.1 TTL 显示面查询数据源；低频查询）：展开首用表为
+    /// (消费端 PeerId, 条目 peer 模式, 条目 proto 模式, 条目 target 模式, 首用 Unix 秒) 行——
+    /// 条目自身模式三元组随行携带（通配条目首用键含条目 peer="*"，绑定层按行精确归位）；
+    /// 条目已替换/回收的残留记录跳过（与 usage_expired 同口径）；按行排序保证输出稳定。
+    pub fn usage_starts(&self) -> Vec<(String, String, String, String, u64)> {
+        let fu = self.first_used.lock().expect("poisoned");
+        let mut out: Vec<(String, String, String, String, u64)> = fu
+            .iter()
+            .filter_map(|((peer, id), t0)| {
+                let e = self.entries.iter().find(|e| entry_id(e) == *id)?;
+                Some((peer.clone(), e.peer.clone(), e.proto.clone(), e.target.clone(), *t0))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// 指定对端×条目的首用起点（AUTH 简报 grant_brief.usage_start 填充源；未首用 = None）
+    pub fn first_used_of(&self, peer: &str, e: &AllowEntry) -> Option<u64> {
+        self.first_used
+            .lock()
+            .expect("poisoned")
+            .get(&(peer.to_string(), entry_id(e)))
+            .copied()
+    }
+
     /// admit 的可注入墙钟版本（生产 admit 走真实墙钟；TTL 语义单测注入时刻）。
     /// 使用有效期裁决（7.4.1）：匹配条目中任一条目 usage 到期 → Deny（保守：交集语义）；
     /// 未到期 → Allow 并为首次命中的条目记录首用起点；Deny 不记首用（未使用不计时）。
@@ -498,5 +524,54 @@ mod tests {
         // 条目集变化后失效记录随条目消失被清理
         g.replace_entries(vec![]);
         assert!(g.usage_expired(1100).is_empty());
+    }
+
+    // ---------- PF v2.0.1：首用记录读面（TTL 显示面 grant_brief 数据源） ----------
+
+    #[test]
+    fn usage_starts_and_first_used_of() {
+        let mut g = AllowFileGate::from_entries(vec![
+            usage_entry("12D3KooWA", "127.0.0.1:1"), // 精确 peer 条目
+            AllowEntry::new("*", "/peercap/udp/1.0.0")
+                .with_target("*")
+                .with_usage_ttl(200), // 通配 peer 条目（异协议，不与本请求同命中）
+        ]);
+        // 未首用：读面为空、first_used_of = None
+        assert!(g.usage_starts().is_empty());
+        assert_eq!(g.first_used_of("12D3KooWA", &g.entries()[0]), None);
+        // 首用（admit_at 注入墙钟）：记录齐出，条目模式三元组随行携带
+        assert_eq!(g.admit_at(&ttl_req("12D3KooWA", "127.0.0.1:1"), 1000), GateDecision::Allow);
+        let rows = g.usage_starts();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "12D3KooWA"); // 消费端
+        assert_eq!(rows[0].1, "12D3KooWA"); // 条目 peer
+        assert_eq!(rows[0].2, "/peercap/tcp/1.0.0");
+        assert_eq!(rows[0].3, "127.0.0.1:1");
+        assert_eq!(rows[0].4, 1000); // 首用 Unix 秒
+        assert_eq!(g.first_used_of("12D3KooWA", &g.entries()[0]), Some(1000));
+        // 未命中条目（异协议）与他端互不串扰
+        assert_eq!(g.first_used_of("12D3KooWA", &g.entries()[1]), None);
+        // 续期清零：renew_usage 后首用表该条目记录消失（倒计时重置语义）
+        g.renew_usage("12D3KooWA", "/peercap/tcp/1.0.0", "127.0.0.1:1");
+        assert!(g.usage_starts().is_empty());
+    }
+
+    #[test]
+    fn usage_starts_stale_record_skipped_and_sorted() {
+        let mut g = AllowFileGate::from_entries(vec![
+            usage_entry("12D3KooWB", "127.0.0.1:2"),
+            usage_entry("12D3KooWA", "127.0.0.1:1"),
+        ]);
+        assert_eq!(g.admit_at(&ttl_req("12D3KooWB", "127.0.0.1:2"), 5), GateDecision::Allow);
+        assert_eq!(g.admit_at(&ttl_req("12D3KooWA", "127.0.0.1:1"), 3), GateDecision::Allow);
+        // 按行排序输出（peer 升序），不受 HashMap 迭代顺序影响
+        let rows = g.usage_starts();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].0 <= rows[1].0, "输出按消费端 PeerId 排序");
+        // 条目被替换移除后，残留首用记录跳过（与 usage_expired 同口径）
+        g.replace_entries(vec![usage_entry("12D3KooWA", "127.0.0.1:1")]);
+        let rows = g.usage_starts();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "12D3KooWA");
     }
 }

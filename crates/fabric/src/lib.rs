@@ -7,7 +7,7 @@
 pub use fabric_node::{
     group_leave, group_register, group_revoke, group_snapshot, identity_init, short_id_of,
     AuthConfig, ConnState, FabricNode, FileConfig, GroupConfig, GroupEntry, GroupMember, GroupRole,
-    GroupUsageAgg, NodeConfig, NodeEvent, PeerSection, PeerUsageSummary, PeerView, PrintSection,
+    GroupUsageAgg, GrantBrief, NodeConfig, NodeEvent, PeerSection, PeerUsageSummary, PeerView, PrintSection,
     SessionView, SharedState, TokenRecord, TokenStore, UsageQuad,
 };
 

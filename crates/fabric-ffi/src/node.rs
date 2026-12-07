@@ -313,6 +313,30 @@ pub extern "C" fn ffi_allow_entries(h: u64, out: *mut c_char, cap: usize) -> i32
     })
 }
 
+/// allow 首用记录读面（PF v2.0.1 TTL 显示面查询数据源；低频查询）：
+/// 行 = {peer, entry_peer, proto, target, first_used}（首用墙钟 Unix 秒）
+#[no_mangle]
+pub extern "C" fn ffi_allow_usage_starts(h: u64, out: *mut c_char, cap: usize) -> i32 {
+    boundary(|| match with_node(h, |n| n.allow_usage_starts()) {
+        Ok(v) => {
+            let rows: Vec<serde_json::Value> = v
+                .into_iter()
+                .map(|(peer, entry_peer, proto, target, t0)| {
+                    serde_json::json!({
+                        "peer": peer,
+                        "entry_peer": entry_peer,
+                        "proto": proto,
+                        "target": target,
+                        "first_used": t0,
+                    })
+                })
+                .collect();
+            json_out(rows, out, cap)
+        }
+        Err(c) => c,
+    })
+}
+
 /// allow 登记（peer×proto×target + 双 TTL 秒；0 = 不过期）
 #[no_mangle]
 pub extern "C" fn ffi_allow_add(h: u64, in_json: *const c_char) -> i32 {
