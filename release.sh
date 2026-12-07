@@ -178,18 +178,16 @@ create_release() {
     fi
     echo_info "检测到远程仓库: $remote_name"
 
-    # 正式版只针对 main 分支（写死：非 main 直接拒绝，不提供交互切换；
-    # beta 等分支发布测试版请用菜单 8）
-    current_branch=$(git branch --show-current)
-    if [ "$current_branch" != "main" ]; then
-        echo_error "操作 2 仅支持 main 分支发布正式版（当前: $current_branch）——测试版请用菜单 8"
+    # 正式版基于远程 main 发布（2026-12-07 用户需求：非 main 分支不再拒绝——
+    # 在当前分支直接对远程 main 打 tag，不切换工作分支、不要求干净工作区，
+    # 也不存在本地 main 落后/分叉问题；测试版发布仍走菜单 8）
+    echo_info "拉取远程 main 最新状态..."
+    if ! git fetch "$remote_name" main --prune; then
+        echo_error "git fetch 失败，请检查网络连接"
         return 1
     fi
-
-    # 远程 main 由服务端合并更新，本地 main 通常落后 → 打 tag 前先同步
-    echo_info "同步本地 main 到远程 main..."
-    if ! git pull --ff-only "$remote_name" main; then
-        echo_error "本地 main 与远程 main 已分叉，无法 fast-forward 同步，请手动处理"
+    if ! git show-ref --verify --quiet "refs/remotes/$remote_name/main"; then
+        echo_error "远程仓库无 main 分支，无法发布正式版"
         return 1
     fi
 
@@ -197,8 +195,8 @@ create_release() {
     current_version=$(get_current_version)
     echo_info "当前版本: $current_version"
 
-    # 获取提交次数（本地 HEAD 为准；GitHub API 仅作参考展示）
-    commit_count=$(git rev-list --count HEAD 2>/dev/null || echo "0")
+    # 获取提交次数（tag 基准远程 main 为准；GitHub API 仅作参考展示）
+    commit_count=$(git rev-list --count "$remote_name/main" 2>/dev/null || echo "0")
     echo_info "提交次数: $commit_count"
 
     # 生成推荐版本号：有 tag 时基于最新 tag 递增 patch；
@@ -251,8 +249,8 @@ create_release() {
     fi
 
     echo ""
-    echo_info "创建 tag: $new_version"
-    git tag "$new_version"
+    echo_info "创建 tag: $new_version（基于远程 main）"
+    git tag "$new_version" "$remote_name/main"
 
     echo ""
     echo_info "推送 tag 到 GitHub..."
@@ -303,7 +301,7 @@ create_beta_release() {
             return 1
         fi
     else
-        echo_warning "远程不存在分支 $branch，将基于本地 $branch 发布"
+        echo_warning "远程不存在分支 ${branch}，将基于本地 $branch 发布"
     fi
 
     # 版本号来源：该分支可到达的最新正式 tag（v*.*.*，过滤 -beta 预发布 tag）；
@@ -339,11 +337,11 @@ create_beta_release() {
 
     # 本地/远程已存在检查（测试版不做删除重发，换新序号即可）
     if git tag | grep -q "^${new_tag}$"; then
-        echo_error "本地已存在 tag: $new_tag，请换一个序号"
+        echo_error "本地已存在 tag: ${new_tag}，请换一个序号"
         return 1
     fi
     if git ls-remote --tags "$remote_name" "refs/tags/${new_tag}" | grep -q "refs/tags/${new_tag}$"; then
-        echo_error "远程已存在 tag: $new_tag，请换一个序号"
+        echo_error "远程已存在 tag: ${new_tag}，请换一个序号"
         return 1
     fi
 
@@ -974,7 +972,7 @@ build_ffi_local() {
     local root
     root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-    echo_info "构建 fabric-ffi（$platform，依赖缺失的平台 build-ffi.sh 会自动跳过并提示）..."
+    echo_info "构建 fabric-ffi（${platform}，依赖缺失的平台 build-ffi.sh 会自动跳过并提示）..."
     if ! "$root/scripts/build-ffi.sh" "$platform"; then
         echo_error "FFI 构建失败，请检查上方构建日志"
         return 1
