@@ -39,6 +39,9 @@ libp2p = { version = "0.57.1", features = [
     "tokio", "tcp", "quic", "noise", "yamux", "dns",
     "mdns", "rendezvous", "dcutr", "relay", "autonat", "identify", "ping", "kad",
     "macros",
+    # rsa：官方公共 bootstrap 节点身份为 RSA 密钥（PeerId Qm 前缀），noise/QUIC 握手
+    # 需解码对端 RSA 公钥（缺省未启用报 Invalid public key: feature `rsa` not enabled）
+    "rsa",
 ] }
 # 子流供给（FR-SESS-01：协议名即转换器注册名）；0.5.0-alpha 配 libp2p 0.57
 libp2p-stream = "0.5.0-alpha"

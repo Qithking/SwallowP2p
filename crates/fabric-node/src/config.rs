@@ -8,20 +8,23 @@ use serde::{Deserialize, Serialize};
 
 /// 内置公共 DHT 引导节点（libp2p/IPFS 官方 bootstrap，dnsaddr 形式）。
 /// 大陆等网络环境可能不可达（DNS 污染），可经 fabric.toml [discovery] dht_bootstrap 覆盖。
+/// 内置 DHT 引导节点（libp2p 官方公共 bootstrap；PeerId 锚定 `_dnsaddr.bootstrap.libp2p.io`
+/// TXT 实测权威值，守卫测试 builtin_bootstrap_pins_official_peer_ids 防篡改——
+/// dnsaddr 拨号按 /p2p 段过滤 TXT 结果，ID 错一格即 No Matching Records Found 全失败）
 pub const DEFAULT_DHT_BOOTSTRAP: &[&str] = &[
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJ6VBUd2ttyGtEJPZAMSaX",
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchmZhYjuJCJ5b7Ga3bjt",
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJ379KMu3yJw8eT7oN1s5fcq",
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi84CShRPtH371vU4BnYBUiCFoMmKBfx1",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
 ];
 
-/// 内置公共 relay 中继候选（全球公开地址口径；中继须节点开启 relay hop 服务，
+/// 内置公共 relay 中继候选（官方 bootstrap 节点同时提供 relay hop 服务，同列表口径；
 /// 上述节点实际可用性需观测——全不可用时上层明确回落 NET-002 文案，不静默失败）。
 pub const DEFAULT_RELAY_ADDRS: &[&str] = &[
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJ6VBUd2ttyGtEJPZAMSaX",
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchmZhYjuJCJ5b7Ga3bjt",
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJ379KMu3yJw8eT7oN1s5fcq",
-    "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi84CShRPtH371vU4BnYBUiCFoMmKBfx1",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,6 +449,39 @@ pub(crate) fn restrict_sensitive_permissions(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DHT 内置引导/中继 PeerId 守卫（2026-12-08 NET-001 RCA）：
+    /// 实施时曾写入「前缀正确、后缀错误」的伪 PeerId——dnsaddr 拨号会按 /p2p 段
+    /// 过滤 TXT 解析结果，无匹配 → 4 个 bootstrap 全失败（No Matching Records Found）
+    /// → 路由表空 → 自发布 quorum failed / 查询无节点 → 跨网段发现瘫痪（NET-001）。
+    /// 权威值锚定 `_dnsaddr.bootstrap.libp2p.io` TXT 实测（sv15/ny5/am6/sg1），写死防再篡改。
+    #[test]
+    fn builtin_bootstrap_pins_official_peer_ids() {
+        const OFFICIAL: [(&str, &str); 4] = [
+            ("QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN", "sv15"),
+            ("QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa", "ny5"),
+            ("QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb", "am6"),
+            ("QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt", "sg1"),
+        ];
+        for (id, site) in OFFICIAL {
+            // bootstrap 与 relay 同列表口径：两者都必须含权威 PeerId
+            assert!(
+                DEFAULT_DHT_BOOTSTRAP.iter().any(|a| a.contains(id)),
+                "DEFAULT_DHT_BOOTSTRAP 缺权威 PeerId（{site}）: {id}"
+            );
+            assert!(
+                DEFAULT_RELAY_ADDRS.iter().any(|a| a.contains(id)),
+                "DEFAULT_RELAY_ADDRS 缺权威 PeerId（{site}）: {id}"
+            );
+            // 每条 multiaddr 的 /p2p 段必须完整等于权威值（防段残缺）
+            let addr = DEFAULT_DHT_BOOTSTRAP
+                .iter()
+                .find(|a| a.contains(id))
+                .expect("已由上一断言保证存在");
+            let tail = addr.rsplit("/p2p/").next().unwrap();
+            assert_eq!(tail, id, "multiaddr /p2p 段与权威值不一致: {addr}");
+        }
+    }
 
     #[test]
     fn file_config_roundtrip() {

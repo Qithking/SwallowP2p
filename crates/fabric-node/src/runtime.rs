@@ -821,6 +821,8 @@ fn handle_behaviour_event(
                 // DHT 路由表喂入（libp2p 标准模式：identify 对端 listen_addrs 入 kad 路由表）+
                 // 对端具备 kad 能力（/ipfs/kad/1.0.0 协议协商通过）时触发首次 bootstrap（降级链 L3 入网）
                 if node.config().dht && info.protocols.iter().any(|p| *p == "/ipfs/kad/1.0.0") {
+                    // 本次 identify 是否首次完成引导喂表（决定是否立即补发布）
+                    let mut bootstrapped_now = false;
                     if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
                         for addr in &info.listen_addrs {
                             kad.add_address(&peer_id, addr.clone());
@@ -830,10 +832,17 @@ fn handle_behaviour_event(
                                 Ok(_) => {
                                     tracing::info!("DHT 首次 bootstrap 已发起（引导节点协商通过）");
                                     *kad_bootstrapped = true;
+                                    bootstrapped_now = true;
                                 }
                                 Err(e) => tracing::debug!(err = %e, "DHT bootstrap 暂不可发起（等后续 identify 喂表）"),
                             }
                         }
+                    }
+                    // 根因 2 修复（NET-001 实测）：启动时 NewListenAddr 触发的自发布因路由表空
+                    // quorum failed 且 30min 内无重试；此处首次喂表后路由表已含引导节点，
+                    // 立即重发布消除发布空窗（bootstrapped 标志保证只补发一次）
+                    if bootstrapped_now {
+                        publish_self_record(node, swarm);
                     }
                 }
             }
