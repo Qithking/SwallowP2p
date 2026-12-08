@@ -8,13 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::net::TcpStream;
 
 use crate::converter::{Converter, Limits, SessionCtx, SessionIo};
-use crate::converters::{
-    abort_register, abort_trigger, abort_unregister, pump_stream_to_io, whitelist_allows,
-    whitelist_error, AbortMap, SessionGuard,
-};
+use crate::converters::{tcp_relay_open, abort_trigger, AbortMap};
 use crate::error::FabricError;
 
 /// TcpForward 约束参数（PF 6.2：上层注入；上层默认仅 127.0.0.1/32）
@@ -66,23 +62,17 @@ impl Converter for TcpForward {
     }
 
     async fn open(&self, ctx: SessionCtx, io: SessionIo) -> Result<(), FabricError> {
-        // 白名单核对（FD-3：实现内禁止发起任何白名单外的本机连接）
-        if !whitelist_allows(&self.cfg.targets, &ctx.params) {
-            return Err(whitelist_error("TP", &ctx.params));
-        }
-        // 并发会话上限（TP-001）
-        let _guard = SessionGuard::acquire(&self.active, self.cfg.limits.max_sessions, "TP")?;
-
-        // Gate 已通过（调度器保证）——此刻才允许连接目标
-        let target = TcpStream::connect(&ctx.params)
-            .await
-            .map_err(|e| FabricError::Tp(format!("TP-003 目标连接失败 {}: {e}", ctx.params)))?;
-        target.set_nodelay(true).ok();
-
-        let abort = abort_register(&self.aborts, &ctx.session_id.to_string());
-        let r = pump_stream_to_io(io, target, &self.cfg.limits, &ctx.stats, abort, ctx.on_violation.clone()).await;
-        abort_unregister(&self.aborts, &ctx.session_id.to_string());
-        r
+        tcp_relay_open(
+            &self.cfg.targets,
+            &self.cfg.limits,
+            &self.active,
+            &self.aborts,
+            &ctx,
+            io,
+            "TP",
+            |params, e| FabricError::Tp(format!("TP-003 目标连接失败 {params}: {e}")),
+        )
+        .await
     }
 
     /// 强制关闭（Gate 撤回 / 本地拆除）
@@ -94,6 +84,7 @@ impl Converter for TcpForward {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::converters::whitelist_allows;
     use crate::converter::SessionStats;
     use crate::frame::FrameCodec;
     use futures::{SinkExt, StreamExt};

@@ -162,3 +162,29 @@ pub(crate) fn push_close_fn(
 pub(crate) fn timeout_or_default(ms: u64) -> Duration {
     if ms == 0 { Duration::from_secs(30) } else { Duration::from_millis(ms) }
 }
+
+/// 通用 mpsc 回调泵骨架（node 事件 / cast 反馈 / cast 观众事件 / cast 观看四处同形聚合）：
+/// loop + select!(stop 通知 | rx.recv())，停机通知或通道关闭即退出；item 分派由 `dispatch`
+/// 闭包承载，返回 false = 提前退出（CastEvent::Closed 语义）。回调 panic 拦截由调用方
+/// 在闭包内自担（单条失败不阻断泵，FR-BIND-08）。
+pub(crate) fn spawn_cbs_pump<T, F>(
+    mut rx: tokio::sync::mpsc::Receiver<T>,
+    stop: std::sync::Arc<tokio::sync::Notify>,
+    mut dispatch: F,
+) -> tokio::task::JoinHandle<()>
+where
+    T: Send + 'static,
+    F: FnMut(T) -> bool + Send + 'static,
+{
+    crate::runtime().spawn(async move {
+        loop {
+            let item = tokio::select! {
+                _ = stop.notified() => break,
+                it = rx.recv() => match it { Some(it) => it, None => break },
+            };
+            if !dispatch(item) {
+                break;
+            }
+        }
+    })
+}

@@ -950,17 +950,15 @@ mod tests {
     async fn e2e_provider_viewer_joined_event() {
         let hub = Arc::new(CastHub::new());
         let cast = Arc::new(StreamCast::with_hub(cfg(), hub.clone()));
-        let (_sink, mut fb_rx, mut ev_rx) = hub.provide("ch-ev1").unwrap();
+        let (_sink, fb_rx, mut ev_rx) = hub.provide("ch-ev1").unwrap();
         let (_r, _w, h) = dial(cast.clone(), "ch-ev1", "provide", 10).await;
         let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv()).await.unwrap().unwrap();
         match ev {
             ProviderEvent::ViewerJoined { peer } => assert_eq!(peer, PeerId::new("12D3KooWPeer")),
             other => panic!("期待 ViewerJoined，实际: {other:?}"),
         }
-        // 事件通道上抛后 Feedback 通道应保持独立可用（观众反馈可正常汇聚）
-        let fb = Feedback { rtt_ms: 7, ..Default::default() };
-        // 经既有 fan-out 路径回传反馈：观众端直接发 16B 反馈帧在 dial 里已不便拿到写端，
-        // 此处仅断言事件通道时序；反馈汇聚已有 e2e_provide_fanout_two_viewers 覆盖
+        // 事件通道上抛后 Feedback 通道应保持独立可用（观众反馈可正常汇聚）；
+        // 反馈汇聚已有 e2e_provide_fanout_two_viewers 覆盖，此处仅断言事件通道时序
         drop(fb_rx);
         let _ = h.await;
     }

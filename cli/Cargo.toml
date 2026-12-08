@@ -24,3 +24,8 @@ async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["codec"] }
 fabric-convert = { path = "../crates/fabric-convert" }
 fabric-node = { path = "../crates/fabric-node" }
+# L3 数据面（PF 6.10 TunIp 实验特性）：tun feature 门控（spec 命令树 tun 行），默认关闭
+fabric-tun = { path = "../crates/fabric-tun", optional = true }
+
+[features]
+tun = ["fabric-tun/device"]

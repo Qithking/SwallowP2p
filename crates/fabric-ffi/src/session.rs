@@ -189,8 +189,9 @@ pub extern "C" fn ffi_session_close(h: u64, reason: *const c_char) -> i32 {
                 let _ = runtime().block_on(io.writer.send(close));
             }
         }
-        // 通知泵 / converter open 退出（消息缓存，无 waiter 竞态）
-        let _ = entry.close_tx.send(());
+        // 关闭停机通道通知泵 / converter open 退出（recv 端等全部 sender drop；
+        // 原 `let _ = send(())` 的 future 从未 await、消息从未入队，显式 drop 语义等价）
+        drop(entry.close_tx);
         Ok(FFI_OK)
     })
 }

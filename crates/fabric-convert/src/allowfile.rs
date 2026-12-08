@@ -134,12 +134,14 @@ impl AllowFileGate {
         self.entries.push(entry);
     }
 
+    /// 序列化条目集为 allow.toml 文本（快照落盘纯函数：调用方可锁外写盘，不持 Gate 引用）
+    pub fn to_toml(entries: &[AllowEntry]) -> Result<String, FabricError> {
+        toml::to_string_pretty(&AllowFile { allow: entries.to_vec() })
+            .map_err(|e| FabricError::Config(format!("allow.toml 序列化失败: {e}")))
+    }
+
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), FabricError> {
-        let file = AllowFile {
-            allow: self.entries.clone(),
-        };
-        let raw = toml::to_string_pretty(&file)
-            .map_err(|e| FabricError::Config(format!("allow.toml 序列化失败: {e}")))?;
+        let raw = Self::to_toml(&self.entries)?;
         std::fs::write(path, raw)?;
         Ok(())
     }
@@ -177,11 +179,7 @@ impl AllowFileGate {
         let mut fu = self.first_used.lock().expect("poisoned");
         let mut n = 0;
         for e in &self.entries {
-            if e.usage_ttl.is_some()
-                && (peer == "*" || e.peer == "*" || e.peer == peer)
-                && (e.proto == "*" || e.proto == proto)
-                && glob_single_star(&e.target, target)
-            {
+            if e.usage_ttl.is_some() && entry_matches(e, peer, proto, target) {
                 let eid = entry_id(e);
                 if peer == "*" {
                     // 通配续期：首用记录键为真实 peer_id，须清除该条目下所有对端
@@ -269,9 +267,7 @@ impl AllowFileGate {
         let mut expired = false;
         let mut firsts: Vec<(String, String)> = Vec::new();
         for e in &self.entries {
-            let hit = (e.peer == "*" || e.peer == peer_str)
-                && (e.proto == "*" || e.proto == req.proto)
-                && glob_single_star(&e.target, &req.params);
+            let hit = entry_matches(e, peer_str, &req.proto, &req.params);
             if !hit {
                 continue;
             }
@@ -306,12 +302,17 @@ impl AllowFileGate {
 
     /// peer 精确匹配（或 "*"-任意）× proto 精确（或 "*"）× 资源模式通配
     pub fn matches(&self, peer: &str, proto: &str, target: &str) -> bool {
-        self.entries.iter().any(|e| {
-            (e.peer == "*" || e.peer == peer)
-                && (e.proto == "*" || e.proto == proto)
-                && glob_single_star(&e.target, target)
-        })
+        self.entries.iter().any(|e| entry_matches(e, peer, proto, target))
     }
+}
+
+/// 条目三元组匹配谓词（admit_at / matches / renew_usage 三处共用）：
+/// 条目字段 "*" = 任意；调用方 peer == "*"（renew_usage 通配续期口径）= 忽略条目 peer
+/// 字段；target 走 glob_single_star 单段通配。
+fn entry_matches(e: &AllowEntry, peer: &str, proto: &str, target: &str) -> bool {
+    (peer == "*" || e.peer == "*" || e.peer == peer)
+        && (e.proto == "*" || e.proto == proto)
+        && glob_single_star(&e.target, target)
 }
 
 /// '*' 单段通配（不跨 '*' 再展开；M1 最小语义——HttpGw ACL 的"仅单段且仅末段"约束见 FR-CONV-08，M3）
@@ -530,7 +531,7 @@ mod tests {
 
     #[test]
     fn usage_starts_and_first_used_of() {
-        let mut g = AllowFileGate::from_entries(vec![
+        let g = AllowFileGate::from_entries(vec![
             usage_entry("12D3KooWA", "127.0.0.1:1"), // 精确 peer 条目
             AllowEntry::new("*", "/peercap/udp/1.0.0")
                 .with_target("*")

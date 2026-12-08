@@ -1080,6 +1080,87 @@ fn register_outbound_session(
     sid
 }
 
+/// 出站字节流镜像双向搬运（echo_pipe / transport_stream_pipe 共用）：上行本地读 →
+/// DATA 帧（上行结束发 Close("pipe upstream end")），下行 DATA 帧 → 本地写（CLOSE /
+/// 对端错误即止并 shutdown 本地写端）。任一方向结束 join 收敛（会话随子流关闭）。
+async fn mirror_local_stream<R, W>(
+    mut local_r: tokio::net::tcp::OwnedReadHalf,
+    mut local_w: tokio::net::tcp::OwnedWriteHalf,
+    mut writer: FramedWrite<W, FrameCodec>,
+    reader: FramedRead<R, FrameCodec>,
+) where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    // 上行：本地字节 → DATA 帧（payload ≤ 1 MiB，FR-SESS-02）
+    let up = async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match local_r.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    if let Ok(f) = Frame::close("pipe upstream end") {
+                        let _ = writer.send(f).await;
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    if let Ok(f) = Frame::data(buf[..n].to_vec()) {
+                        if writer.send(f).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    // 下行：DATA 帧 → 本地字节；CLOSE 即结束
+    let down = async move {
+        let mut reader = reader;
+        while let Some(item) = reader.next().await {
+            match item {
+                Ok(frame) => match frame.kind {
+                    FrameKind::Data => {
+                        if local_w.write_all(&frame.payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    FrameKind::Close => break,
+                    _ => {}
+                },
+                Err(_) => break,
+            }
+        }
+        let _ = local_w.shutdown().await;
+    };
+    // 任一方向结束即结束（会话随子流关闭）
+    tokio::join!(up, down);
+}
+
+/// 出站会话收尾簿记四连（echo_once / echo_pipe / transport_stream_pipe 共用）：
+/// 注销会话 → 快照字节 → 累计上报 → 使用统计关闭记账（FR-STAT-01 消费端视角）。
+fn finalize_outbound_session(
+    node: &FabricNode,
+    sid: u64,
+    stats: &Arc<SessionStats>,
+    started: std::time::Instant,
+    peer: &str,
+    proto: &str,
+    target: &str,
+) {
+    node.unregister_session(sid);
+    let (tx, rx) = stats.snapshot();
+    node.add_bytes(tx, rx);
+    node.usage.record_close(
+        crate::node::ConnDirection::Outbound,
+        peer,
+        proto,
+        target,
+        tx,
+        rx,
+        started.elapsed().as_secs(),
+    );
+}
+
 /// echo 客户端：拨号 → 等 Connected → 等口令验证 → 开子流 → 发 Data(EOM) → 收回显
 pub(crate) async fn echo_once(
     node: &FabricNode,
@@ -1101,19 +1182,7 @@ pub(crate) async fn echo_once(
     let sid = register_outbound_session(node, &peer, crate::behaviour::ECHO_PROTO, stats.clone());
     let started = std::time::Instant::now();
     let r = echo_exchange(stream, msg, timeout).await;
-    node.unregister_session(sid);
-    let (tx, rx) = stats.snapshot();
-    node.add_bytes(tx, rx);
-    // 使用统计关闭记账（FR-STAT-01：消费端视角；echo 联调无资源参数，target 空）
-    node.usage.record_close(
-        crate::node::ConnDirection::Outbound,
-        &peer,
-        crate::behaviour::ECHO_PROTO,
-        "",
-        tx,
-        rx,
-        started.elapsed().as_secs(),
-    );
+    finalize_outbound_session(node, sid, &stats, started, &peer, crate::behaviour::ECHO_PROTO, "");
     r
 }
 
@@ -1139,66 +1208,17 @@ pub(crate) async fn echo_pipe(
     let sid = register_outbound_session(node, &peer, crate::behaviour::ECHO_PROTO, stats.clone());
     let started = std::time::Instant::now();
 
-    let (mut local_r, mut local_w) = local.into_split();
+    let (local_r, local_w) = local.into_split();
     let compat = stream.compat();
     let (r, w) = tokio::io::split(compat);
-    let mut writer = FramedWrite::new(w, FrameCodec);
-    let mut reader = FramedRead::new(r, FrameCodec);
-
-    // 上行：本地字节 → DATA 帧（payload ≤ 1 MiB，FR-SESS-02）
-    let up = async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match local_r.read(&mut buf).await {
-                Ok(0) | Err(_) => {
-                    if let Ok(f) = Frame::close("pipe upstream end") {
-                        let _ = writer.send(f).await;
-                    }
-                    break;
-                }
-                Ok(n) => {
-                    if let Ok(f) = Frame::data(buf[..n].to_vec()) {
-                        if writer.send(f).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    };
-    // 下行：回显 DATA 帧 → 本地字节
-    let down = async {
-        while let Some(item) = reader.next().await {
-            match item {
-                Ok(frame) => match frame.kind {
-                    FrameKind::Data => {
-                        if local_w.write_all(&frame.payload).await.is_err() {
-                            break;
-                        }
-                    }
-                    FrameKind::Close => break,
-                    _ => {}
-                },
-                Err(_) => break,
-            }
-        }
-        let _ = local_w.shutdown().await;
-    };
-    // 任一方向结束即结束（会话随子流关闭）
-    tokio::join!(up, down);
-    node.unregister_session(sid);
-    let (tx, rx) = stats.snapshot();
-    node.add_bytes(tx, rx);
-    // 使用统计关闭记账（FR-STAT-01：消费端视角）
-    node.usage.record_close(
-        crate::node::ConnDirection::Outbound,
-        &peer,
-        crate::behaviour::ECHO_PROTO,
-        "",
-        tx,
-        rx,
-        started.elapsed().as_secs(),
-    );
+    mirror_local_stream(
+        local_r,
+        local_w,
+        FramedWrite::new(w, FrameCodec),
+        FramedRead::new(r, FrameCodec),
+    )
+    .await;
+    finalize_outbound_session(node, sid, &stats, started, &peer, crate::behaviour::ECHO_PROTO, "");
     Ok(())
 }
 
@@ -1354,7 +1374,7 @@ pub(crate) async fn transport_stream_pipe(
 ) -> Result<(), FabricError> {
     // 短名解析（PF v1.5 6.14）：ssh 簿记/统计与信封同口径（proto=tcp 全名，target=保留字）
     let (proto_full, target) = resolve_short_name(proto, target);
-    let SessionIo { reader, mut writer } =
+    let SessionIo { reader, writer } =
         open_transport_stream(node, addr, proto, &target, timeout).await?;
     // 出站会话登记 + 字节统计（PF v1.3 4.6.6 查询面）
     let peer = extract_peer_id(addr)
@@ -1363,61 +1383,16 @@ pub(crate) async fn transport_stream_pipe(
     let stats = Arc::new(SessionStats::default());
     let sid = register_outbound_session(node, &peer, &proto_full, stats.clone());
     let started = std::time::Instant::now();
-    let (mut local_r, mut local_w) = local.into_split();
+    let (local_r, local_w) = local.into_split();
 
-    // 上行：本地字节 → DATA 帧（payload ≤ 1 MiB，FR-SESS-02）
-    let up = async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match local_r.read(&mut buf).await {
-                Ok(0) | Err(_) => {
-                    if let Ok(f) = Frame::close("pipe upstream end") {
-                        let _ = writer.send(f).await;
-                    }
-                    break;
-                }
-                Ok(n) => {
-                    let Ok(f) = Frame::data(buf[..n].to_vec()) else { break };
-                    if writer.send(f).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    };
-    // 下行：DATA 帧 → 本地字节；CLOSE 即结束
-    let down = async {
-        let mut reader = reader;
-        while let Some(item) = reader.next().await {
-            match item {
-                Ok(frame) => match frame.kind {
-                    FrameKind::Data => {
-                        if local_w.write_all(&frame.payload).await.is_err() {
-                            break;
-                        }
-                    }
-                    FrameKind::Close => break,
-                    _ => {}
-                },
-                Err(_) => break,
-            }
-        }
-        let _ = local_w.shutdown().await;
-    };
-    tokio::join!(up, down);
-    node.unregister_session(sid);
-    let (tx, rx) = stats.snapshot();
-    node.add_bytes(tx, rx);
-    // 使用统计关闭记账（FR-STAT-01：消费端视角）
-    node.usage.record_close(
-        crate::node::ConnDirection::Outbound,
-        &peer,
-        &proto_full,
-        &target,
-        tx,
-        rx,
-        started.elapsed().as_secs(),
-    );
+    mirror_local_stream(
+        local_r,
+        local_w,
+        writer,
+        reader,
+    )
+    .await;
+    finalize_outbound_session(node, sid, &stats, started, &peer, &proto_full, &target);
     Ok(())
 }
 

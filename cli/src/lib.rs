@@ -107,6 +107,12 @@ pub enum Cmd {
     },
     /// 连接查询面（PF v1.3 4.6.6：读 serve 运行态快照，短 id/方向/relay/会话/授权）
     Peers,
+    /// L3 mesh 数据面（PF §9 tun 行实验特性，6.10 TunIp；feature = tun 门控）
+    #[cfg(feature = "tun")]
+    Tun {
+        #[command(subcommand)]
+        op: TunOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -338,6 +344,29 @@ pub enum RelayOp {
     },
 }
 
+/// tun 子命令（PF §9 命令树 tun 行实验特性；feature = tun 门控，6.10 TunIp 数据面）
+#[cfg(feature = "tun")]
+#[derive(Subcommand)]
+pub enum TunOp {
+    /// 建立 L3 mesh 数据面（实验）：TUN 设备 + WG 封载常驻，信号触发同步卸载
+    Up {
+        /// mesh 标识（本端虚拟 IP 由 stable_ip(mesh, peer_id) 稳定派生）
+        mesh: String,
+        /// mesh 规划网段（仅支持 10.66.0.0/24，TUN-003）
+        #[arg(long, default_value = "10.66.0.0/24")]
+        cidr: String,
+        /// 成员表 "peer_id=X25519公钥hex[,...]"（本端条目可省，TunMesh 自跳过）
+        #[arg(long)]
+        peers: String,
+        /// 本端 X25519 私钥（64 hex；roster 由调用方派生，密钥生命周期不归 CLI 管理）
+        #[arg(long)]
+        tun_key: String,
+        /// 本端身份密钥（幂等推导 PeerId；缺省 ~/.fabric/ed25519.key）
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+}
+
 /// gw 子命令（PF 9 章命令树 M3 行）：提供端（本机资源经网关暴露给授权对端）
 #[derive(Subcommand)]
 pub enum GwOp {
@@ -517,12 +546,60 @@ pub async fn run() -> Result<()> {
         }
         Cmd::Status { json, config } => status(json, config).await?,
         Cmd::Peers => peers_cmd().await?,
+        // L3 数据面（PF §9 tun 行实验特性）：feature = tun 门控（6.10 TunIp）
+        #[cfg(feature = "tun")]
+        Cmd::Tun {
+            op: TunOp::Up { mesh, cidr, peers, tun_key, key_file },
+        } => tun_up(&mesh, &cidr, &peers, &tun_key, key_file).await?,
     }
     Ok(())
 }
 
 fn load_config(path: &PathBuf) -> Result<FileConfig> {
     FileConfig::load(path).map_err(|e| anyhow::anyhow!("{e}")).with_context(|| format!("读取 {}", path.display()))
+}
+
+// ---------- tun up（PF §9 命令树 tun 行实验特性；6.10 TunIp L3 数据面，feature = tun） ----------
+
+/// 解析 64 hex 字符为 32 字节密钥（X25519 私钥/公钥共用）
+#[cfg(feature = "tun")]
+fn parse_hex32(s: &str, what: &str) -> Result<[u8; 32]> {
+    let hex = s.trim();
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("{what} 须为 64 位十六进制（32 字节 X25519 密钥）");
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(out)
+}
+
+/// tun up（PF §9 tun 行）：创建 TUN 设备 + WG 封载常驻，信号触发同步卸载（§8.4）。
+/// 本端身份复用 key_file（幂等 load_or_create，已存在不覆盖）；X25519 密钥与成员公钥
+/// 由调用方显式给出（密钥生命周期不归 CLI 管理）；本端虚拟 IP 由 stable_ip 派生；
+/// cidr 仅支持 10.66.0.0/24（TUN-003 校验在 TunMesh::new）。
+#[cfg(feature = "tun")]
+async fn tun_up(mesh: &str, cidr: &str, peers: &str, tun_key: &str, key_file: Option<PathBuf>) -> Result<()> {
+    use fabric_tun::device::{wait_termination, TunMesh};
+    let local_key = parse_hex32(tun_key, "--tun-key")?;
+    let path = key_file.unwrap_or_else(NodeConfig::default_key_file);
+    let local_peer_id = fabric::identity_init(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // 成员表解析："peer_id=X25519公钥hex[,...]"（空 --peers = 单端实验，无隧道对端）
+    let mut members = Vec::new();
+    for item in peers.split(',').filter(|s| !s.trim().is_empty()) {
+        let Some((pid, key)) = item.split_once('=') else {
+            bail!("--peers 条目 '{item}' 须为 peer_id=X25519公钥hex 形态");
+        };
+        members.push((pid.trim().to_string(), parse_hex32(key, "--peers 公钥")?));
+    }
+    let m = TunMesh::new(&local_key, &local_peer_id, mesh, cidr, &members)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("TUN 已建立：iface={} 本端 IP={}", m.iface(), m.local_ip());
+    println!("常驻中：Ctrl-C / SIGTERM 同步卸载退出");
+    wait_termination().await; // §8.4：ctrl_c / SIGTERM 任一返回
+    m.teardown(); // 同步幂等卸载（abort pump → 删路由 → 删状态文件），完成才退出
+    Ok(())
 }
 
 /// 解析 tokens.toml 路径（PF v1.3 4.6.3）：config [auth].tokens_file > ~/.fabric/tokens.toml
@@ -759,6 +836,33 @@ async fn allow(op: AllowOp) -> Result<()> {
     Ok(())
 }
 
+/// 客户端形态节点装配（tunnel open / print / 组动作四命令共用）：禁监听传输（FR-CONN-08：
+/// quic/tcp 端口归零）+ builtin Registry + 无 Gate。`config` 文件存在时读入（[[peer]] 持久
+/// 凭据一并生效），缺失回退默认配置（纯临时凭据形态）；`mdns_off` = 组动作单向下连口径
+/// （显式关发现）；`key_file` 显式覆盖身份。事件流由调用方按形态处置（丢弃或 spawn 消化）。
+fn client_node(
+    config: &PathBuf,
+    mdns_off: bool,
+    key_file: Option<PathBuf>,
+) -> Result<(Arc<FabricNode>, tokio::sync::mpsc::Receiver<NodeEvent>)> {
+    let mut cfg = if config.exists() {
+        load_config(config)?.to_node_config()
+    } else {
+        NodeConfig::default()
+    };
+    cfg.quic_port = 0;
+    cfg.tcp_port = 0;
+    if mdns_off {
+        cfg.mdns = false;
+    }
+    if let Some(k) = key_file {
+        cfg.key_file = Some(k);
+    }
+    let (node, events) = FabricNode::new(cfg, None, Registry::builtin())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok((node, events))
+}
+
 /// tunnel open（FR-CLI-01）：本地镜像端口 ↔ 加密子流。
 /// echo 联调形态（M1）；tcp/uds/serial 字节流镜像 + udp 数据报镜像（M2 传输类转换器）。
 // 参数与 tunnel open 命令树参数一一对应（9 个），保持直传形态，显式豁免参数数上限告警
@@ -796,20 +900,9 @@ async fn tunnel_open(
         }
         other => bail!("不支持的协议 {other}（echo/tcp/udp/uds/serial/socks/ssh）"),
     }
-    // [[peer]] 持久目标表接线（PF v1.3 4.6.4）：fabric.toml 存在则读入（凭据/身份/发现参数
-    // 一并生效），缺失时回退纯临时凭据形态；隧道客户端强制关闭监听传输（FR-CONN-08）
-    let mut cfg = if config.exists() {
-        load_config(config)?.to_node_config()
-    } else {
-        NodeConfig::default()
-    };
-    cfg.quic_port = 0;
-    cfg.tcp_port = 0;
-    if let Some(k) = key_file {
-        cfg.key_file = Some(k);
-    }
-    let (node, _events) = FabricNode::new(cfg, None, Registry::builtin())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // [[peer]] 持久目标表接线（PF v1.3 4.6.4）：client_node 读入 fabric.toml（凭据/身份/
+    // 发现参数一并生效），缺失时回退纯临时凭据形态；隧道客户端强制关闭监听传输（FR-CONN-08）
+    let (node, _events) = client_node(config, false, key_file)?;
     println!("本端 PeerId: {}", node.peer_id());
     let timeout = Duration::from_secs(timeout_secs);
     let via = via.to_string();
@@ -1094,15 +1187,8 @@ async fn print_connect(
     config: &PathBuf,
 ) -> Result<(Arc<FabricNode>, print_client::PrintClient)> {
     init_tracing();
-    let mut cfg = if config.exists() {
-        load_config(config)?.to_node_config()
-    } else {
-        NodeConfig::default()
-    };
-    cfg.quic_port = 0;
-    cfg.tcp_port = 0;
-    let (node, _events) = FabricNode::new(cfg, None, Registry::builtin())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // 客户端口径同 tunnel open：config 存在读入否则默认配置，禁监听传输（FR-CONN-08）
+    let (node, _events) = client_node(config, false, None)?;
     println!("本端 PeerId: {}", node.peer_id());
     match (&id, &token) {
         (Some(i), Some(t)) => {
@@ -1531,12 +1617,8 @@ struct MemberSession {
 async fn member_session(config: &PathBuf) -> Result<MemberSession> {
     let fc = load_config(config)?;
     let g = find_g_peer(&fc)?;
-    let mut cfg = fc.to_node_config();
-    cfg.quic_port = 0; // 客户端形态禁监听（组动作单向下连 G）
-    cfg.tcp_port = 0;
-    cfg.mdns = false;
-    let (node, mut events) = FabricNode::new(cfg, None, Registry::builtin())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // 客户端口径 + mdns 关（组动作单向下连 G）
+    let (node, mut events) = client_node(config, true, None)?;
     // 事件消化防通道堆积（连接事实由 wait_verified 承载，命令短命）
     tokio::spawn(async move { while events.recv().await.is_some() {} });
     node.add_credential(&g.id, &g.addr, &g.token, &g.name);
@@ -1588,13 +1670,9 @@ fn role_label(r: &GroupRole) -> &'static str {
 /// `group join`：凭组口令入组（AUTH 复用 4.6；AUTH 通过自动入组 4.7.3）；
 /// 成功后 G 登记 fabric.toml [[peer]]（覆盖同 id 条目，幂等）
 async fn group_join(g_addr: &str, token: &str, name: &str, config: &PathBuf) -> Result<()> {
-    let fc = load_config(config)?;
-    let mut cfg = fc.to_node_config();
-    cfg.quic_port = 0; // 客户端形态禁监听
-    cfg.tcp_port = 0;
-    cfg.mdns = false;
-    let (node, mut events) = FabricNode::new(cfg, None, Registry::builtin())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    load_config(config)?; // 配置存在性校验（client_node 内同样读取，组口径必须有 fabric.toml）
+    // 客户端口径 + mdns 关（同 member_session）
+    let (node, mut events) = client_node(config, true, None)?;
     tokio::spawn(async move { while events.recv().await.is_some() {} });
     let pid = peer_id_of_addr(g_addr)?;
     // 本端短 id（组 id）；pid 刚解析成功，short_id_of 不会失败

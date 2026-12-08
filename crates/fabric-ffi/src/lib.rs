@@ -10,6 +10,11 @@
 //! - 异步桥：全局 multi_thread Runtime，同步 FFI 一律 block_on
 //!   （禁止上层在自身 async 上下文调用——上层写泵走专用阻塞线程）
 
+// C ABI 导出函数按 fabric.h 契约直接写 out 指针参数（*mut）——clippy::not_unsafe_ptr_arg_deref
+// 为 deny 级会中断编译。FFI 固有形态豁免：指针有效性由调用方保证（C 侧传真实缓冲），
+// Rust 侧已统一"先查空后写入"（boundary 边界内 BAD_ARGS 前置校验）。
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 pub mod blockstream;
 pub mod cast;
 pub mod codec;

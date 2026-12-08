@@ -27,6 +27,8 @@ pub(crate) struct NodeEntry {
 }
 
 /// 句柄条目
+// SessionEntry 直存（~264B）：句柄表条目非热路径，Box 化反增堆分配（clippy::large_enum_variant 豁免）
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Entry {
     Node(NodeEntry),
     /// 转换器注册表（FabricNode::new 消费后移除条目；converter 注册走 registry_register）
@@ -110,9 +112,10 @@ impl HandleMap {
         self.inner.lock().expect("poisoned").remove(&h)
     }
 
-    /// 句柄表是否已空（shutdown 断言用：防句柄泄漏）
-    pub fn is_empty(&self) -> bool {
-        self.inner.lock().expect("poisoned").is_empty()
+    /// 测试专用：条目计数（泄漏断言用 before/after 相对比较）
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.inner.lock().expect("poisoned").len()
     }
 
     // ---------- 批次 1 数据面访问器 ----------
@@ -283,6 +286,10 @@ pub(crate) struct RawIoTaken {
 }
 
 pub(crate) static HANDLES: LazyLock<HandleMap> = LazyLock::new(HandleMap::new);
+
+/// 测试专用：句柄表串行锁（泄漏断言 before/after 必须独占窗口，防并行测试污染计数）
+#[cfg(test)]
+pub static TEST_GUARD: Mutex<()> = Mutex::new(());
 
 /// 统一轻句柄释放（decoder / resume_store / job / sink / slot / hub）。
 /// node / registry / session 有专用释放路径（ffi_node_shutdown / ffi_registry_free /

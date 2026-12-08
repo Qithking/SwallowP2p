@@ -56,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::converter::{Limits, SessionIo, SessionStats};
+use crate::converter::{Limits, SessionCtx, SessionIo, SessionStats};
 use crate::error::FabricError;
 use crate::frame::{Frame, FrameKind};
 
@@ -346,6 +346,41 @@ pub(crate) fn whitelist_error(seg: &'static str, resource: &str) -> FabricError 
     ))
 }
 
+/// TcpForward / SocksProxy 共用 open 主体（PF 6.2 / 6.13 同款行为）：
+/// 白名单核对（FD-3）→ 并发上限 → 连接上游 → 双向搬运 + abort 登记注销。
+/// `seg` = 错误段位前缀（"TP"/"SK"）；`connect_err` = 上游连接失败的 FabricError
+/// 构造（变体与文案差异由调用方承载）。参数为两转换器实例与 cfg 的直传映射，
+/// 显式豁免参数数上限告警（同 cli tunnel_open 口径）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn tcp_relay_open(
+    targets: &[String],
+    limits: &Limits,
+    active: &Arc<std::sync::atomic::AtomicUsize>,
+    aborts: &AbortMap,
+    ctx: &SessionCtx,
+    io: SessionIo,
+    seg: &'static str,
+    connect_err: impl FnOnce(String, std::io::Error) -> FabricError,
+) -> Result<(), FabricError> {
+    // 白名单核对（FD-3：实现内禁止发起任何白名单外的本机连接）
+    if !whitelist_allows(targets, &ctx.params) {
+        return Err(whitelist_error(seg, &ctx.params));
+    }
+    // 并发会话上限（seg-001）
+    let _guard = SessionGuard::acquire(active, limits.max_sessions, seg)?;
+
+    // Gate 已通过（调度器保证）——此刻才允许连接目标
+    let target = tokio::net::TcpStream::connect(&ctx.params)
+        .await
+        .map_err(|e| connect_err(ctx.params.clone(), e))?;
+    target.set_nodelay(true).ok();
+
+    let abort = abort_register(aborts, &ctx.session_id.to_string());
+    let r = pump_stream_to_io(io, target, limits, &ctx.stats, abort, ctx.on_violation.clone()).await;
+    abort_unregister(aborts, &ctx.session_id.to_string());
+    r
+}
+
 /// RPM/消息速率滑窗限速（governor 滑窗口径：窗口内事件计数，超限等待至最早事件滑出）。
 /// HttpGw（请求速率）与 MqttGw（PUBLISH 速率）共用；承载方用 tokio Mutex（std Guard 跨 await 非法）。
 pub(crate) struct RateWindow {
@@ -472,7 +507,7 @@ mod tests {
         }
 
         // 1) 正常：declared=11（"hello "+​"world"），两帧 DATA（末帧带 EOM）累计 11 字节
-        let (mut a, b) = tokio::io::duplex(256);
+        let (a, b) = tokio::io::duplex(256);
         send_frames(
             b,
             vec![
@@ -487,7 +522,7 @@ mod tests {
         assert_eq!(body, b"hello world", "两帧 DATA 应累计为完整 body");
 
         // 2) 提前 EOM（declared=12 只发 3 字节即 EOM）→ NET-003
-        let (mut a, b) = tokio::io::duplex(256);
+        let (a, b) = tokio::io::duplex(256);
         send_frames(b, vec![Frame::new(FrameKind::Data, FLAG_EOM, b"abc".to_vec()).unwrap()]).await;
         let io = crate::converter::SessionIo::new(Box::new(a));
         let mut reader = io.reader;
@@ -495,7 +530,7 @@ mod tests {
         assert!(err.to_string().contains("NET-003"), "提前 EOM 应计违规: {err}");
 
         // 3) 超声明（declared=4 发 6 字节）→ NET-003
-        let (mut a, b) = tokio::io::duplex(256);
+        let (a, b) = tokio::io::duplex(256);
         send_frames(b, vec![Frame::new(FrameKind::Data, 0, b"123456".to_vec()).unwrap()]).await;
         let io = crate::converter::SessionIo::new(Box::new(a));
         let mut reader = io.reader;
@@ -503,7 +538,7 @@ mod tests {
         assert!(err.to_string().contains("NET-003"), "超声明应计违规: {err}");
 
         // 4) 超上限钳制：declared=14、max=4 → 返回前 4 字节（其余丢弃但同步收完，不违规）
-        let (mut a, b) = tokio::io::duplex(256);
+        let (a, b) = tokio::io::duplex(256);
         send_frames(
             b,
             vec![

@@ -21,8 +21,8 @@ use crate::error::{
 use crate::handle::{Entry, NodeEntry, HANDLES};
 use crate::runtime;
 use crate::util::{
-    json_out, json_out_res, read_json, read_str, timeout_or_default, u64_out, with_node, with_node_r,
-    write_cstr, UdPtr,
+    json_out, json_out_res, read_json, read_str, spawn_cbs_pump, timeout_or_default, u64_out,
+    with_node, with_node_r, write_cstr, UdPtr,
 };
 
 // ---------- 节点句柄辅助 ----------
@@ -46,29 +46,21 @@ unsafe impl Sync for NodeCbs {}
 
 /// 事件泵常驻任务：NodeEvent 逐条序列化推回调；停机通知（Notify）与通道关闭双路退出
 fn spawn_event_pump(
-    mut rx: tokio::sync::mpsc::Receiver<NodeEvent>,
+    rx: tokio::sync::mpsc::Receiver<NodeEvent>,
     cbs: NodeCbs,
     ud: UdPtr,
     stop: Arc<tokio::sync::Notify>,
 ) -> tokio::task::JoinHandle<()> {
-    runtime().spawn(async move {
-        loop {
-            let ev = tokio::select! {
-                e = rx.recv() => match e {
-                    Some(e) => e,
-                    None => break, // 节点事件循环退出（tx 全部 drop）
-                },
-                _ = stop.notified() => break, // ffi_node_shutdown 主动停机
-            };
-            let Ok(json) = serde_json::to_string(&ev) else { continue };
-            let Ok(cjson) = CString::new(json) else { continue };
-            if let Some(f) = cbs.event_fn {
-                // 单条回调 panic 已拦截，不阻断泵（违规事件不丢账）
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                    f(ud.ptr(), cjson.as_ptr())
-                }));
-            }
+    spawn_cbs_pump(rx, stop, move |ev| {
+        let Ok(json) = serde_json::to_string(&ev) else { return true };
+        let Ok(cjson) = CString::new(json) else { return true };
+        if let Some(f) = cbs.event_fn {
+            // 单条回调 panic 已拦截，不阻断泵（违规事件不丢账）
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                f(ud.ptr(), cjson.as_ptr())
+            }));
         }
+        true
     })
 }
 
@@ -95,6 +87,10 @@ pub extern "C" fn ffi_node_new(
     out: *mut u64,
 ) -> i32 {
     boundary(|| {
+        // 先查后插：out=NULL 提前拒绝，防止节点+事件泵先入句柄表整组泄漏
+        if out.is_null() {
+            return FFI_ERR_BAD_ARGS;
+        }
         let cfg = if cfg_json.is_null() {
             NodeConfig::default()
         } else {
@@ -119,9 +115,6 @@ pub extern "C" fn ffi_node_new(
         let stop = Arc::new(tokio::sync::Notify::new());
         let pump = spawn_event_pump(rx, cbs, UdPtr(ud), stop.clone());
         let h = HANDLES.insert(Entry::Node(NodeEntry { node, stop, pump: std::sync::Mutex::new(Some(pump)) }));
-        if out.is_null() {
-            return FFI_ERR_BAD_ARGS;
-        }
         unsafe { *out = h };
         FFI_OK
     })
@@ -139,7 +132,8 @@ pub extern "C" fn ffi_node_shutdown(h: u64) -> i32 {
         let r = runtime().block_on(entry.node.shutdown());
         let pump = entry.pump.lock().expect("poisoned").take();
         if let Some(p) = pump {
-            runtime().block_on(p);
+            // JoinHandle await 返回 Result：泵 panic 时不向上传播（事件回调已逐条 catch_unwind）
+            let _ = runtime().block_on(p);
         }
         match r {
             Ok(()) => FFI_OK,
@@ -262,7 +256,7 @@ pub extern "C" fn ffi_token_fixed_set(h: u64, in_json: *const c_char, out: *mut 
     boundary(|| {
         let a = match read_json::<InTokenFixed>(in_json) { Ok(v) => v, Err(c) => return c };
         match with_node(h, |n| n.token_fixed_set(&a.name, &a.plaintext)) {
-            Ok(r) => json_out_res(r.map_err(|e| e), out, cap),
+            Ok(r) => json_out_res(r, out, cap),
             Err(c) => c,
         }
     })
@@ -274,7 +268,7 @@ pub extern "C" fn ffi_token_revoke(h: u64, in_json: *const c_char, out: *mut c_c
     boundary(|| {
         let a = match read_json::<InId>(in_json) { Ok(v) => v, Err(c) => return c };
         match with_node(h, |n| n.token_revoke(&a.id)) {
-            Ok(r) => json_out_res(r.map_err(|e| e), out, cap),
+            Ok(r) => json_out_res(r, out, cap),
             Err(c) => c,
         }
     })
@@ -678,3 +672,24 @@ pub extern "C" fn ffi_group_leave(h: u64, addr: *const c_char, timeout_ms: u64, 
 
 /// 超时文案（与 FFI_ERR_TIMEOUT 配套）
 const FFI_ERR_TIMEOUT_MSG: &str = "基座异步动作超时";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归（FFI-LEAK-01）：out=NULL 必须先拒——节点与事件泵不得先入句柄表。
+    /// 修复前：先 insert 再查 out → 调用方拿不到句柄，节点+泵整组泄漏。
+    #[test]
+    fn node_new_null_out_rejects_without_leak() {
+        let _g = crate::handle::TEST_GUARD.lock().expect("poisoned");
+        // 端口 0 = 双传输关闭（无监听副作用）；key 落 /tmp 随进程唯一
+        let key = std::env::temp_dir().join(format!("fabric-ffi-leak-{}.key", std::process::id()));
+        let cfg = serde_json::json!({"quic_port": 0, "tcp_port": 0, "key_file": key.to_string_lossy()});
+        let cfg_json = CString::new(cfg.to_string()).unwrap();
+        let before = HANDLES.len();
+        let rc = ffi_node_new(cfg_json.as_ptr(), 0, NodeCbs { event_fn: None }, std::ptr::null_mut(), std::ptr::null_mut());
+        let _ = std::fs::remove_file(&key);
+        assert_eq!(rc, FFI_ERR_BAD_ARGS, "out=NULL 返回码必须是 BAD_ARGS");
+        assert_eq!(HANDLES.len(), before, "out=NULL 不得留下句柄条目（节点+泵泄漏）");
+    }
+}

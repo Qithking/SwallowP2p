@@ -100,9 +100,10 @@ impl Converter for FfiConverterBridge {
     }
 
     fn abort(&self, session_id: &str) {
-        // Gate 撤回强制关：走停机通道（泵/open 退出后 close_fn 收尾）
+        // Gate 撤回强制关：关闭停机通道，open 的 recv 等全部 sender drop 后退出收尾
+        // （原 `let _ = send(())` 的 future 从未 await、消息从未入队，靠 drop 语义不变）
         if let Some(tx) = self.aborts.lock().expect("poisoned").remove(session_id) {
-            let _ = tx.send(());
+            drop(tx);
         }
     }
 }

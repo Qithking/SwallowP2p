@@ -386,9 +386,9 @@ async fn pump_in(
     }
 }
 
-/// 信号卸载等待：ctrl_c 与 unix SIGTERM 任一触发即返回（§8.4）
+/// 信号卸载等待：ctrl_c 与 unix SIGTERM 任一触发即返回（§8.4；CLI 等内嵌调用方共用）
 #[cfg(unix)]
-async fn wait_termination() {
+pub async fn wait_termination() {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(mut term) => {
             tokio::select! {
@@ -404,9 +404,9 @@ async fn wait_termination() {
     }
 }
 
-/// 信号卸载等待：非 unix 平台仅 ctrl_c（§8.4）
+/// 信号卸载等待：非 unix 平台仅 ctrl_c（§8.4；CLI 等内嵌调用方共用）
 #[cfg(not(unix))]
-async fn wait_termination() {
+pub async fn wait_termination() {
     let _ = tokio::signal::ctrl_c().await;
 }
 

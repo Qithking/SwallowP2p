@@ -18,8 +18,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::{boundary_r, fabric_err, set_last_error, FFI_ERR_BAD_ARGS, FFI_ERR_BAD_HANDLE, FFI_OK};
 use crate::handle::{Entry, HANDLES};
-use crate::runtime;
-use crate::util::{read_bytes, read_str, UdPtr};
+use crate::util::{read_bytes, read_str, spawn_cbs_pump, UdPtr};
 
 /// hub 条目：hub 本体 + 回调泵集合（ffi_handle_free 统一停）
 pub(crate) struct CastHubEntry {
@@ -91,10 +90,9 @@ pub extern "C" fn ffi_registry_register_cast(registry: u64, hub: u64) -> i32 {
     boundary_r(|| {
         let Some(hub) = HANDLES.cast_hub(hub) else { return Err(FFI_ERR_BAD_HANDLE) };
         let cast = Arc::new(StreamCast::with_hub(CastConfig::default(), hub));
-        Ok(HANDLES
-            .registry_register(registry, cast)
-            .map(|()| FFI_OK)
-            .unwrap_or(FFI_ERR_BAD_HANDLE))
+        // 注册结果原样传播：重名等业务错 = 正数段（fabric.h 契约），不得吞成 BAD_HANDLE
+        HANDLES.registry_register(registry, cast)?;
+        Ok(FFI_OK)
     })
 }
 
@@ -116,52 +114,36 @@ pub extern "C" fn ffi_cast_provide(
             return Err(FFI_ERR_BAD_ARGS);
         }
         let Some(hub_arc) = HANDLES.cast_hub(hub) else { return Err(FFI_ERR_BAD_HANDLE) };
-        let (sink, mut fb_rx, mut ev_rx) = match hub_arc.provide(&channel) {
+        let (sink, fb_rx, ev_rx) = match hub_arc.provide(&channel) {
             Ok(v) => v,
             Err(e) => return Err(fabric_err(e)),
         };
         let ud = UdPtr(ud);
         // 反馈泵：观众 Feedback 逐条推 feedback_fn（FR-CAST-03）
         let fb_stop = Arc::new(Notify::new());
-        let fb_join: JoinHandle<()> = runtime().spawn({
-            let stop = fb_stop.clone();
-            async move {
-                loop {
-                    let fb = tokio::select! {
-                        _ = stop.notified() => break,
-                        fb = fb_rx.recv() => match fb { Some(f) => f, None => break },
-                    };
-                    if let Some(f) = cbs.feedback_fn {
-                        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-                            f(ud.ptr(), fb.rtt_ms, fb.loss_ppm, fb.jitter_ms, fb.buf_ms)
-                        }));
-                    }
-                }
+        let fb_join: JoinHandle<()> = spawn_cbs_pump(fb_rx, fb_stop.clone(), move |fb| {
+            if let Some(f) = cbs.feedback_fn {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+                    f(ud.ptr(), fb.rtt_ms, fb.loss_ppm, fb.jitter_ms, fb.buf_ms)
+                }));
             }
+            true
         });
         // 观众事件泵：接入 / 离开（PF v1.6 8.7.3 共享提示）
         let ev_stop = Arc::new(Notify::new());
-        let ev_join: JoinHandle<()> = runtime().spawn({
-            let stop = ev_stop.clone();
-            async move {
-                loop {
-                    let ev = tokio::select! {
-                        _ = stop.notified() => break,
-                        ev = ev_rx.recv() => match ev { Some(e) => e, None => break },
-                    };
-                    let (joined, peer_s) = match ev {
-                        ProviderEvent::ViewerJoined { peer } => (1, peer.to_string()),
-                        ProviderEvent::ViewerLeft { peer } => (0, peer.to_string()),
-                    };
-                    if let Some(f) = cbs.viewer_fn {
-                        if let Ok(c) = CString::new(peer_s) {
-                            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-                                f(ud.ptr(), joined, c.as_ptr())
-                            }));
-                        }
-                    }
+        let ev_join: JoinHandle<()> = spawn_cbs_pump(ev_rx, ev_stop.clone(), move |ev| {
+            let (joined, peer_s) = match ev {
+                ProviderEvent::ViewerJoined { peer } => (1, peer.to_string()),
+                ProviderEvent::ViewerLeft { peer } => (0, peer.to_string()),
+            };
+            if let Some(f) = cbs.viewer_fn {
+                if let Ok(c) = CString::new(peer_s) {
+                    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+                        f(ud.ptr(), joined, c.as_ptr())
+                    }));
                 }
             }
+            true
         });
         HANDLES.cast_hub_push_pump(hub, CastPump { stop: fb_stop, join: fb_join });
         HANDLES.cast_hub_push_pump(hub, CastPump { stop: ev_stop, join: ev_join });
@@ -211,54 +193,50 @@ pub extern "C" fn ffi_cast_watch(
             return Err(FFI_ERR_BAD_ARGS);
         }
         let Some(hub_arc) = HANDLES.cast_hub(hub) else { return Err(FFI_ERR_BAD_HANDLE) };
-        let (mut ev_rx, slot) = hub_arc.watch(&channel);
-        let slot_h = HANDLES.insert(Entry::CastSlot(slot));
+        let (ev_rx, slot) = hub_arc.watch(&channel);
         let ud = UdPtr(ud);
         let stop = Arc::new(Notify::new());
-        let join: JoinHandle<()> = runtime().spawn({
-            let stop = stop.clone();
-            async move {
-                loop {
-                    let ev = tokio::select! {
-                        _ = stop.notified() => break,
-                        ev = ev_rx.recv() => match ev { Some(e) => e, None => break },
-                    };
-                    match ev {
-                        CastEvent::Frame { stream, seq, ts_ms, payload } => {
-                            if let Some(f) = cbs.frame_fn {
-                                let (p, n) = (payload.as_ptr(), payload.len());
-                                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-                                    f(ud.ptr(), stream, seq, ts_ms, p, n as u32)
-                                }));
-                            }
-                        }
-                        CastEvent::Tier(t) => {
-                            if let Some(f) = cbs.tier_fn {
-                                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-                                    f(ud.ptr(), t)
-                                }));
-                            }
-                        }
-                        CastEvent::StatsAck { .. } => {
-                            // PF v2.0 8.7.3 stats ack：通用观看泵不上抛——观看端 RTT
-                            // 统计归上层绑定包观看会话（watch_in_data 回显换算口径，
-                            // fps/码率上层 Dart 统计零基座）；此泵为通用 dlopen 消费面
-                        }
-                        CastEvent::Closed => {
-                            if let Some(f) = cbs.closed_fn {
-                                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-                                    f(ud.ptr())
-                                }));
-                            }
-                            break;
-                        }
+        let join: JoinHandle<()> = spawn_cbs_pump(ev_rx, stop.clone(), move |ev| {
+            match ev {
+                CastEvent::Frame { stream, seq, ts_ms, payload } => {
+                    if let Some(f) = cbs.frame_fn {
+                        let (p, n) = (payload.as_ptr(), payload.len());
+                        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+                            f(ud.ptr(), stream, seq, ts_ms, p, n as u32)
+                        }));
                     }
                 }
+                CastEvent::Tier(t) => {
+                    if let Some(f) = cbs.tier_fn {
+                        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+                            f(ud.ptr(), t)
+                        }));
+                    }
+                }
+                CastEvent::StatsAck { .. } => {
+                    // PF v2.0 8.7.3 stats ack：通用观看泵不上抛——观看端 RTT
+                    // 统计归上层绑定包观看会话（watch_in_data 回显换算口径，
+                    // fps/码率上层 Dart 统计零基座）；此泵为通用 dlopen 消费面
+                }
+                CastEvent::Closed => {
+                    if let Some(f) = cbs.closed_fn {
+                        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+                            f(ud.ptr())
+                        }));
+                    }
+                    return false; // 频道关闭退出泵
+                }
             }
+            true
         });
+        // 先注册泵后插句柄（先查后插）：泵注册失败路径不留下孤儿 slot 条目
+        let stop2 = stop.clone();
         if !HANDLES.cast_hub_push_pump(hub, CastPump { stop, join }) {
-            return Err(FFI_ERR_BAD_HANDLE); // 泵注册失败（hub 释放竞态），泵随条目自停
+            // 泵未入集合不会被 hub 释放时统一停：显式通知退出，防孤儿任务
+            stop2.notify_one();
+            return Err(FFI_ERR_BAD_HANDLE); // hub 释放竞态
         }
+        let slot_h = HANDLES.insert(Entry::CastSlot(slot));
         unsafe { *out_slot = slot_h };
         Ok(FFI_OK)
     })
@@ -311,4 +289,28 @@ pub extern "C" fn ffi_cast_parse_header(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handle::ffi_handle_free;
+    use crate::node::{ffi_registry_free, ffi_registry_new};
+
+    /// 回归（FFI-ERR-01）：重名注册必须返回正数段业务码（RegistryDuplicate 映射），
+    /// 不得吞成 FFI_ERR_BAD_HANDLE（fabric.h 契约：注册表重名 = 正数段）。
+    #[test]
+    fn register_cast_duplicate_returns_fabric_code() {
+        let _g = crate::handle::TEST_GUARD.lock().expect("poisoned");
+        let (mut reg, mut hub) = (0u64, 0u64);
+        assert_eq!(ffi_registry_new(0, &mut reg), FFI_OK);
+        assert_eq!(ffi_cast_hub_new(&mut hub), FFI_OK);
+        // 首次注册成功
+        assert_eq!(ffi_registry_register_cast(reg, hub), FFI_OK);
+        // 重名注册 → 正数段（而非 BAD_HANDLE）
+        let rc = ffi_registry_register_cast(reg, hub);
+        assert!(rc > 0, "重名注册应返回正数段 FabricError 码，实际 {rc}");
+        assert_eq!(ffi_handle_free(hub), FFI_OK);
+        assert_eq!(ffi_registry_free(reg), FFI_OK);
+    }
 }

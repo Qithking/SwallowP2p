@@ -216,23 +216,32 @@ fn block_len(seq: u32, total_len: u64) -> usize {
     (total_len.saturating_sub(start).min(BLOCK_SIZE as u64)) as usize
 }
 
+/// 中止信号挂起 future（None = 永不就绪）：next_frame 与 send_file 两处 select! 共用
+async fn abort_or_pending(abort: &Option<Arc<Notify>>) {
+    match abort {
+        Some(a) => a.notified().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// select! reader.next() 分支的 item 展开：Some(Ok(f)) → f；Some(Err(e)) → 传输错误；
+/// None → 对端关闭（调用点以 `?` / return 从外层 async fn 提前返回）
+fn expect_frame(item: Option<Result<Frame, crate::frame::FrameError>>) -> Result<Frame, FabricError> {
+    match item {
+        Some(Ok(f)) => Ok(f),
+        Some(Err(e)) => Err(e.into()),
+        None => Err(FabricError::Handshake("块流对端已关闭".into())),
+    }
+}
+
 /// 读下一帧（带可选中止信号）
 async fn next_frame<S>(reader: &mut S, abort: &Option<Arc<Notify>>) -> Result<Frame, FabricError>
 where
     S: futures::Stream<Item = Result<Frame, crate::frame::FrameError>> + Unpin,
 {
     tokio::select! {
-        _ = async {
-            match abort {
-                Some(a) => a.notified().await,
-                None => std::future::pending::<()>().await,
-            }
-        } => Err(FabricError::Handshake("块流会话被中止".into())),
-        item = reader.next() => match item {
-            Some(Ok(f)) => Ok(f),
-            Some(Err(e)) => Err(e.into()),
-            None => Err(FabricError::Handshake("块流对端已关闭".into())),
-        },
+        _ = abort_or_pending(abort) => Err(FabricError::Handshake("块流会话被中止".into())),
+        item = reader.next() => expect_frame(item),
     }
 }
 
@@ -263,18 +272,9 @@ where
     let mut buf = vec![0u8; BLOCK_SIZE];
     let mut acked: u32 = loop {
         tokio::select! {
-            _ = async {
-                match &abort {
-                    Some(a) => a.notified().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => return Ok(()),
+            _ = abort_or_pending(&abort) => return Ok(()),
             item = reader.next() => {
-                let frame = match item {
-                    Some(Ok(f)) => f,
-                    Some(Err(e)) => return Err(e.into()),
-                    None => return Err(FabricError::Handshake("块流对端已关闭".into())),
-                };
+                let frame = expect_frame(item)?;
                 match frame.kind {
                     FrameKind::Ack => {
                         let w = decode_ack(&frame)?;
@@ -308,18 +308,9 @@ where
 
     loop {
         tokio::select! {
-            _ = async {
-                match &abort {
-                    Some(a) => a.notified().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => return Ok(()),
+            _ = abort_or_pending(&abort) => return Ok(()),
             item = reader.next() => {
-                let frame = match item {
-                    Some(Ok(f)) => f,
-                    Some(Err(e)) => return Err(e.into()),
-                    None => return Err(FabricError::Handshake("块流对端已关闭".into())),
-                };
+                let frame = expect_frame(item)?;
                 match frame.kind {
                     FrameKind::Ack => {
                         let w = decode_ack(&frame)?;

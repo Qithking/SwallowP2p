@@ -130,6 +130,10 @@ pub extern "C" fn ffi_blockstream_send(
     out_job: *mut u64,
 ) -> i32 {
     boundary_r(|| {
+        // 先查后插：out_job=NULL 提前拒绝，防止任务/管道先入句柄表泄漏
+        if out_job.is_null() {
+            return Err(FFI_ERR_BAD_ARGS);
+        }
         let addr = read_str(addr)?;
         let proto = read_str(proto)?;
         let target = read_str(target)?;
@@ -160,9 +164,6 @@ pub extern "C" fn ffi_blockstream_send(
             pstop: pstop.clone(),
         })));
         spawn_progress(stats, true, progress_fn, UdPtr(ud), pstop);
-        if out_job.is_null() {
-            return Err(FFI_ERR_BAD_ARGS);
-        }
         unsafe { *out_job = job };
         Ok(FFI_OK)
     })
@@ -219,6 +220,10 @@ pub extern "C" fn ffi_blockstream_recv(
     out_job: *mut u64,
 ) -> i32 {
     boundary_r(|| {
+        // 先查后插：out_job=NULL 提前拒绝，防止任务/管道先入句柄表泄漏
+        if out_job.is_null() {
+            return Err(FFI_ERR_BAD_ARGS);
+        }
         let addr = read_str(addr)?;
         let proto = read_str(proto)?;
         let target = read_str(target)?;
@@ -261,9 +266,6 @@ pub extern "C" fn ffi_blockstream_recv(
             pstop: pstop.clone(),
         })));
         spawn_progress(stats, false, progress_fn, UdPtr(ud), pstop);
-        if out_job.is_null() {
-            return Err(FFI_ERR_BAD_ARGS);
-        }
         unsafe { *out_job = job };
         Ok(FFI_OK)
     })
@@ -280,6 +282,10 @@ pub extern "C" fn ffi_blockstream_recv_file(
     out_job: *mut u64,
 ) -> i32 {
     boundary_r(|| {
+        // 先查后插：out_job=NULL 提前拒绝（否则会话先被消费 + 任务入表泄漏）
+        if out_job.is_null() {
+            return Err(FFI_ERR_BAD_ARGS);
+        }
         let Some(entry) = HANDLES.take_raw_io_session(session) else {
             set_last_error("句柄悬垂或会话为泵模式（reader 已被读泵消费）");
             return Err(FFI_ERR_BAD_HANDLE);
@@ -306,8 +312,10 @@ pub extern "C" fn ffi_blockstream_recv_file(
             if let Ok((b, _)) = &r {
                 *info2.lock().expect("poisoned") = Some(b.clone());
             }
-            // io 已耗尽：通知 converter open 收尾（close_fn + 句柄清理）
-            let _ = close_tx.send(());
+            // io 已耗尽：关闭停机通道通知 converter open 收尾（close_fn + 句柄清理）。
+            // recv 端等全部 sender drop 后退出——原 `let _ = send(())` 的 future 从未
+            // await、消息从未入队，实际退出机制一直是通道关闭，显式 drop 语义等价
+            drop(close_tx);
             r.map(|(_, _)| ())
         });
         let job = HANDLES.insert(Entry::BlockRecv(Arc::new(BlockRecvEntry {
@@ -318,9 +326,6 @@ pub extern "C" fn ffi_blockstream_recv_file(
             pstop: pstop.clone(),
         })));
         spawn_progress(stats, false, progress_fn, UdPtr(ud), pstop);
-        if out_job.is_null() {
-            return Err(FFI_ERR_BAD_ARGS);
-        }
         unsafe { *out_job = job };
         Ok(FFI_OK)
     })
@@ -390,7 +395,9 @@ pub extern "C" fn ffi_blockstream_job_wait(job: u64, timeout_ms: u64) -> i32 {
             Some(join) => runtime().block_on(async { tokio::time::timeout(t, join).await }),
         };
         // 停进度泵（notify_one permit 存储语义：泵 tick 处理中的通知不丢失，必达停机）
-        HANDLES.job_pstop(job).map(|p| p.notify_one());
+        if let Some(p) = HANDLES.job_pstop(job) {
+            p.notify_one();
+        }
         Ok(match r {
             Err(_) => {
                 set_last_error("任务等待超时（任务仍在后台运行，可 abort）");
@@ -420,4 +427,57 @@ struct InSendBegin {
     job_id: String,
     path: String,
     total_len: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// 合法 BEGIN 入参（悬垂句柄路径会先解析它）
+    fn begin_json() -> CString {
+        CString::new(r#"{"job_id":"j","path":"p","total_len":0}"#).unwrap()
+    }
+
+    fn s(v: &str) -> CString {
+        CString::new(v).unwrap()
+    }
+
+    const DANGLING: u64 = 9_999_999_999; // 悬垂句柄（NEXT_ID 单调递增，测试进程不可达）
+
+    /// 泄漏断言独占句柄表窗口（并行测试共享全局表，计数会互相污染）
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::handle::TEST_GUARD.lock().expect("poisoned")
+    }
+
+    /// 回归（FFI-LEAK-02）：out_job=NULL 必须先拒——任务/管道/进度泵不得先入句柄表。
+    /// 悬垂句柄路径同时锁定错误码契约：BAD_ARGS（入参空指针）优先于 BAD_HANDLE。
+    #[test]
+    fn send_null_out_rejects_without_leak() {
+        let _g = lock();
+        let (addr, proto, target, begin) = (s("a"), s("tcp"), s("t"), begin_json());
+        let before = HANDLES.len();
+        let rc = ffi_blockstream_send(DANGLING, addr.as_ptr(), proto.as_ptr(), target.as_ptr(), 1, begin.as_ptr(), None, std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(rc, FFI_ERR_BAD_ARGS, "out_job=NULL 返回码必须是 BAD_ARGS");
+        assert_eq!(HANDLES.len(), before, "out_job=NULL 不得留下句柄条目");
+    }
+
+    #[test]
+    fn recv_null_out_rejects_without_leak() {
+        let _g = lock();
+        let (addr, proto, target) = (s("a"), s("tcp"), s("t"));
+        let before = HANDLES.len();
+        let rc = ffi_blockstream_recv(DANGLING, addr.as_ptr(), proto.as_ptr(), target.as_ptr(), 1, 0, None, std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(rc, FFI_ERR_BAD_ARGS, "out_job=NULL 返回码必须是 BAD_ARGS");
+        assert_eq!(HANDLES.len(), before, "out_job=NULL 不得留下句柄条目");
+    }
+
+    #[test]
+    fn recv_file_null_out_rejects_without_leak() {
+        let _g = lock();
+        let before = HANDLES.len();
+        let rc = ffi_blockstream_recv_file(DANGLING, 0, None, std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(rc, FFI_ERR_BAD_ARGS, "out_job=NULL 返回码必须是 BAD_ARGS");
+        assert_eq!(HANDLES.len(), before, "out_job=NULL 不得留下句柄条目");
+    }
 }

@@ -718,31 +718,46 @@ impl AuthState {
         }
     }
 
+    /// allow 落盘（锁外执行）：序列化快照 + 写文件都不持 allow_view 写锁，
+    /// 磁盘 IO 不阻塞 Gate admit 读路径。失败告警不阻断（运行态已生效）。
+    fn persist_allow(&self, snapshot: &[AllowEntry], ctx: &str) {
+        let Some(p) = &self.allow_path else { return };
+        let raw = match AllowFileGate::to_toml(snapshot) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(ctx, err = %e, "allow.toml 序列化失败，沿用内存新表");
+                return;
+            }
+        };
+        if let Err(e) = std::fs::write(p, raw) {
+            tracing::warn!(ctx, err = %e, "allow.toml 落盘失败，沿用内存新表");
+        }
+    }
+
     /// 验证通过自动登记（peer=X proto=* target=*；已有该 peer 条目不重复）
     pub fn register_allow(&self, peer: &str) {
-        let mut view = self.allow_view.write().expect("poisoned");
-        if view.entries().iter().any(|e| e.peer == peer) {
-            return;
-        }
-        view.add(AllowEntry::new(peer, "*"));
-        if let Some(p) = &self.allow_path {
-            if let Err(e) = view.save(p) {
-                tracing::warn!(peer, err = %e, "allow.toml 自动登记落盘失败");
+        // 锁内只改内存并取快照，落盘放锁外（persist_allow）
+        let snapshot = {
+            let mut view = self.allow_view.write().expect("poisoned");
+            if view.entries().iter().any(|e| e.peer == peer) {
+                return;
             }
-        }
+            view.add(AllowEntry::new(peer, "*"));
+            view.entries().to_vec()
+        };
+        self.persist_allow(&snapshot, "自动登记");
     }
 
     /// 撤销对端 allow 条目（过期连带撤销）；replace_entries 同步清理该端首用记录（保留其余墙钟）
     pub fn revoke_allow(&self, peer: &str) {
-        let mut view = self.allow_view.write().expect("poisoned");
-        let kept: Vec<AllowEntry> =
-            view.entries().iter().filter(|e| e.peer != peer).cloned().collect();
-        view.replace_entries(kept);
-        if let Some(p) = &self.allow_path {
-            if let Err(e) = view.save(p) {
-                tracing::warn!(peer, err = %e, "allow.toml 撤销落盘失败");
-            }
-        }
+        let snapshot = {
+            let mut view = self.allow_view.write().expect("poisoned");
+            let kept: Vec<AllowEntry> =
+                view.entries().iter().filter(|e| e.peer != peer).cloned().collect();
+            view.replace_entries(kept);
+            view.entries().to_vec()
+        };
+        self.persist_allow(&snapshot, "撤销");
     }
 
     /// 设备页绑定面登记（批次④）：peer×proto×target + 双 TTL（秒；0 = 不过期不设置）。
@@ -755,16 +770,23 @@ impl AuthState {
         usage_ttl_secs: u64,
         share_ttl_secs: u64,
     ) -> Result<(), FabricError> {
-        let mut view = self.allow_view.write().expect("poisoned");
-        view.add(
-            AllowEntry::new(peer, proto)
-                .with_target(target)
-                .with_usage_ttl(usage_ttl_secs)
-                .with_share_ttl(share_ttl_secs),
-        );
-        let p = self.allow_path.as_ref();
-        match p {
-            Some(p) => view.save(p),
+        // 锁内只改内存并取快照，落盘（含错误传播）放锁外
+        let snapshot = {
+            let mut view = self.allow_view.write().expect("poisoned");
+            view.add(
+                AllowEntry::new(peer, proto)
+                    .with_target(target)
+                    .with_usage_ttl(usage_ttl_secs)
+                    .with_share_ttl(share_ttl_secs),
+            );
+            view.entries().to_vec()
+        };
+        match &self.allow_path {
+            Some(p) => {
+                let raw = AllowFileGate::to_toml(&snapshot)?;
+                std::fs::write(p, raw)?;
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -773,25 +795,24 @@ impl AuthState {
     /// 返回移除条目数（0 = 无匹配，绑定层转错误提示）；replace_entries 同步清理被移除
     /// 条目的 usage 首用记录；落盘失败沿用 revoke_allow 口径（运行态已下线，告警不阻断）。
     pub fn allow_revoke(&self, peer: &str, proto: &str, target: &str) -> usize {
-        let mut view = self.allow_view.write().expect("poisoned");
-        let kept: Vec<AllowEntry> = view
-            .entries()
-            .iter()
-            .filter(|e| {
-                !((peer == "*" || e.peer == peer) && e.proto == proto && e.target == target)
-            })
-            .cloned()
-            .collect();
-        let removed = view.entries().len() - kept.len();
-        if removed == 0 {
-            return 0;
-        }
-        view.replace_entries(kept);
-        if let Some(p) = &self.allow_path {
-            if let Err(e) = view.save(p) {
-                tracing::warn!(peer, err = %e, "allow.toml 回收落盘失败");
+        let (removed, snapshot) = {
+            let mut view = self.allow_view.write().expect("poisoned");
+            let kept: Vec<AllowEntry> = view
+                .entries()
+                .iter()
+                .filter(|e| {
+                    !((peer == "*" || e.peer == peer) && e.proto == proto && e.target == target)
+                })
+                .cloned()
+                .collect();
+            let removed = view.entries().len() - kept.len();
+            if removed == 0 {
+                return 0;
             }
-        }
+            view.replace_entries(kept);
+            (removed, view.entries().to_vec())
+        };
+        self.persist_allow(&snapshot, "回收");
         removed
     }
 
@@ -838,14 +859,15 @@ impl AuthState {
     /// share 到期回收（PF v1.4 7.4.1 serve 侧定时器）：到期条目下线并落盘；返回回收条目
     /// （调用方按条目断在建会话；历史统计保留）。
     pub fn sweep_allow_ttl(&self, now: u64) -> Vec<AllowEntry> {
-        let mut view = self.allow_view.write().expect("poisoned");
-        let expired = view.sweep_share_expired(now);
-        if !expired.is_empty() {
-            if let Some(p) = &self.allow_path {
-                if let Err(e) = view.save(p) {
-                    tracing::warn!(err = %e, "allow.toml share 到期回收落盘失败");
-                }
-            }
+        // 锁内只改内存并取快照，落盘放锁外（persist_allow）
+        let (expired, snapshot) = {
+            let mut view = self.allow_view.write().expect("poisoned");
+            let expired = view.sweep_share_expired(now);
+            let snap = if expired.is_empty() { Vec::new() } else { view.entries().to_vec() };
+            (expired, snap)
+        };
+        if !snapshot.is_empty() {
+            self.persist_allow(&snapshot, "share 到期回收");
         }
         expired
     }
@@ -1338,6 +1360,8 @@ mod tests {
     #[test]
     fn grant_brief_for_filters_by_peer_and_carries_first_use() {
         let dir = std::env::temp_dir().join(format!("fabric-auth-brief-{}", std::process::id()));
+        // 先清残留：pid 可复用，上次运行留下的 allow.toml 会混入条目污染计数断言
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let mut cfg = crate::config::NodeConfig::default();
         cfg.auth.tokens_file = Some(dir.join("tokens.toml"));
@@ -1370,13 +1394,20 @@ mod tests {
         assert_eq!(brief[0].usage_ttl, Some(100));
         assert_eq!(brief[1].usage_ttl, Some(200));
         assert_eq!(brief[1].share_ttl, Some(600));
-        // peerCapOther 的简报只含其精确条目
-        assert_eq!(st.grant_brief_for("peerCapOther").len(), 1);
+        // peerCapOther 的简报 = '*' 通配条目 + 其精确条目（peerCapA 精确条目不入简报；
+        // grant_brief_for 契约：'通配命中所有对端'）
+        let other = st.grant_brief_for("peerCapOther");
+        assert_eq!(other.len(), 2);
+        assert_eq!(other[0].usage_ttl, Some(200), "'*' 通配条目命中所有对端");
+        assert_eq!(other[1].usage_ttl, Some(300));
         // 首用后：简报携带该对端首用墙钟（admit_at 注入时刻 1000）
-        let req = fabric_convert::gate::StreamRequest::subflow(
-            fabric_convert::peer::PeerId::new("peerCapA"),
-            "/peercap/tcp/1.0.0",
-        );
+        // params 带目标参数：精确条目（target=127.0.0.1:1）与 '*' 通配条目同时命中，均记账
+        let req = fabric_convert::gate::StreamRequest {
+            peer: fabric_convert::peer::PeerId::new("peerCapA"),
+            proto: "/peercap/tcp/1.0.0".into(),
+            op: None,
+            params: "127.0.0.1:1".into(),
+        };
         {
             let view = st.allow_view.read().expect("poisoned");
             assert_eq!(view.admit_at(&req, 1000), GateDecision::Allow);

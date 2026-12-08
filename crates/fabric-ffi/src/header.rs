@@ -231,6 +231,7 @@ int32_t ffi_handle_free(uint64_t handle);
 "#;
 
 /// 从源码提取 `extern "C" fn <name>` 导出符号（include_str 编译期嵌入，测试随源码漂移）
+#[cfg(test)]
 fn exported_syms(src: &str) -> Vec<&str> {
     const PAT: &str = "extern \"C\" fn ";
     let mut syms = Vec::new();

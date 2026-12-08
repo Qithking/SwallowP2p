@@ -9,12 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::net::TcpStream;
 
-use super::{
-    abort_register, abort_trigger, abort_unregister, pump_stream_to_io, whitelist_allows,
-    whitelist_error, AbortMap, SessionGuard,
-};
+use super::{abort_trigger, tcp_relay_open, AbortMap};
 use crate::converter::{Converter, Limits, SessionCtx, SessionIo};
 use crate::error::FabricError;
 
@@ -69,23 +65,17 @@ impl Converter for SocksProxy {
     }
 
     async fn open(&self, ctx: SessionCtx, io: SessionIo) -> Result<(), FabricError> {
-        // 白名单核对（FD-3：实现内禁止发起任何白名单外的本机连接）
-        if !whitelist_allows(&self.cfg.targets, &ctx.params) {
-            return Err(whitelist_error("SK", &ctx.params));
-        }
-        // 并发会话上限（SK-001）
-        let _guard = SessionGuard::acquire(&self.active, self.cfg.limits.max_sessions, "SK")?;
-
-        // Gate 已通过（调度器保证）——此刻才允许连接目标
-        let target = TcpStream::connect(&ctx.params)
-            .await
-            .map_err(|e| FabricError::Sk(format!("SK-003 上游连接失败 {}: {e}", ctx.params)))?;
-        target.set_nodelay(true).ok();
-
-        let abort = abort_register(&self.aborts, &ctx.session_id.to_string());
-        let r = pump_stream_to_io(io, target, &self.cfg.limits, &ctx.stats, abort, ctx.on_violation.clone()).await;
-        abort_unregister(&self.aborts, &ctx.session_id.to_string());
-        r
+        tcp_relay_open(
+            &self.cfg.targets,
+            &self.cfg.limits,
+            &self.active,
+            &self.aborts,
+            &ctx,
+            io,
+            "SK",
+            |params, e| FabricError::Sk(format!("SK-003 上游连接失败 {params}: {e}")),
+        )
+        .await
     }
 
     fn abort(&self, session_id: &str) {
