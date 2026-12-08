@@ -37,6 +37,7 @@ fn node_config(dir: &std::path::Path, quic_port: u16, tcp_port: u16) -> NodeConf
         quic_port,
         tcp_port,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join(format!("ed25519-{}-{quic_port}.key", tcp_port))),
         // auth 相关文件全部隔离进临时目录（tokens/grants/allow），不污染真实 ~/.fabric
         allow_file: Some(dir.join(format!("allow-{tcp_port}.toml"))),
@@ -368,6 +369,7 @@ async fn service_acl_rejects_unknown_peer() {
             quic_port: base,
             tcp_port: base + 1,
             mdns: false,
+            dht: false,
             relay_role: true,
             allowed_peers: vec![b.peer_id()],
             key_file: Some(dir.join(format!("ed25519-a-{}.key", base))),
@@ -389,6 +391,7 @@ async fn service_acl_rejects_unknown_peer() {
             quic_port: base + 2,
             tcp_port: 0,
             mdns: false,
+            dht: false,
             rendezvous: vec![format!("{a_addr}/p2p/{}", a.peer_id())],
             key_file: Some(dir.join(format!("ed25519-c-{}.key", base))),
             allow_file: Some(dir.join("allow-c-acl.toml")),

@@ -119,6 +119,7 @@ fn node_config(dir: &std::path::Path, quic: u16, tcp: u16) -> NodeConfig {
         quic_port: quic,
         tcp_port: tcp,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join(format!("budget-{quic}-{tcp}.key"))),
         allow_file: Some(dir.join(format!("allow-{tcp}.toml"))),
         auth: AuthConfig { tokens_file: Some(dir.join(format!("tokens-{tcp}.toml"))) },

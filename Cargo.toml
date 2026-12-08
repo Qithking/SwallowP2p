@@ -36,7 +36,7 @@ clap = { version = "4", features = ["derive"] }
 
 # 连接域（PF 第 4 章）：rust-libp2p 行为组合；fabric-node 是唯一 libp2p 消费面（FD-1/2.2）
 libp2p = { version = "0.57.1", features = [
-    "tokio", "tcp", "quic", "noise", "yamux",
+    "tokio", "tcp", "quic", "noise", "yamux", "dns",
     "mdns", "rendezvous", "dcutr", "relay", "autonat", "identify", "ping", "kad",
     "macros",
 ] }

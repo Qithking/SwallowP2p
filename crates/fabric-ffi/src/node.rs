@@ -560,6 +560,20 @@ pub extern "C" fn ffi_dial(h: u64, addr: *const c_char, timeout_ms: u64) -> i32 
     })
 }
 
+/// DHT 按需查询（2026-12-08 降级链发现源）：投递 kad.get_record（key=/fabric/dev/<peer>），
+/// 无同步返回值——命中地址经 GetRecord 事件回流 known_peers，上层轮询 ffi_known_peers 感知。
+#[no_mangle]
+pub extern "C" fn ffi_dht_lookup(h: u64, peer: *const c_char) -> i32 {
+    boundary(|| {
+        let p = match read_str(peer) { Ok(s) => s.to_string(), Err(c) => return c };
+        let Some(node) = HANDLES.node(h) else { return FFI_ERR_BAD_HANDLE };
+        match runtime().block_on(node.dht_lookup(&p)) {
+            Ok(()) => FFI_OK,
+            Err(e) => fabric_err(e),
+        }
+    })
+}
+
 /// 等待对端到达 Connected（PF 4.3 状态机）
 #[no_mangle]
 pub extern "C" fn ffi_wait_connected(h: u64, peer: *const c_char, timeout_ms: u64) -> i32 {

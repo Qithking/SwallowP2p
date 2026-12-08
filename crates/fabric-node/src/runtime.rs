@@ -39,12 +39,15 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pending 挂起轮询间隔（FR-GATE-04）
 const PENDING_POLL: Duration = Duration::from_millis(500);
 
-/// 运行时循环命令（Dial / Shutdown / Disconnect）
+/// 运行时循环命令（Dial / Shutdown / Disconnect / DhtLookup）
 pub(crate) enum Command {
     Dial { addr: Multiaddr, resp: oneshot::Sender<Result<(), String>> },
     Shutdown { resp: oneshot::Sender<()> },
     /// 强制断连（auth 验证失败 / 撤销连带，PF v1.3 4.6）
     Disconnect { peer: String },
+    /// DHT 按需查询（2026-12-08 降级链：绑定层 connect 未命中时触发；入参 = 设备代码 short_id）；
+    /// 结果经 kad GetRecord 事件回流 add_known_peer，本命令只投递不等待
+    DhtLookup { peer_id: String },
 }
 
 /// M1 联调 echo 转换器：登记进注册表使 echo 协议可达（FR-GATE-05）。
@@ -149,6 +152,18 @@ pub(crate) fn build_swarm(
         })
         .boxed();
 
+    // DNS 传输包装（跨网段发现：公共 DHT bootstrap / relay 走 dnsaddr 域名形式）。
+    // 依赖 tokio runtime 句柄做解析——非 runtime 上下文（纯单测构造节点）跳过包装，
+    // 域名地址拨号自然失败（与既有 dns4 rendezvous 行为一致），不影响 loopback 测试。
+    let transport: libp2p::core::transport::Boxed<(identity::PeerId, StreamMuxerBox)> =
+        if tokio::runtime::Handle::try_current().is_ok() {
+            libp2p::dns::tokio::Transport::system(transport)
+                .map_err(|e| FabricError::Config(format!("DNS 传输装配失败: {e}")))?
+                .boxed()
+        } else {
+            transport
+        };
+
     let swarm_config = libp2p::swarm::Config::with_tokio_executor()
         .with_idle_connection_timeout(Duration::from_secs(cfg.idle_timeout_secs));
     let mut swarm = Swarm::new(transport, behaviour, peer_id, swarm_config);
@@ -180,6 +195,25 @@ pub(crate) fn build_swarm(
                 }
             }
             Err(()) => tracing::warn!(target = %r, "rendezvous 地址无法解析（支持 host:port 或 multiaddr）"),
+        }
+    }
+
+    // L3 DHT 引导拨号（2026-12-08 降级链：dnsaddr 域名经 DNS 传输解析；地址须含 /p2p 段）。
+    // 引导节点连接建立后由 identify 事件喂 kad 路由表并触发首次 kad.bootstrap()。
+    if cfg.dht {
+        for b in cfg.dht_bootstrap_or_default() {
+            match b.parse::<Multiaddr>() {
+                Ok(addr) => {
+                    if extract_peer_id(&addr).is_none() {
+                        tracing::warn!(target = %b, "DHT bootstrap 地址缺 /p2p 段，跳过");
+                        continue;
+                    }
+                    if let Err(e) = swarm.dial(addr) {
+                        tracing::warn!(target = %b, err = %e, "DHT bootstrap 拨号失败");
+                    }
+                }
+                Err(_) => tracing::warn!(target = %b, "DHT bootstrap 地址无法解析"),
+            }
         }
     }
 
@@ -240,6 +274,13 @@ pub(crate) fn spawn_loop(
         let mut offline_retry: HashMap<String, (Instant, Multiaddr)> = HashMap::new();
         // per-peer 活跃连接登记（同一对端可有多条并发连接：最后一条关闭才执行对端级清理）
         let mut peer_conns: HashMap<String, HashSet<libp2p::swarm::ConnectionId>> = HashMap::new();
+        // DHT 首次 bootstrap 标记（2026-12-08 降级链：引导节点 identify 协商通过即触发一次）
+        let mut kad_bootstrapped = false;
+        // DHT 自发布节流（listen_addrs 变化触发用：60s 内不重复发布）
+        let mut last_publish: Option<Instant> = None;
+        // DHT 自发布定时器（publish_interval 周期重发布；interval 首 tick 立即到）
+        let mut publish_tick = interval(Duration::from_secs(node.config().dht_publish_interval_secs.max(60)));
+        publish_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -303,9 +344,24 @@ pub(crate) fn spawn_loop(
                             tracing::info!(%peer, "auth 失败/撤销连带，断连（PF v1.3 4.6）");
                         }
                     }
+                    Some(Command::DhtLookup { peer_id }) => {
+                        // 投递 kad.get_record：命中地址经 GetRecord 回流 add_known_peer（见 handle_behaviour_event）
+                        if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
+                            // get_record 返回 QueryId（无失败分支）；结果经 kad 事件回流
+                            let _ = kad.get_record(dht_record_key(&peer_id));
+                            tracing::info!(%peer_id, "DHT 按需查询已发起（降级链发现源）");
+                        }
+                    }
                 },
                 ev = swarm.select_next_some() => {
-                    handle_swarm_event(ev, &node, &mut swarm, &event_tx, &mut offline_retry, &mut peer_conns);
+                    handle_swarm_event(ev, &node, &mut swarm, &event_tx, &mut offline_retry, &mut peer_conns, &mut kad_bootstrapped, &mut last_publish);
+                }
+                _ = publish_tick.tick() => {
+                    // DHT 周期自发布（2026-12-08 降级链：跨网段发现数据源；listen_addrs 为空时仅发布中继地址）
+                    if node.config().dht {
+                        last_publish = Some(Instant::now());
+                        publish_self_record(&node, &mut swarm);
+                    }
                 }
                 _ = retry_tick.tick() => {
                     // Offline 重试：到期且仍未 Connected 的对端按已知地址重新拨号
@@ -459,6 +515,8 @@ fn handle_swarm_event(
     event_tx: &mpsc::Sender<NodeEvent>,
     offline_retry: &mut HashMap<String, (Instant, Multiaddr)>,
     peer_conns: &mut HashMap<String, HashSet<libp2p::swarm::ConnectionId>>,
+    kad_bootstrapped: &mut bool,
+    last_publish: &mut Option<Instant>,
 ) {
     match ev {
         SwarmEvent::ConnectionEstablished { peer_id, endpoint, connection_id, .. } => {
@@ -527,6 +585,11 @@ fn handle_swarm_event(
             // 联调与同机场景够用；跨机真实地址发现依赖 identify observed（PF 4.1 L1/L2）
             let confirmed = substitute_loopback(&address);
             swarm.add_external_address(confirmed);
+            // 监听地址变化即触发 DHT 自发布重发布（节流 60s：QUIC+TCP 两条监听避免重复发布）
+            if node.config().dht && last_publish.map_or(true, |t| t.elapsed() >= Duration::from_secs(60)) {
+                *last_publish = Some(Instant::now());
+                publish_self_record(node, swarm);
+            }
         }
         SwarmEvent::ExpiredListenAddr { address, .. } => {
             // 监听地址过期：从状态事实中移除（FR-CONN-07）
@@ -544,13 +607,36 @@ fn handle_swarm_event(
                             .insert(p.to_string(), (Instant::now() + Duration::from_secs(interval_secs), addr));
                     }
                 }
+                // relay 中继兜底（2026-12-08 降级链阶段4）：仅对已登记目标触发——
+                // bootstrap/rendezvous 等基础设施拨号失败不做中继重拨；首个可用 relay 一条 circuit 地址。
+                // 中继成功后 dcutr 打洞升级直连（既有行为自动执行），中继传输已装配（behaviour relay client）
+                if node.known_peers().contains_key(&p.to_string()) {
+                    for relay in node.config().relay_addrs_or_default() {
+                        let Ok(ra) = relay.parse::<Multiaddr>() else { continue };
+                        if extract_peer_id(&ra).is_none() {
+                            continue;
+                        }
+                        let Ok(circuit) = format!("{ra}/p2p-circuit/p2p/{p}").parse::<Multiaddr>() else {
+                            continue;
+                        };
+                        match swarm.dial(circuit) {
+                            Ok(_) => {
+                                tracing::info!(peer = %p, relay = %ra, "直连失败，relay 中继兜底拨号已发起（dcutr 打洞升级直连自动执行）");
+                                break;
+                            }
+                            Err(e) => tracing::debug!(relay = %ra, err = %e, "relay 兜底拨号发起失败，尝试下一候选"),
+                        }
+                    }
+                }
             }
             tracing::warn!(err = %error, "拨号失败（Offline 重试间隔见 retry_interval）");
         }
         SwarmEvent::ListenerError { error, .. } => {
             tracing::error!(err = %error, "监听器错误");
         }
-        SwarmEvent::Behaviour(bev) => handle_behaviour_event(bev, node, swarm, event_tx),
+        SwarmEvent::Behaviour(bev) => {
+            handle_behaviour_event(bev, node, swarm, event_tx, kad_bootstrapped);
+        }
         _ => {}
     }
 }
@@ -593,11 +679,73 @@ fn maybe_register_rendezvous(
     }
 }
 
+/// DHT 记录 key（2026-12-08 降级链）：应用专属命名空间 `/fabric/dev/<shortId>`。
+/// key 用设备代码 short_id（sha256 前 8 字节 hex）——查询方只持有用户输入的设备代码，
+/// 短 id 是单向哈希无法反推完整 PeerId，故发布与查询统一以 short_id 索引；
+/// 完整 PeerId 在 value JSON 内（回流校验 sha 一致才登记，防伪造）。
+fn dht_record_key(short_id: &str) -> libp2p::kad::RecordKey {
+    libp2p::kad::RecordKey::new(&format!("/fabric/dev/{short_id}").into_bytes())
+}
+
+/// DHT 自发布（跨网段发现数据源）：key = /fabric/dev/<self short_id>，value = 地址清单 JSON。
+/// 地址清单 = 本机 listen_addrs + 公共 relay 构造的 /p2p-circuit 中继地址，LAN 优先排序。
+/// 触发：publish_tick 周期 + NewListenAddr 变化（60s 节流）。kad 路由表为空时查询将超时，仅告警。
+fn publish_self_record(node: &Arc<FabricNode>, swarm: &mut Swarm<FabricBehaviour>) {
+    let cfg = node.config();
+    let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() else { return };
+    let self_pid = node.state().peer_id;
+    let Some(self_short) = crate::short_id_of(&self_pid) else { return };
+    let mut addrs: Vec<String> = node.state().listen_addrs.clone();
+    // 中继兜底地址：对端经 relay 中继可达（relay client 拨 circuit 地址时自动建立 reservation）
+    for relay in cfg.relay_addrs_or_default() {
+        if let Ok(ra) = relay.parse::<Multiaddr>() {
+            if extract_peer_id(&ra).is_some() {
+                addrs.push(format!("{ra}/p2p-circuit/p2p/{self_pid}"));
+            }
+        }
+    }
+    crate::node::sort_lan_first(&mut addrs);
+    let value = serde_json::json!({ "peer_id": self_pid, "addrs": addrs }).to_string();
+    let record = libp2p::kad::Record {
+        key: dht_record_key(&self_short),
+        value: value.into_bytes(),
+        publisher: None,
+        expires: Some(Instant::now() + Duration::from_secs(cfg.dht_record_ttl_secs.max(300))),
+    };
+    match kad.put_record(record, libp2p::kad::Quorum::One) {
+        Ok(_) => tracing::info!(short = %self_short, addrs = ?addrs, "DHT 自发布已发起（/fabric/dev 命名空间）"),
+        Err(e) => tracing::warn!(err = %e, "DHT 自发布发起失败（路由表无引导节点时常见）"),
+    }
+}
+
+/// 解析 /fabric/dev record：owner（完整 PeerId）取自 value JSON，
+/// 校验 sha 派生 short 与 key 提取的 short 一致才回流（防伪造/防错挂）
+fn parse_dev_record(key: &libp2p::kad::RecordKey, value: &[u8]) -> Option<(String, Vec<String>)> {
+    let key_str = String::from_utf8_lossy(key.as_ref());
+    let key_short = key_str.strip_prefix("/fabric/dev/")?.to_string();
+    let json: serde_json::Value = serde_json::from_slice(value).ok()?;
+    let pid = json.get("peer_id")?.as_str()?;
+    if crate::short_id_of(pid).as_deref() != Some(key_short.as_str()) {
+        return None;
+    }
+    let addrs: Vec<String> = json
+        .get("addrs")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    if addrs.is_empty() {
+        return None;
+    }
+    Some((pid.to_string(), addrs))
+}
+
 fn handle_behaviour_event(
     bev: FabricBehaviourEvent,
     node: &Arc<FabricNode>,
     swarm: &mut Swarm<FabricBehaviour>,
     _event_tx: &mpsc::Sender<NodeEvent>,
+    kad_bootstrapped: &mut bool,
 ) {
     match bev {
         // L1 发现（FR-CONN-01）：同网段零配置
@@ -670,6 +818,24 @@ fn handle_behaviour_event(
                 if info.protocols.iter().any(|p| *p == "/rendezvous/1.0.0") {
                     maybe_register_rendezvous(node, swarm, peer_id);
                 }
+                // DHT 路由表喂入（libp2p 标准模式：identify 对端 listen_addrs 入 kad 路由表）+
+                // 对端具备 kad 能力（/ipfs/kad/1.0.0 协议协商通过）时触发首次 bootstrap（降级链 L3 入网）
+                if node.config().dht && info.protocols.iter().any(|p| *p == "/ipfs/kad/1.0.0") {
+                    if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
+                        for addr in &info.listen_addrs {
+                            kad.add_address(&peer_id, addr.clone());
+                        }
+                        if !*kad_bootstrapped {
+                            match kad.bootstrap() {
+                                Ok(_) => {
+                                    tracing::info!("DHT 首次 bootstrap 已发起（引导节点协商通过）");
+                                    *kad_bootstrapped = true;
+                                }
+                                Err(e) => tracing::debug!(err = %e, "DHT bootstrap 暂不可发起（等后续 identify 喂表）"),
+                            }
+                        }
+                    }
+                }
             }
         }
         FabricBehaviourEvent::Autonat(ev) => tracing::debug!(?ev, "autonat"),
@@ -678,6 +844,38 @@ fn handle_behaviour_event(
         }
         FabricBehaviourEvent::Dcutr(ev) => tracing::debug!(?ev, "dcutr 打洞"),
         FabricBehaviourEvent::Relay(ev) => tracing::debug!(?ev, "relay client"),
+        // DHT 查询结果分流（2026-12-08 降级链）：GetRecord 命中 → 地址回流 known_peers；
+        // 自发布/引导完成仅日志（绑定层文案判定不依赖 DHT 事件，靠 known_peers 轮询）
+        FabricBehaviourEvent::Kademlia(libp2p::kad::Event::OutboundQueryProgressed { result, .. }) => {
+            match result {
+                libp2p::kad::QueryResult::GetRecord(Ok(libp2p::kad::GetRecordOk::FoundRecord(rec))) => {
+                    // owner 以 key 提取为准（/fabric/dev/<pid>），value JSON peer_id 一致才回流（防伪造）
+                    if let Some((owner, addrs)) = parse_dev_record(&rec.record.key, &rec.record.value) {
+                        for addr in addrs {
+                            node.add_known_peer(owner.clone(), addr);
+                        }
+                        tracing::info!(%owner, "DHT 查询命中：地址回流 known_peers（降级链发现源）");
+                    }
+                }
+                libp2p::kad::QueryResult::GetRecord(Ok(libp2p::kad::GetRecordOk::FinishedWithNoAdditionalRecord { .. })) => {
+                    tracing::debug!("DHT 查询完成：无更多记录");
+                }
+                libp2p::kad::QueryResult::GetRecord(Err(e)) => {
+                    tracing::debug!(err = %e, "DHT 查询未命中（对端未发布或查询超时）");
+                }
+                libp2p::kad::QueryResult::PutRecord(Ok(_)) => tracing::debug!("DHT 自发布完成"),
+                libp2p::kad::QueryResult::PutRecord(Err(e)) => {
+                    tracing::warn!(err = %e, "DHT 自发布失败（路由表无可用节点时常见）");
+                }
+                libp2p::kad::QueryResult::Bootstrap(Ok(ok)) => {
+                    tracing::info!(peer = %ok.peer, remaining = ok.num_remaining, "DHT bootstrap 完成");
+                }
+                libp2p::kad::QueryResult::Bootstrap(Err(e)) => {
+                    tracing::warn!(err = %e, "DHT bootstrap 失败（公共引导节点不可达时常见，mDNS/LAN 不受影响）");
+                }
+                other => tracing::debug!(?other, "kademlia 查询结果"),
+            }
+        }
         FabricBehaviourEvent::Kademlia(ev) => tracing::debug!(?ev, "kademlia"),
         FabricBehaviourEvent::Stream(ev) => tracing::debug!(?ev, "stream"),
     }

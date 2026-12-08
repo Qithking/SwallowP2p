@@ -35,6 +35,7 @@ fn node_config(dir: &Path, quic_port: u16, tcp_port: u16, sshd_port: u16) -> Nod
         quic_port,
         tcp_port,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join(format!("ed25519-{}-{quic_port}.key", tcp_port))),
         // auth 相关文件全部隔离进临时目录，不污染真实 ~/.fabric
         allow_file: Some(dir.join(format!("allow-{tcp_port}.toml"))),

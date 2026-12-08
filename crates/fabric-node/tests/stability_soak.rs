@@ -62,6 +62,7 @@ fn node_cfg(dir: &std::path::Path, tag: &str, quic: u16, tcp: u16) -> NodeConfig
         quic_port: quic,
         tcp_port: tcp,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join(format!("{tag}.key"))),
         allow_file: Some(dir.join(format!("{tag}-allow.toml"))),
         auth: AuthConfig { tokens_file: Some(dir.join(format!("{tag}-tokens.toml"))) },

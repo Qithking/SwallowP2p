@@ -6,7 +6,7 @@
 /// C ABI 头文件契约（发布资产随二进制附带 fabric.h）
 pub const FABRIC_H: &str = r#"/*
  * fabric.h —— PeerFabric C ABI 契约（FR-BIND-08 / PFA FD-15）
- * ABI_VERSION: 1
+ * ABI_VERSION: 2
  *
  * 约定：
  *  - 返回码：0 = 成功；负数 = FFI 层通用错误；正数 = 基座 FabricError（详情经 ffi_last_error）
@@ -96,6 +96,7 @@ int32_t ffi_peer_caps(uint64_t node, const char *peer, char *out, size_t cap);
 
 /* ---- 异步动作（timeout_ms，0 = 缺省 30s） ---- */
 int32_t ffi_dial(uint64_t node, const char *addr, uint64_t timeout_ms);
+int32_t ffi_dht_lookup(uint64_t node, const char *peer);
 int32_t ffi_wait_connected(uint64_t node, const char *peer, uint64_t timeout_ms);
 int32_t ffi_wait_verified(uint64_t node, const char *peer, uint64_t timeout_ms);
 
@@ -284,7 +285,7 @@ mod tests {
     /// fabric.h 必须携带 ABI 版本标记（ffi_version 双报口径）
     #[test]
     fn header_pins_abi_version() {
-        assert!(FABRIC_H.contains("ABI_VERSION: 1"));
-        assert_eq!(crate::ABI_VERSION, 1);
+        assert!(FABRIC_H.contains("ABI_VERSION: 2"));
+        assert_eq!(crate::ABI_VERSION, 2);
     }
 }

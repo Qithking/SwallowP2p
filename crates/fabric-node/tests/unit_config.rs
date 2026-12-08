@@ -39,8 +39,19 @@ fn empty_toml_yields_pfa_defaults() {
     let nc = cfg.to_node_config();
     assert_eq!(nc.quic_port, 4001);
     assert_eq!(nc.tcp_port, 4001);
-    assert!(!nc.mdns, "L1 mDNS 缺省关（显式开关，发现开关最小化）");
-    assert!(!nc.dht, "L3 DHT 缺省关闭");
+    assert!(nc.mdns, "L1 mDNS 缺省开（2026-12-08 裁决：降级链入口）");
+    assert!(nc.dht, "L3 DHT 缺省开（公共 DHT 发布/查询）");
+    // 未配置 bootstrap / relay → 内置公共列表兜底（含 /p2p 段可拨号）
+    assert!(
+        nc.dht_bootstrap_or_default().iter().all(|a| a.contains("/p2p/")),
+        "内置 bootstrap 缺省非空且含 /p2p 段"
+    );
+    assert!(
+        nc.relay_addrs_or_default().iter().all(|a| a.contains("/p2p/")),
+        "内置 relay 缺省非空且含 /p2p 段"
+    );
+    assert_eq!(nc.dht_publish_interval_secs, 1800);
+    assert_eq!(nc.dht_record_ttl_secs, 7200);
     assert!(!nc.relay_role, "服务角色缺省关闭");
     assert_eq!(nc.rendezvous_namespace, "fabric");
     assert_eq!(nc.idle_timeout_secs, 300);
@@ -102,13 +113,28 @@ fn dht_flag_maps_to_node_config() {
     assert!(cfg.to_node_config().dht);
 }
 
-/// mDNS 显式开关（发现开关最小化）：缺省关，fabric.toml [discovery] mdns = true 显式开启生效
+/// mDNS 显式开关（2026-12-08 裁决：缺省开，显式 mdns = false 关闭生效）
 #[test]
-fn mdns_flag_defaults_off_and_explicit_on() {
-    let off = load_str("mdns-off", "[discovery]\n").unwrap();
-    assert!(!off.to_node_config().mdns, "缺省（未配置 mdns）= 关");
-    let on = load_str("mdns-on", "[discovery]\nmdns = true\n").unwrap();
-    assert!(on.to_node_config().mdns, "显式 mdns = true 开启生效");
+fn mdns_flag_defaults_on_and_explicit_off() {
+    let on = load_str("mdns-on", "[discovery]\n").unwrap();
+    assert!(on.to_node_config().mdns, "缺省（未配置 mdns）= 开");
+    let off = load_str("mdns-off", "[discovery]\nmdns = false\n").unwrap();
+    assert!(!off.to_node_config().mdns, "显式 mdns = false 关闭生效");
+}
+
+/// [discovery] 扩展字段透传：bootstrap / relay 列表、发布周期与 TTL（0 = 内置默认）
+#[test]
+fn discovery_extended_fields_map_to_node_config() {
+    let raw = "[discovery]\ndht_bootstrap = [\"/ip4/1.2.3.4/tcp/4001/p2p/12D3KooWBoot\"]\nrelay_addrs = [\"/ip4/5.6.7.8/tcp/4001/p2p/12D3KooWRelay\"]\ndht_publish_interval_secs = 900\ndht_record_ttl_secs = 3600\n";
+    let nc = load_str("disc-ext", raw).unwrap().to_node_config();
+    assert_eq!(nc.dht_bootstrap, vec!["/ip4/1.2.3.4/tcp/4001/p2p/12D3KooWBoot"]);
+    assert_eq!(nc.relay_addrs, vec!["/ip4/5.6.7.8/tcp/4001/p2p/12D3KooWRelay"]);
+    assert_eq!(nc.dht_publish_interval_secs, 900);
+    assert_eq!(nc.dht_record_ttl_secs, 3600);
+    // 空 bootstrap 列表 → 消费方回退内置公共列表
+    let empty = load_str("disc-ext-empty", "[discovery]\ndht_bootstrap = []\n").unwrap().to_node_config();
+    assert!(empty.dht_bootstrap.is_empty());
+    assert!(empty.dht_bootstrap_or_default().first().unwrap().contains("/p2p/"));
 }
 
 /// 缺省路径派生契约：~/.fabric 布局 + 显式 tokens_file 优先

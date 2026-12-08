@@ -65,6 +65,7 @@ mod tests {
             quic_port: 0,
             tcp_port: 0,
             mdns: false,
+            dht: false,
             key_file: Some(dir.join("ed25519.key")),
             ..NodeConfig::default()
         };

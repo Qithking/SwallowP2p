@@ -119,6 +119,7 @@ async fn setup(p_gate_entries: Vec<AllowEntry>) -> Env {
         quic_port: base,
         tcp_port: base + 1,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join("g.key")),
         allow_file: Some(dir.join("allow-g.toml")),
         auth: fabric_node::AuthConfig { tokens_file: Some(g_tokens_file) },
@@ -136,6 +137,7 @@ async fn setup(p_gate_entries: Vec<AllowEntry>) -> Env {
         quic_port: 0,
         tcp_port: base + 2,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join("p.key")),
         allow_file: Some(dir.join("allow-p.toml")),
         auth: fabric_node::AuthConfig { tokens_file: Some(p_tokens_file) },
@@ -155,6 +157,7 @@ async fn setup(p_gate_entries: Vec<AllowEntry>) -> Env {
         quic_port: 0,
         tcp_port: base + 3,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join("c.key")),
         allow_file: Some(dir.join("allow-c.toml")),
         ..NodeConfig::default()

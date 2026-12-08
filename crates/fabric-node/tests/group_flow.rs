@@ -73,6 +73,7 @@ async fn setup() -> Env {
         quic_port: base,
         tcp_port: base + 1,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join("a.key")),
         allow_file: Some(dir.join("allow-a.toml")),
         auth: fabric_node::AuthConfig { tokens_file: Some(tokens_file.clone()) },
@@ -103,6 +104,7 @@ async fn setup() -> Env {
         quic_port: 0,
         tcp_port: port,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join(format!("{name}.key"))),
         allow_file: Some(dir.join(format!("allow-{name}.toml"))),
         ..NodeConfig::default()

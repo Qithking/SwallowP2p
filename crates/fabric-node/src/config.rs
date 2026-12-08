@@ -6,6 +6,24 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// 内置公共 DHT 引导节点（libp2p/IPFS 官方 bootstrap，dnsaddr 形式）。
+/// 大陆等网络环境可能不可达（DNS 污染），可经 fabric.toml [discovery] dht_bootstrap 覆盖。
+pub const DEFAULT_DHT_BOOTSTRAP: &[&str] = &[
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJ6VBUd2ttyGtEJPZAMSaX",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchmZhYjuJCJ5b7Ga3bjt",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJ379KMu3yJw8eT7oN1s5fcq",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi84CShRPtH371vU4BnYBUiCFoMmKBfx1",
+];
+
+/// 内置公共 relay 中继候选（全球公开地址口径；中继须节点开启 relay hop 服务，
+/// 上述节点实际可用性需观测——全不可用时上层明确回落 NET-002 文案，不静默失败）。
+pub const DEFAULT_RELAY_ADDRS: &[&str] = &[
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJ6VBUd2ttyGtEJPZAMSaX",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchmZhYjuJCJ5b7Ga3bjt",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJ379KMu3yJw8eT7oN1s5fcq",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi84CShRPtH371vU4BnYBUiCFoMmKBfx1",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeConfig {
@@ -15,12 +33,20 @@ pub struct NodeConfig {
     pub tcp_port: u16,
     /// 身份密钥文件（Ed25519 protobuf 编码）；None = 默认 `~/.fabric/ed25519.key`（PFA 4.2：缺省时首次启动生成）
     pub key_file: Option<PathBuf>,
-    /// L1 mDNS 同网段发现开关（FR-CONN-01；缺省关——发现开关最小化，显式开启生效）
+    /// L1 mDNS 同网段发现开关（FR-CONN-01；缺省开——mDNS → DHT → relay 降级链入口）
     pub mdns: bool,
     /// L2 rendezvous 登记点地址（跨网段首选）
     pub rendezvous: Vec<String>,
-    /// L3 Kademlia DHT（可选，默认关闭）
+    /// L3 Kademlia DHT（缺省开：跨网段发现走公共 DHT 发布/查询）
     pub dht: bool,
+    /// DHT 引导节点 multiaddr 列表（含 /p2p 段；空 = 走 DEFAULT_DHT_BOOTSTRAP 内置公共列表）
+    pub dht_bootstrap: Vec<String>,
+    /// 公共 relay 中继候选 multiaddr 列表（含 /p2p/<PeerId> 段；空 = 走 DEFAULT_RELAY_ADDRS）
+    pub relay_addrs: Vec<String>,
+    /// DHT 地址重发布周期（秒；默认 1800 = 30min）
+    pub dht_publish_interval_secs: u64,
+    /// DHT 发布记录 TTL（秒；默认 7200 = 2h）
+    pub dht_record_ttl_secs: u64,
     /// L2 命名空间（现状值挂 D-REQ-01③）
     pub rendezvous_namespace: String,
     /// 空闲超时：5min 无活跃子流断开（FR-CONN-07）
@@ -90,10 +116,16 @@ impl Default for NodeConfig {
             quic_port: 4001,
             tcp_port: 4001,
             key_file: None,
-            // mDNS 缺省关（发现开关最小化；requirement.md v0.2"自动发现开关默认关"）
-            mdns: false,
+            // mDNS / DHT 缺省开（2026-12-08 裁决：mDNS → P2P 打洞 → 中继兜底降级链入口；
+            // 推翻 requirement.md v0.2"自动发现开关默认关"，同步写回需求文档）
+            mdns: true,
             rendezvous: Vec::new(),
-            dht: false,
+            dht: true,
+            // DHT 引导 / relay 候选缺省走内置公共列表（转 Vec 时留空由消费方取默认，见 dht_bootstrap_or_default）
+            dht_bootstrap: DEFAULT_DHT_BOOTSTRAP.iter().map(|s| s.to_string()).collect(),
+            relay_addrs: DEFAULT_RELAY_ADDRS.iter().map(|s| s.to_string()).collect(),
+            dht_publish_interval_secs: 1800,
+            dht_record_ttl_secs: 7200,
             rendezvous_namespace: "fabric".to_string(),
             idle_timeout_secs: 300,
             retry_interval_secs: 30,
@@ -138,6 +170,24 @@ impl NodeConfig {
             .pool_file
             .clone()
             .unwrap_or_else(|| Self::default_fabric_dir().join("group_pool.toml"))
+    }
+
+    /// DHT 引导节点列表（空 = 回退内置 DEFAULT_DHT_BOOTSTRAP；统一「未配置即内置公共列表」语义）
+    pub fn dht_bootstrap_or_default(&self) -> Vec<String> {
+        if self.dht_bootstrap.is_empty() {
+            DEFAULT_DHT_BOOTSTRAP.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.dht_bootstrap.clone()
+        }
+    }
+
+    /// relay 中继候选列表（空 = 回退内置 DEFAULT_RELAY_ADDRS）
+    pub fn relay_addrs_or_default(&self) -> Vec<String> {
+        if self.relay_addrs.is_empty() {
+            DEFAULT_RELAY_ADDRS.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.relay_addrs.clone()
+        }
     }
 
     /// 使用统计目录（缺省 `~/.fabric/usage/`；PF v1.4 7.4.2 / FR-STAT-01）
@@ -236,13 +286,48 @@ impl Default for ListenSection {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoverySection {
-    /// mDNS 缺省关（发现开关最小化；显式 mdns = true 开启）
+    /// mDNS 缺省开（2026-12-08 裁决：mDNS → DHT → relay 降级链入口；显式 mdns = false 关闭）
     pub mdns: bool,
     pub rendezvous: Vec<String>,
     pub dht: bool,
+    /// DHT 引导节点列表（空 = 内置公共列表 DEFAULT_DHT_BOOTSTRAP）
+    pub dht_bootstrap: Vec<String>,
+    /// relay 中继候选列表（空 = 内置公共列表 DEFAULT_RELAY_ADDRS）
+    pub relay_addrs: Vec<String>,
+    /// DHT 地址重发布周期（秒；0 = 内置默认 1800）
+    pub dht_publish_interval_secs: u64,
+    /// DHT 发布记录 TTL（秒；0 = 内置默认 7200）
+    pub dht_record_ttl_secs: u64,
+}
+
+impl Default for DiscoverySection {
+    fn default() -> Self {
+        Self {
+            // fabric.toml 缺字段 = 缺省开（与 NodeConfig::default 口径一致；显式 false 才关闭）
+            mdns: true,
+            rendezvous: Vec::new(),
+            dht: true,
+            dht_bootstrap: Vec::new(),
+            relay_addrs: Vec::new(),
+            dht_publish_interval_secs: 0,
+            dht_record_ttl_secs: 0,
+        }
+    }
+}
+
+impl DiscoverySection {
+    /// 发布周期取值（0 = 未配置回退默认 1800）
+    pub fn publish_interval_or_default(&self) -> u64 {
+        if self.dht_publish_interval_secs == 0 { 1800 } else { self.dht_publish_interval_secs }
+    }
+
+    /// 记录 TTL 取值（0 = 未配置回退默认 7200）
+    pub fn record_ttl_or_default(&self) -> u64 {
+        if self.dht_record_ttl_secs == 0 { 7200 } else { self.dht_record_ttl_secs }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -312,6 +397,10 @@ impl FileConfig {
             mdns: self.discovery.mdns,
             rendezvous: self.discovery.rendezvous.clone(),
             dht: self.discovery.dht,
+            dht_bootstrap: self.discovery.dht_bootstrap.clone(),
+            relay_addrs: self.discovery.relay_addrs.clone(),
+            dht_publish_interval_secs: self.discovery.publish_interval_or_default(),
+            dht_record_ttl_secs: self.discovery.record_ttl_or_default(),
             allow_file: self.gate.allow_file.clone(),
             relay_role: self.relay.role,
             auth: AuthConfig { tokens_file: self.auth.tokens_file.clone() },
@@ -386,7 +475,7 @@ role = true
         let nc = cfg.to_node_config();
         assert_eq!(nc.quic_port, 5001);
         assert_eq!(nc.tcp_port, 5002);
-        assert!(!nc.mdns);
+        assert!(!nc.mdns, "显式 mdns = false 仍生效（可关闭）");
         assert_eq!(nc.rendezvous, vec!["relay.example.com:4001".to_string()]);
         assert_eq!(nc.key_file.as_deref(), Some(Path::new("/tmp/ed25519.key")));
         assert!(nc.relay_role);
@@ -398,7 +487,14 @@ role = true
         let cfg = FileConfig::load("/nonexistent/fabric.toml").unwrap();
         let nc = cfg.to_node_config();
         assert_eq!(nc.quic_port, 4001);
-        assert!(!nc.mdns, "mDNS 缺省关（发现开关最小化）");
+        // 2026-12-08 裁决：mDNS / DHT 缺省开（降级链入口），显式 mdns = false 才关闭
+        assert!(nc.mdns, "mDNS 缺省开");
+        assert!(nc.dht, "DHT 缺省开");
+        // 未配置 bootstrap / relay → 内置公共列表兜底
+        assert!(nc.dht_bootstrap_or_default().iter().all(|a| a.contains("/p2p/")), "内置 bootstrap 须含 /p2p 段");
+        assert!(nc.relay_addrs_or_default().iter().all(|a| a.contains("/p2p/")), "内置 relay 须含 /p2p 段");
+        assert_eq!(nc.dht_publish_interval_secs, 1800);
+        assert_eq!(nc.dht_record_ttl_secs, 7200);
     }
 
     #[test]

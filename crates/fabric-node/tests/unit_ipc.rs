@@ -39,6 +39,7 @@ fn node_config(dir: &std::path::Path, quic: u16, tcp: u16) -> NodeConfig {
         quic_port: quic,
         tcp_port: tcp,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join(format!("ipc-{quic}-{tcp}.key"))),
         allow_file: Some(dir.join(format!("allow-{tcp}.toml"))),
         ipc_sock: Some(dir.join(format!("ipc-{tcp}.sock"))),

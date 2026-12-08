@@ -26,6 +26,7 @@ fn spawn_idle_node(tag: &str) -> (Arc<FabricNode>, mpsc::Receiver<NodeEvent>) {
         quic_port: 0,
         tcp_port: 0,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join("ed25519.key")),
         allow_file: Some(dir.join("allow.toml")),
         auth: AuthConfig { tokens_file: Some(dir.join("tokens.toml")) },
@@ -79,6 +80,7 @@ fn fabric_node_new_rejects_corrupt_key() {
         quic_port: 0,
         tcp_port: 0,
         mdns: false,
+        dht: false,
         ..NodeConfig::default()
     };
     // map(|_| ())：仅关心 Result 的错误分支，避免对内部结构做 Debug 约束

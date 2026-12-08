@@ -147,25 +147,43 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// 装配面开关（发现开关最小化）：mDNS Toggle 严格跟随 NodeConfig.mdns。
-    /// 缺省（NodeConfig::default，mdns=false）不装配 mdns 行为 ⇒ 不产生任何 mDNS 应答；
-    /// 显式 mdns = true 才装配。鉴别（identify）配置仅协议名 + 公钥，无自定义元数据注入。
+    /// 装配面开关（2026-12-08 裁决：mDNS 缺省开——降级链入口）：mDNS Toggle 严格跟随 NodeConfig.mdns。
+    /// 缺省（NodeConfig::default，mdns=true）装配 mdns 行为；显式 mdns = false 才不装配。
+    /// 鉴别（identify）配置仅协议名 + 公钥，无自定义元数据注入。
     #[test]
     fn mdns_toggle_follows_config() {
-        let off = FabricBehaviour::new(BehaviourParts {
+        let on = FabricBehaviour::new(BehaviourParts {
             keypair: identity::Keypair::generate_ed25519(),
             cfg: NodeConfig::default(),
         })
         .0;
-        assert!(!off.mdns.is_enabled(), "缺省 mDNS 关（发现开关最小化）");
+        assert!(on.mdns.is_enabled(), "缺省 mDNS 开（降级链入口）");
 
-        let on_cfg = NodeConfig { mdns: true, ..NodeConfig::default() };
-        let on = FabricBehaviour::new(BehaviourParts {
+        let off_cfg = NodeConfig { mdns: false, ..NodeConfig::default() };
+        let off = FabricBehaviour::new(BehaviourParts {
             keypair: identity::Keypair::generate_ed25519(),
-            cfg: on_cfg,
+            cfg: off_cfg,
         })
         .0;
-        assert!(on.mdns.is_enabled(), "显式 mdns = true 开启生效");
+        assert!(!off.mdns.is_enabled(), "显式 mdns = false 关闭生效");
+    }
+
+    /// DHT 装配跟随 NodeConfig.dht（2026-12-08：缺省开，Mode::Server 支撑自发布）
+    #[test]
+    fn kad_toggle_follows_config() {
+        let on = FabricBehaviour::new(BehaviourParts {
+            keypair: identity::Keypair::generate_ed25519(),
+            cfg: NodeConfig::default(),
+        })
+        .0;
+        assert!(on.kademlia.is_enabled(), "缺省 DHT 开");
+
+        let off = FabricBehaviour::new(BehaviourParts {
+            keypair: identity::Keypair::generate_ed25519(),
+            cfg: NodeConfig { dht: false, ..NodeConfig::default() },
+        })
+        .0;
+        assert!(!off.kademlia.is_enabled(), "显式 dht = false 关闭生效");
     }
 
     /// 发现应答字段断言（发现开关最小化）：应答仅 PeerId + 地址，不携带权限信息。

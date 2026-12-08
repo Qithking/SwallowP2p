@@ -61,6 +61,12 @@ fn insert_lan_first(list: &mut Vec<String>, addr: String) {
     }
 }
 
+/// LAN 优先整表排序（DHT 自发布地址清单用）：LAN 地址排前，段内保持既有顺序
+pub(crate) fn sort_lan_first(list: &mut Vec<String>) {
+    let (lan, wan): (Vec<_>, Vec<_>) = list.iter().cloned().partition(|a| is_lan_addr(a));
+    *list = lan.into_iter().chain(wan).collect();
+}
+
 /// 共享运行态（status --json 数据源，PFA 5.3；FFI ffi_status 载荷，FR-BIND-08）
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SharedState {
@@ -338,6 +344,30 @@ impl FabricNode {
             .await
             .map_err(|_| FabricError::NetUnreachable("运行时应答丢失".into()))?
             .map_err(FabricError::NetUnreachable)
+    }
+
+    /// DHT 按需查询（2026-12-08 降级链发现源）：向运行时投递 kad.get_record（key=/fabric/dev/<short_id>），
+    /// 命中地址经 GetRecord 事件回流 add_known_peer——上层经 known_peers/wait 轮询感知，本函数只投递不等待。
+    /// 入参 = 设备代码 short_id（16 位 hex，发布/查询统一索引；完整 PeerId 形态则派生 short 后查询）
+    pub async fn dht_lookup(&self, peer: &str) -> Result<(), FabricError> {
+        let short = match peer.parse::<libp2p::PeerId>() {
+            Ok(_) => crate::short_id_of(peer)
+                .ok_or_else(|| FabricError::Config(format!("PeerId 短码派生失败: {peer}")))?,
+            Err(_) => {
+                // 短 id = sha256 前 8 字节 hex（16 字符）；单向哈希无法反推 PeerId，故直接作 key
+                if peer.len() == 16 && peer.chars().all(|c| c.is_ascii_hexdigit()) {
+                    peer.to_lowercase()
+                } else {
+                    return Err(FabricError::Config(format!(
+                        "设备代码格式非法（应为 16 位 hex 或完整 PeerId）: {peer}"
+                    )));
+                }
+            }
+        };
+        self.cmd_tx
+            .send(runtime::Command::DhtLookup { peer_id: short })
+            .await
+            .map_err(|_| FabricError::NetUnreachable("运行时已退出".into()))
     }
 
     /// 等待对端 Connected（PF 4.3 状态机到达 Connected；dial 之后的上层等待原语）

@@ -27,7 +27,7 @@ pub mod session;
 pub(crate) mod util;
 
 /// ABI 版本号（fabric.h 注释与 ffi_version 双报；不兼容变更递增）
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 // ---------- 全局异步桥运行时 ----------
 

@@ -63,6 +63,7 @@ fn node_config(dir: &Path, quic_port: u16, tcp_port: u16) -> NodeConfig {
         quic_port,
         tcp_port,
         mdns: false,
+        dht: false,
         key_file: Some(dir.join(format!("ed25519-{tcp_port}.key"))),
         allow_file: Some(dir.join(format!("allow-{tcp_port}.toml"))),
         auth: AuthConfig { tokens_file: Some(dir.join(format!("tokens-{tcp_port}.toml"))) },

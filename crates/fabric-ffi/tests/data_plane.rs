@@ -92,10 +92,11 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
-/// 节点 cfg JSON（serde default 补齐；ipc/allow 不设 = 不启动 IPC / Gate 自动登记口径）
+/// 节点 cfg JSON（serde default 补齐；ipc/allow 不设 = 不启动 IPC / Gate 自动登记口径；
+/// dht 显式 false——防止基座默认开后测试拨公共 DHT bootstrap 触网）
 fn cfg_json(dir: &Path, tag: &str, quic: u16, tcp: u16) -> String {
     json!({
-        "quic_port": quic, "tcp_port": tcp, "mdns": false,
+        "quic_port": quic, "tcp_port": tcp, "mdns": false, "dht": false,
         "key_file": dir.join(format!("{tag}.key")),
         "auth": { "tokens_file": dir.join(format!("{tag}-tokens.toml")) },
     })
