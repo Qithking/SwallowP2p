@@ -18,8 +18,11 @@ pub const DEFAULT_DHT_BOOTSTRAP: &[&str] = &[
     "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
 ];
 
-/// 内置公共 relay 中继候选（官方 bootstrap 节点同时提供 relay hop 服务，同列表口径；
-/// 上述节点实际可用性需观测——全不可用时上层明确回落 NET-002 文案，不静默失败）。
+/// 内置公共 relay 中继候选（libp2p 官方 bootstrap 节点，同时提供 circuit relay v2 hop 服务）。
+/// 优先级：用户显式配置 relay_addrs > 此内置列表。内置节点全不可达时上层明确回落 NET-002 文案，不静默失败。
+/// 与 DEFAULT_DHT_BOOTSTRAP 同列表同口径（dnsaddr 形式 + 权威 PeerId），libp2p 按 dnsaddr TXT
+/// 自动解析实际地址（QUIC 优先 + TCP 兼容）。大陆等 DNS 污染环境可能不可达，可经 fabric.toml
+/// [discovery] relay_addrs 覆盖为自建 relay 或其他可达公共中继。
 pub const DEFAULT_RELAY_ADDRS: &[&str] = &[
     "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
     "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
@@ -44,7 +47,9 @@ pub struct NodeConfig {
     pub dht: bool,
     /// DHT 引导节点 multiaddr 列表（含 /p2p 段；空 = 走 DEFAULT_DHT_BOOTSTRAP 内置公共列表）
     pub dht_bootstrap: Vec<String>,
-    /// 公共 relay 中继候选 multiaddr 列表（含 /p2p/<PeerId> 段；空 = 走 DEFAULT_RELAY_ADDRS）
+    /// relay 中继候选 multiaddr 列表（含 /p2p/<PeerId> 段）。
+    /// 用户显式配置时优先使用；空 = 回落内置 DEFAULT_RELAY_ADDRS 公共中继列表。
+    /// 兜底拨号逻辑（runtime.rs）：先判断 relay_addrs_or_default() 非空才发起 circuit 拨号。
     pub relay_addrs: Vec<String>,
     /// DHT 地址重发布周期（秒；默认 1800 = 30min）
     pub dht_publish_interval_secs: u64,

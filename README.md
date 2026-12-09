@@ -380,6 +380,9 @@ tcp_port = 4001     # 0 = 关闭 TCP 传输（双栈监听 FR-CONN-08）
 mdns = true                     # L1 同网段发现（缺省关，显式开启生效；服务器形态建议保持关）
 rendezvous = []                 # L2 登记点，如 ["relay.example.com:4001"]
 dht = false                     # L3 Kademlia（默认关闭）
+# relay 中继候选地址（空 = 使用内置公共中继列表 DEFAULT_RELAY_ADDRS）
+# 自建 relay 时填写，如 ["/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooW..."]
+# relay_addrs = []
 
 [gate]
 # Gate 白名单；缺省 ~/.fabric/allow.toml（不存在 = 全拒）
@@ -441,6 +444,18 @@ tcp_port = 4001
 [relay]
 role = true
 ```
+
+自建 relay 启动后，获取其 PeerId（`fabric id init` 输出），在其他节点的 `fabric.toml` 中配置：
+
+```toml
+[discovery]
+# 用户自定义 relay 优先使用；空 = 回落内置公共中继列表
+relay_addrs = ["/ip4/服务器IP/udp/4001/quic-v1/p2p/<relay的PeerId>"]
+```
+
+> **优先级**：用户显式配置 `relay_addrs` > 内置公共中继列表 `DEFAULT_RELAY_ADDRS`。
+> 未配置 relay_addrs 时，基座自动使用内置公共中继（libp2p 官方 bootstrap 节点，与 DHT 引导同列表；dnsaddr 自动解析实际地址）。
+> Swallowdesk 应用在「设置 → 连接与发现 → 中继服务器」中提供 UI 配置入口（持久化到 `~/.fabric/relay.toml`，重启生效）。
 
 ### status / peers —— 状态查询
 

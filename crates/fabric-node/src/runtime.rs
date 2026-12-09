@@ -635,13 +635,14 @@ fn handle_swarm_event(
                 let is_infra = node.is_infra_peer(&p_str);
                 let has_target = node.auth.targets.get(&crate::auth::short_id_from_lp(&p)).is_some();
                 if is_infra || has_target {
-                    // relay 中继兜底（2026-12-08 降级链阶段4 / 2026-12-09 回归修复）：仅持凭据
-                    // 主动目标 + 显式 relay_addrs 配置触发——不回落官方 bootstrap 列表（回归
-                    // 定案：官方节点不提供可用 circuit relay，回落地址拨号必失败并形成
-                    // "失败→兜底→失败"死循环饿死 Offline 重拨）；每 peer 一次防环，建链后重置。
-                    // 中继成功后 dcutr 打洞升级直连（既有行为自动执行），中继传输已装配
-                    if has_target && !relay_attempted.contains(&p_str) && !node.config().relay_addrs.is_empty() {
-                        for relay in node.config().relay_addrs.clone() {
+                    // relay 中继兜底（2026-12-08 降级链阶段4 / 2026-12-09 回归修复 + 公共中继回落）：
+                    // 仅持凭据主动目标触发。relay 候选 = 用户显式配置 relay_addrs 优先，空时回落
+                    // 内置 DEFAULT_RELAY_ADDRS 公共中继列表（2026-12-09：原逻辑仅判断 is_empty 跳过
+                    // 兜底，现改为 relay_addrs_or_default() 统一取值——用户未配置也走公共中继兜底）。
+                    // 每 peer 一次防环，建链后重置。中继成功后 dcutr 打洞升级直连（既有行为自动执行）。
+                    let relay_candidates = node.config().relay_addrs_or_default();
+                    if has_target && !relay_attempted.contains(&p_str) && !relay_candidates.is_empty() {
+                        for relay in relay_candidates {
                             let Ok(ra) = relay.parse::<Multiaddr>() else { continue };
                             if extract_peer_id(&ra).is_none() {
                                 continue;
