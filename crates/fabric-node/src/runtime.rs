@@ -48,6 +48,9 @@ pub(crate) enum Command {
     /// DHT 按需查询（2026-12-08 降级链：绑定层 connect 未命中时触发；入参 = 设备代码 short_id）；
     /// 结果经 kad GetRecord 事件回流 add_known_peer，本命令只投递不等待
     DhtLookup { peer_id: String },
+    /// kad 白名单补喂表（2026-12-09 网格污染治理）：auth 验证成功后由 auth 模块投递——
+    /// identify 先于 AUTH 完成，设备对端须验证 mark 后经此命令入路由表
+    KadFeed { peer: String },
 }
 
 /// M1 联调 echo 转换器：登记进注册表使 echo 协议可达（FR-GATE-05）。
@@ -272,6 +275,9 @@ pub(crate) fn spawn_loop(
         let mut retry_tick = interval(Duration::from_secs(1));
         retry_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut offline_retry: HashMap<String, (Instant, Multiaddr)> = HashMap::new();
+        // relay 兜底防环标记（2026-12-09 回归修复）：每 peer 仅发起一次兜底 circuit 拨号，
+        // 建链成功后重置——否则"兜底失败→OutgoingConnectionError→再兜底"死循环饿死 Offline 重拨
+        let mut relay_attempted: HashSet<String> = HashSet::new();
         // per-peer 活跃连接登记（同一对端可有多条并发连接：最后一条关闭才执行对端级清理）
         let mut peer_conns: HashMap<String, HashSet<libp2p::swarm::ConnectionId>> = HashMap::new();
         // DHT 首次 bootstrap 标记（2026-12-08 降级链：引导节点 identify 协商通过即触发一次）
@@ -344,6 +350,26 @@ pub(crate) fn spawn_loop(
                             tracing::info!(%peer, "auth 失败/撤销连带，断连（PF v1.3 4.6）");
                         }
                     }
+                    Some(Command::KadFeed { peer }) => {
+                        // 验证成功补喂表（2026-12-09 网格污染治理）：地址取 known_peers 既有
+                        // 登记（identify 时已入）；verified 防御判断防撤销链竞态漏断
+                        if node.config().dht && (node.is_verified(&peer) || node.is_infra_peer(&peer)) {
+                            if let Ok(lp) = peer.parse::<libp2p::PeerId>() {
+                                let addrs = node
+                                    .known_peers()
+                                    .get(&peer)
+                                    .map(|v| {
+                                        v.iter()
+                                            .filter_map(|a| a.parse::<Multiaddr>().ok())
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                if kad_feed(&mut swarm, &mut kad_bootstrapped, lp, addrs.into_iter()) {
+                                    publish_self_record(&node, &mut swarm);
+                                }
+                            }
+                        }
+                    }
                     Some(Command::DhtLookup { peer_id }) => {
                         // 投递 kad.get_record：命中地址经 GetRecord 回流 add_known_peer（见 handle_behaviour_event）
                         if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
@@ -354,7 +380,7 @@ pub(crate) fn spawn_loop(
                     }
                 },
                 ev = swarm.select_next_some() => {
-                    handle_swarm_event(ev, &node, &mut swarm, &event_tx, &mut offline_retry, &mut peer_conns, &mut kad_bootstrapped, &mut last_publish);
+                    handle_swarm_event(ev, &node, &mut swarm, &event_tx, &mut offline_retry, &mut relay_attempted, &mut peer_conns, &mut kad_bootstrapped, &mut last_publish);
                 }
                 _ = publish_tick.tick() => {
                     // DHT 周期自发布（2026-12-08 降级链：跨网段发现数据源；listen_addrs 为空时仅发布中继地址）
@@ -514,6 +540,7 @@ fn handle_swarm_event(
     swarm: &mut Swarm<FabricBehaviour>,
     event_tx: &mpsc::Sender<NodeEvent>,
     offline_retry: &mut HashMap<String, (Instant, Multiaddr)>,
+    relay_attempted: &mut HashSet<String>,
     peer_conns: &mut HashMap<String, HashSet<libp2p::swarm::ConnectionId>>,
     kad_bootstrapped: &mut bool,
     last_publish: &mut Option<Instant>,
@@ -521,6 +548,8 @@ fn handle_swarm_event(
     match ev {
         SwarmEvent::ConnectionEstablished { peer_id, endpoint, connection_id, .. } => {
             offline_retry.remove(&peer_id.to_string());
+            // 建链成功即重置 relay 兜底防环标记（下次断连失败允许重新兜底一次）
+            relay_attempted.remove(&peer_id.to_string());
             // per-peer 活跃连接登记（多条并发连接场景）
             peer_conns
                 .entry(peer_id.to_string())
@@ -599,32 +628,42 @@ fn handle_swarm_event(
         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
             if let Some(p) = peer_id {
                 node.set_conn(&p.to_string(), ConnState::Offline, crate::node::ConnDirection::Outbound, false);
-                // Offline 重试调度（FR-CONN-07：retry_interval 30s 后按已知地址重拨）
-                let interval_secs = node.config().retry_interval_secs.max(1);
-                if let Some(addrs) = node.known_peers().get(&p.to_string()) {
-                    if let Some(addr) = addrs.first().and_then(|a| a.parse::<Multiaddr>().ok()) {
-                        offline_retry
-                            .insert(p.to_string(), (Instant::now() + Duration::from_secs(interval_secs), addr));
-                    }
-                }
-                // relay 中继兜底（2026-12-08 降级链阶段4）：仅对已登记目标触发——
-                // bootstrap/rendezvous 等基础设施拨号失败不做中继重拨；首个可用 relay 一条 circuit 地址。
-                // 中继成功后 dcutr 打洞升级直连（既有行为自动执行），中继传输已装配（behaviour relay client）
-                if node.known_peers().contains_key(&p.to_string()) {
-                    for relay in node.config().relay_addrs_or_default() {
-                        let Ok(ra) = relay.parse::<Multiaddr>() else { continue };
-                        if extract_peer_id(&ra).is_none() {
-                            continue;
-                        }
-                        let Ok(circuit) = format!("{ra}/p2p-circuit/p2p/{p}").parse::<Multiaddr>() else {
-                            continue;
-                        };
-                        match swarm.dial(circuit) {
-                            Ok(_) => {
-                                tracing::info!(peer = %p, relay = %ra, "直连失败，relay 中继兜底拨号已发起（dcutr 打洞升级直连自动执行）");
-                                break;
+                // 网格污染治理（2026-12-09）：失败重拨白名单——基础设施节点（bootstrap/登记点/
+                // relay）与持凭据主动目标（auth.targets 命中）才进入 Offline 重试与 relay 兜底；
+                // 其余失败（DHT 查询临时连接、库内维护拨号等）即止，不做任何自动重拨
+                let p_str = p.to_string();
+                let is_infra = node.is_infra_peer(&p_str);
+                let has_target = node.auth.targets.get(&crate::auth::short_id_from_lp(&p)).is_some();
+                if is_infra || has_target {
+                    // relay 中继兜底（2026-12-08 降级链阶段4 / 2026-12-09 回归修复）：仅持凭据
+                    // 主动目标 + 显式 relay_addrs 配置触发——不回落官方 bootstrap 列表（回归
+                    // 定案：官方节点不提供可用 circuit relay，回落地址拨号必失败并形成
+                    // "失败→兜底→失败"死循环饿死 Offline 重拨）；每 peer 一次防环，建链后重置。
+                    // 中继成功后 dcutr 打洞升级直连（既有行为自动执行），中继传输已装配
+                    if has_target && !relay_attempted.contains(&p_str) && !node.config().relay_addrs.is_empty() {
+                        for relay in node.config().relay_addrs.clone() {
+                            let Ok(ra) = relay.parse::<Multiaddr>() else { continue };
+                            if extract_peer_id(&ra).is_none() {
+                                continue;
                             }
-                            Err(e) => tracing::debug!(relay = %ra, err = %e, "relay 兜底拨号发起失败，尝试下一候选"),
+                            let Ok(circuit) = format!("{ra}/p2p-circuit/p2p/{p}").parse::<Multiaddr>() else {
+                                continue;
+                            };
+                            match swarm.dial(circuit) {
+                                Ok(_) => {
+                                    relay_attempted.insert(p_str.clone());
+                                    tracing::info!(peer = %p, relay = %ra, "直连失败，relay 中继兜底拨号已发起（dcutr 打洞升级直连自动执行）");
+                                    break;
+                                }
+                                Err(e) => tracing::debug!(relay = %ra, err = %e, "relay 兜底拨号发起失败，尝试下一候选"),
+                            }
+                        }
+                    }
+                    // Offline 重试调度（FR-CONN-07：retry_interval 30s 后按已知地址重拨）
+                    let interval_secs = node.config().retry_interval_secs.max(1);
+                    if let Some(addrs) = node.known_peers().get(&p_str) {
+                        if let Some(addr) = addrs.first().and_then(|a| a.parse::<Multiaddr>().ok()) {
+                            offline_retry.insert(p_str, (Instant::now() + Duration::from_secs(interval_secs), addr));
                         }
                     }
                 }
@@ -685,6 +724,36 @@ fn maybe_register_rendezvous(
 /// 完整 PeerId 在 value JSON 内（回流校验 sha 一致才登记，防伪造）。
 fn dht_record_key(short_id: &str) -> libp2p::kad::RecordKey {
     libp2p::kad::RecordKey::new(&format!("/fabric/dev/{short_id}").into_bytes())
+}
+
+/// kad 显式喂表 + 首次 bootstrap（2026-12-09 网格污染治理：Manual 路由表模式唯一喂入口，
+/// 仅白名单调用——基础设施 identify 喂表 / 设备验证成功补喂）。
+/// 返回是否本次发起首次 bootstrap（调用方据此立即补发布）。
+fn kad_feed(
+    swarm: &mut Swarm<FabricBehaviour>,
+    kad_bootstrapped: &mut bool,
+    peer_id: libp2p::PeerId,
+    addrs: impl IntoIterator<Item = Multiaddr>,
+) -> bool {
+    let mut bootstrapped_now = false;
+    if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
+        let mut fed = 0usize;
+        for addr in addrs {
+            kad.add_address(&peer_id, addr);
+            fed += 1;
+        }
+        if fed > 0 && !*kad_bootstrapped {
+            match kad.bootstrap() {
+                Ok(_) => {
+                    tracing::info!(peer = %peer_id, "DHT 首次 bootstrap 已发起（白名单喂表完成）");
+                    *kad_bootstrapped = true;
+                    bootstrapped_now = true;
+                }
+                Err(e) => tracing::debug!(err = %e, "DHT bootstrap 暂不可发起（等后续喂表）"),
+            }
+        }
+    }
+    bootstrapped_now
 }
 
 /// DHT 自发布（跨网段发现数据源）：key = /fabric/dev/<self short_id>，value = 地址清单 JSON。
@@ -818,31 +887,21 @@ fn handle_behaviour_event(
                 if info.protocols.iter().any(|p| *p == "/rendezvous/1.0.0") {
                     maybe_register_rendezvous(node, swarm, peer_id);
                 }
-                // DHT 路由表喂入（libp2p 标准模式：identify 对端 listen_addrs 入 kad 路由表）+
-                // 对端具备 kad 能力（/ipfs/kad/1.0.0 协议协商通过）时触发首次 bootstrap（降级链 L3 入网）
+                // DHT 路由表喂入（2026-12-09 网格污染治理：白名单制）——Manual 路由表模式下
+                // 仅基础设施节点（bootstrap/登记点/relay）在 identify 时直接喂表并触发首次
+                // bootstrap（降级链 L3 入网）；设备对端先于 AUTH 验证完成、is_verified 必为
+                // false，验证成功后经 Command::KadFeed 补喂
                 if node.config().dht && info.protocols.iter().any(|p| *p == "/ipfs/kad/1.0.0") {
-                    // 本次 identify 是否首次完成引导喂表（决定是否立即补发布）
-                    let mut bootstrapped_now = false;
-                    if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
-                        for addr in &info.listen_addrs {
-                            kad.add_address(&peer_id, addr.clone());
+                    if node.is_infra_peer(&peer_id.to_string()) {
+                        let addrs = info.listen_addrs.clone();
+                        if kad_feed(swarm, kad_bootstrapped, peer_id, addrs.into_iter()) {
+                            // 根因 2 修复（NET-001 实测）：启动时 NewListenAddr 触发的自发布因路由表空
+                            // quorum failed 且 30min 内无重试；首次喂表后路由表已含引导节点，
+                            // 立即重发布消除发布空窗（bootstrapped 标志保证只补发一次）
+                            publish_self_record(node, swarm);
                         }
-                        if !*kad_bootstrapped {
-                            match kad.bootstrap() {
-                                Ok(_) => {
-                                    tracing::info!("DHT 首次 bootstrap 已发起（引导节点协商通过）");
-                                    *kad_bootstrapped = true;
-                                    bootstrapped_now = true;
-                                }
-                                Err(e) => tracing::debug!(err = %e, "DHT bootstrap 暂不可发起（等后续 identify 喂表）"),
-                            }
-                        }
-                    }
-                    // 根因 2 修复（NET-001 实测）：启动时 NewListenAddr 触发的自发布因路由表空
-                    // quorum failed 且 30min 内无重试；此处首次喂表后路由表已含引导节点，
-                    // 立即重发布消除发布空窗（bootstrapped 标志保证只补发一次）
-                    if bootstrapped_now {
-                        publish_self_record(node, swarm);
+                    } else {
+                        tracing::debug!(peer = %peer_id, "identify 对端非基础设施节点，不入 kad 路由表（验证成功后经 KadFeed 补喂）");
                     }
                 }
             }

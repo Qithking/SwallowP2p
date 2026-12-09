@@ -1,6 +1,6 @@
 /*
  * fabric.h —— PeerFabric C ABI 契约（FR-BIND-08 / PFA FD-15）
- * ABI_VERSION: 1
+ * ABI_VERSION: 2
  *
  * 约定：
  *  - 返回码：0 = 成功；负数 = FFI 层通用错误；正数 = 基座 FabricError（详情经 ffi_last_error）
@@ -70,6 +70,7 @@ int32_t ffi_token_revoke(uint64_t node, const char *in_json, char *out, size_t c
 int32_t ffi_sweep_expired(uint64_t node, char *out, size_t cap);
 int32_t ffi_add_credential(uint64_t node, const char *in_json);
 int32_t ffi_allow_entries(uint64_t node, char *out, size_t cap);
+int32_t ffi_allow_usage_starts(uint64_t node, char *out, size_t cap);
 int32_t ffi_allow_add(uint64_t node, const char *in_json);
 int32_t ffi_allow_revoke(uint64_t node, const char *in_json, char *out, size_t cap);
 int32_t ffi_allow_renew(uint64_t node, const char *in_json, char *out, size_t cap);
@@ -89,6 +90,7 @@ int32_t ffi_peer_caps(uint64_t node, const char *peer, char *out, size_t cap);
 
 /* ---- 异步动作（timeout_ms，0 = 缺省 30s） ---- */
 int32_t ffi_dial(uint64_t node, const char *addr, uint64_t timeout_ms);
+int32_t ffi_dht_lookup(uint64_t node, const char *peer);
 int32_t ffi_wait_connected(uint64_t node, const char *peer, uint64_t timeout_ms);
 int32_t ffi_wait_verified(uint64_t node, const char *peer, uint64_t timeout_ms);
 

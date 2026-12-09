@@ -463,6 +463,17 @@ impl FabricNode {
         self.auth.verified.is_verified(peer)
     }
 
+    /// 对端是否为基础设施节点（bootstrap / 登记点 / relay 服务器，2026-12-09 网格污染治理）：
+    /// kad 喂表与失败重拨豁免白名单——基础设施维持连通性，终端设备只认口令验证
+    pub fn is_infra_peer(&self, peer: &str) -> bool {
+        let cfg = self.config();
+        cfg.dht_bootstrap_or_default()
+            .iter()
+            .chain(cfg.rendezvous.iter())
+            .chain(cfg.relay_addrs_or_default().iter())
+            .any(|a| a.rsplit("/p2p/").next() == Some(peer))
+    }
+
     /// 查询对端协议能力集（AUTH 握手双向交换登记；未握手或旧版本对端返回空集）
     pub fn peer_caps_of(&self, peer: &str) -> Vec<String> {
         self.auth.peer_caps_of(peer)

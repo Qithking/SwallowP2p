@@ -949,6 +949,9 @@ pub(crate) async fn run_auth_client(
             if resp.ok {
                 node.auth.verified.mark(&peer);
                 node.auth.client_verified.mark(&peer);
+                // 验证成功补喂 kad 路由表（2026-12-09 网格污染治理：identify 先于 AUTH 完成，
+                // 设备对端此刻才取得喂表资格；事件循环内白名单判断后喂入）
+                let _ = node.cmd_tx.try_send(crate::runtime::Command::KadFeed { peer: peer.clone() });
                 // 对端能力登记（AuthResponse.capabilities；旧对端空集时保留既有登记）
                 node.auth.note_peer_caps(&peer, resp.capabilities);
                 // 对端授权简报登记（AuthResponse.grant_brief，PF v2.0.1；旧对端空集时保留既有登记）
@@ -1047,6 +1050,8 @@ async fn auth_server_flow(
     node.auth.register_allow(peer);
     node.auth.verified.mark(peer);
     node.auth.rate.clear(peer);
+    // 验证成功补喂 kad 路由表（2026-12-09 网格污染治理；出站侧同此，见 run_auth_client）
+    let _ = node.cmd_tx.try_send(crate::runtime::Command::KadFeed { peer: peer.to_string() });
     // 对端能力登记（AuthRequest.capabilities；旧对端空集时保留既有登记）
     node.auth.note_peer_caps(peer, req.capabilities);
     // 对端授权简报登记（AuthRequest.grant_brief，PF v2.0.1；旧对端空集时保留既有登记）

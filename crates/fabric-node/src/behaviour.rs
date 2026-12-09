@@ -63,8 +63,20 @@ impl FabricBehaviour {
         let rendezvous = libp2p::rendezvous::client::Behaviour::new(keypair.clone());
         let kademlia = Toggle::from(if cfg.dht {
             let store = libp2p::kad::store::MemoryStore::new(peer_id);
-            let mut kad = libp2p::kad::Behaviour::new(peer_id, store);
-            kad.set_mode(Some(libp2p::kad::Mode::Server));
+            // 路由表手动插入模式（2026-12-09 网格污染治理）：identify 喂表与查询
+            // 响应中的陌生节点地址不再自动入表，路由表只收 runtime 显式喂入
+            // （bootstrap 节点 + 已验证设备）——kad 库内维护拨号因此没有陌生目标。
+            let mut kad_config = libp2p::kad::Config::default();
+            kad_config.set_kbucket_inserts(libp2p::kad::BucketInserts::Manual);
+            let mut kad = libp2p::kad::Behaviour::with_config(peer_id, store, kad_config);
+            // 服务角色（relay+rendezvous 基础设施）保留 Server 提供路由查询服务；
+            // 终端设备显式 Client：只查询不服务，不承接公共网络入站查询连接。
+            // （不设 mode 时库默认 Auto，探测到公网地址会自行升为 Server，须显式压制）
+            if cfg.relay_role {
+                kad.set_mode(Some(libp2p::kad::Mode::Server));
+            } else {
+                kad.set_mode(Some(libp2p::kad::Mode::Client));
+            }
             Some(kad)
         } else {
             None
