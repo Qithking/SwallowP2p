@@ -32,6 +32,10 @@ pub use fabric_convert::converters::{
     SerialTapConfig, TcpForwardConfig, UdpSessionConfig, UdsForwardConfig,
 };
 
+// PrintGw CUPS 后端（macOS/Linux；Windows 首版不含 PrintGw，编译门控）
+#[cfg(not(windows))]
+pub use fabric_convert::converters::CupsBackend;
+
 // TunIp 域（fabric-tun，M3 FR-CONV-10）：稳定 IP 映射与网格常量
 // （TUN-段位暂列内部命名，待协议名定稿后随 PF 附录 C 入册）
 pub use fabric_tun::{

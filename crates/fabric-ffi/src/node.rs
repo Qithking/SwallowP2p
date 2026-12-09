@@ -155,6 +155,21 @@ pub extern "C" fn ffi_registry_new(builtin: i32, out: *mut u64) -> i32 {
     })
 }
 
+/// 创建注册表（内建转换器不含 StreamCast；供绑定层自行注册 cast converter）。
+/// builtin=2 → Registry::builtin_no_cast()（tcp/udp/uds/serial/socks/mqtt，不含 cast）；
+/// 其他值同 ffi_registry_new。
+#[no_mangle]
+pub extern "C" fn ffi_registry_new_no_cast(out: *mut u64) -> i32 {
+    boundary(|| {
+        if out.is_null() {
+            return FFI_ERR_BAD_ARGS;
+        }
+        let reg = Registry::builtin_no_cast();
+        unsafe { *out = HANDLES.insert(Entry::Registry(reg)) };
+        FFI_OK
+    })
+}
+
 /// 释放未消费的注册表句柄（node_new 成功消费后句柄自动移除，无需再调）
 #[no_mangle]
 pub extern "C" fn ffi_registry_free(h: u64) -> i32 {

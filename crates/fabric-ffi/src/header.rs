@@ -53,6 +53,8 @@ int32_t ffi_version(char *buf, size_t cap);
 
 /* ---- 注册表 ---- */
 int32_t ffi_registry_new(int32_t builtin, uint64_t *out);
+/* 创建注册表（内建转换器不含 StreamCast；供绑定层自行注册 cast converter） */
+int32_t ffi_registry_new_no_cast(uint64_t *out);
 int32_t ffi_registry_free(uint64_t registry);
 
 /* ---- 节点生命周期 ---- */
@@ -185,6 +187,8 @@ int32_t ffi_blockstream_job_abort(uint64_t job);
 int32_t ffi_cast_hub_new(uint64_t *out_hub);
 /* 注册 StreamCast converter（绑 hub）到注册表；内建注册表已含 cast 协议 → 重名 = 正数段 */
 int32_t ffi_registry_register_cast(uint64_t registry, uint64_t hub);
+/* 注册 PrintGw converter（注入 CUPS 后端，macOS/Linux）到注册表 */
+int32_t ffi_registry_register_print(uint64_t registry);
 
 typedef struct ffi_cast_provider_callbacks {
     /* 观众反馈（FR-CAST-03：rtt / 丢包 ppm / 抖动 / 缓冲水位） */

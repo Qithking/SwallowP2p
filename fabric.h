@@ -47,6 +47,8 @@ int32_t ffi_version(char *buf, size_t cap);
 
 /* ---- 注册表 ---- */
 int32_t ffi_registry_new(int32_t builtin, uint64_t *out);
+/* 创建注册表（内建转换器不含 StreamCast；供绑定层自行注册 cast converter） */
+int32_t ffi_registry_new_no_cast(uint64_t *out);
 int32_t ffi_registry_free(uint64_t registry);
 
 /* ---- 节点生命周期 ---- */

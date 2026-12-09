@@ -13,6 +13,8 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
 use fabric::{CastConfig, CastEvent, CastHub, Feedback, ProviderEvent, StreamCast};
+#[cfg(not(windows))]
+use fabric::{CupsBackend, PrintGw, PrintGwConfig};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -94,6 +96,27 @@ pub extern "C" fn ffi_registry_register_cast(registry: u64, hub: u64) -> i32 {
         HANDLES.registry_register(registry, cast)?;
         Ok(FFI_OK)
     })
+}
+
+/// 注册 PrintGw converter（注入 CUPS 后端）到注册表（PF 6.15，macOS/Linux）。
+/// CupsBackend 调用 lpstat/lp 子进程——Windows 首版不含 PrintGw（编译门控）。
+/// 注册结果原样传播：重名等业务错 = 正数段。
+#[cfg(not(windows))]
+#[no_mangle]
+pub extern "C" fn ffi_registry_register_print(registry: u64) -> i32 {
+    boundary_r(|| {
+        let backend = Arc::new(CupsBackend::default());
+        let print = Arc::new(PrintGw::new(PrintGwConfig::with_backend(backend)));
+        HANDLES.registry_register(registry, print)?;
+        Ok(FFI_OK)
+    })
+}
+
+/// Windows 桩：PrintGw 不支持 Windows（CUPS 不可用），返回 BAD_ARGS。
+#[cfg(windows)]
+#[no_mangle]
+pub extern "C" fn ffi_registry_register_print(_registry: u64) -> i32 {
+    crate::error::FFI_ERR_BAD_ARGS
 }
 
 // ---------- provider 侧 ----------

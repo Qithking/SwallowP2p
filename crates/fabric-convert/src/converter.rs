@@ -175,6 +175,22 @@ impl Registry {
         r
     }
 
+    /// 内建转换器注册（不含 StreamCast）：供需要自行注册 cast converter 的绑定层使用。
+    /// 注册 tcp/udp/uds/serial/socks/mqtt 六类内置转换器，cast 协议名留给上层注册。
+    pub fn builtin_no_cast() -> Self {
+        let mut r = Self::new();
+        let _ = r.register(Arc::new(crate::converters::TcpForward::default()));
+        let _ = r.register(Arc::new(crate::converters::UdpSession::default()));
+        let _ = r.register(Arc::new(crate::converters::UdsForward::default()));
+        #[cfg(feature = "serial")]
+        let _ = r.register(Arc::new(crate::converters::SerialTap::default()));
+        let _ = r.register(Arc::new(crate::converters::SocksProxy::default()));
+        let _ = r.register(Arc::new(crate::converters::MqttGw::new(
+            crate::converters::MqttGwConfig::default(),
+        )));
+        r
+    }
+
     pub fn register(&mut self, c: Arc<dyn Converter>) -> Result<(), FabricError> {
         let name = c.proto();
         if !name.starts_with('/') {
